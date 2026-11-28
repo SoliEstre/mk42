@@ -2,7 +2,7 @@
 import { HubApp, type PrefsStore, type UiPrefs } from './app.ts';
 import { isHubHostExe } from './host-bridge.ts';
 import { parseTokenFromHash, parseWindowNumberFromHash, rpcUrlFor } from './model.ts';
-import { applyHubTheme, syncHubTheme } from './theme.ts';
+import { applyHubTheme, syncHubTheme, type HubThemeCache } from './theme.ts';
 import { language, t } from './i18n.ts';
 import { HubStore } from './store.ts';
 import type { HubConnection } from './transport.ts';
@@ -41,6 +41,18 @@ function localPrefs(): PrefsStore {
         // 저장소가 막혀 있어도 계속
       }
     },
+  };
+}
+
+const THEME_KEY = 'mark42.hub.theme';
+
+function localThemeCache(): HubThemeCache {
+  return {
+    load: () => {
+      const raw = localStorage.getItem(THEME_KEY);
+      return raw ? JSON.parse(raw) : undefined;
+    },
+    save: (theme) => localStorage.setItem(THEME_KEY, JSON.stringify(theme)),
   };
 }
 
@@ -86,7 +98,8 @@ function boot(): void {
   app.mount();
   store.start();
   // 별도 창: VS Code(가장 최근에 포커스된 Mark42 창) 테마 색을 따라가요. 웹뷰는 VS Code가 직접 넣어 줘요.
-  if (conn.kind === 'ws') syncHubTheme(conn, (t) => applyHubTheme(document.documentElement, document.body, t));
+  // 마지막 테마는 이 창의 localStorage에도 남겨, 다음에 열 때(재부팅 뒤 데몬이 뜨는 동안) 첫 화면부터 그 테마로 보여요.
+  if (conn.kind === 'ws') syncHubTheme(conn, (t) => applyHubTheme(document.documentElement, document.body, t), localThemeCache());
   conn.start();
   // 별도 창: 네트워크가 돌아오거나 창이 다시 보이면 백오프를 기다리지 않고 붙어요.
   // 통합 창은 하나만: 더 새로 연 통합 창이 붙었거나(superseded), 데몬이 다시 떠서 이 창의 토큰이 지난 것이면(authFailed) 이 창은

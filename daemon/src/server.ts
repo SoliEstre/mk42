@@ -49,6 +49,7 @@ import { folderIdFor, normalizePath, pathKey, samePath } from '@mark42/protocol/
 import type { LiveSession, SessionIndexer } from './indexers/types.ts';
 import { LaunchError, type AppLauncherLike, type LaunchOutcome, type Mark42AppState } from './launcher.ts';
 import { compareVersions } from './extensions.ts';
+import { atomicWriteFile } from './fsutil.ts';
 import { GitCloneError, removePartialClone, runGitClone, type GitCloneFn } from './gitClone.ts';
 import { createMemoryLogger, errMsg, type Logger } from './log.ts';
 import type { AppProduct, DaemonSettings, Registry, SlotRecord } from './registry.ts';
@@ -327,6 +328,9 @@ export function parseTasksListParams(raw: unknown): TasksListParams {
 type Handler<M extends RequestMethod> = (params: ParamsOf<M>, client: Client) => Promise<ResultOf<M>> | ResultOf<M>;
 type HandlerTable = { [M in RequestMethod]: Handler<M> };
 
+/** 마지막으로 동기화된 통합 창 테마(`<home>` 아래) — 데몬이 다시 떠도(재부팅) 창이 붙기 전부터 그 테마로 보여요 */
+export const HUB_THEME_FILE = 'hub-theme.json';
+
 export class DaemonCore {
   readonly home: string;
   readonly registry: Registry;
@@ -336,6 +340,8 @@ export class DaemonCore {
   #now: () => number;
   #clients = new Map<string, Client>();
   #hubTheme: HubTheme | undefined;
+  /** 테마 파일 쓰기를 차례로(늦게 끝난 옛 쓰기가 새 것을 덮지 않게) */
+  #themeSave: Promise<void> = Promise.resolve();
   #pendingBySlot = new Map<string, PendingAgent>();
   #pendingEditor = new Map<string, PendingEditor>();
   #results = new Map<string, ReportedResult>();
@@ -372,6 +378,7 @@ export class DaemonCore {
 
   /** 인덱서 감시 시작 */
   async start(): Promise<void> {
+    await this.#loadSavedTheme();
     for (const idx of this.#opts.indexers) {
       try {
         await idx.start(() => this.markChanged('sessions'));
@@ -384,6 +391,7 @@ export class DaemonCore {
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    await this.#themeSave;
     if (this.#stateTimer) clearTimeout(this.#stateTimer);
     this.#stateTimer = undefined;
     if (this.#appRestartTimer) clearTimeout(this.#appRestartTimer);
@@ -1296,7 +1304,31 @@ export class DaemonCore {
     if (!best?.hubTheme) return; // 마지막 테마는 그 창이 닫혀도 그대로 둬요
     if (JSON.stringify(best.hubTheme) === JSON.stringify(this.#hubTheme)) return;
     this.#hubTheme = best.hubTheme;
+    this.#saveTheme(best.hubTheme);
     this.markChanged('theme');
+  }
+
+  /**
+   * 지난번에 적어 둔 테마를 되살려요 — 재부팅 뒤 통합 창만 먼저 뜨면 테마를 알려 줄 창이 아직 없어 기본 테마로 나왔어요.
+   * 그 사이 창이 이미 테마를 알렸으면 그쪽이 이겨요. 파일이 없거나 깨졌으면 기본 테마 그대로(읽을 때도 검사 — CSS에 들어가는 값이라).
+   */
+  async #loadSavedTheme(): Promise<void> {
+    let saved: HubTheme | undefined;
+    try {
+      saved = sanitizeHubTheme(JSON.parse(await fsp.readFile(join(this.home, HUB_THEME_FILE), 'utf8')));
+    } catch {
+      return;
+    }
+    if (!saved || this.#hubTheme) return;
+    this.#hubTheme = saved;
+    this.markChanged('theme');
+  }
+
+  #saveTheme(theme: HubTheme): void {
+    const text = `${JSON.stringify(theme)}\n`;
+    this.#themeSave = this.#themeSave
+      .then(() => atomicWriteFile(join(this.home, HUB_THEME_FILE), text))
+      .catch((e) => this.#log.debug(`hub theme not saved: ${errMsg(e)}`));
   }
 
   get hubTheme(): HubTheme | undefined {

@@ -37,14 +37,41 @@ export function applyHubTheme(root: StyleTarget, body: ClassTarget, raw: unknown
   }
 }
 
-/** 붙을 때와 `state.changed`에 theme가 있을 때 테마를 받아 적용해요. 해제 함수를 돌려줘요. */
-export function syncHubTheme(conn: HubConnection, apply: (theme: unknown) => void): () => void {
+/** 마지막으로 받은 테마를 창 쪽에 남겨 두는 곳(별도 통합 창은 localStorage) */
+export interface HubThemeCache {
+  load(): unknown;
+  save(theme: HubTheme): void;
+}
+
+/**
+ * 붙을 때와 `state.changed`에 theme가 있을 때 테마를 받아 적용해요. 해제 함수를 돌려줘요.
+ * cache가 있으면 붙기 전에 지난번 테마부터 칠해요 — 재부팅 직후 통합 창이 데몬을 띄우는 동안 기본 테마가 번쩍이지 않게.
+ * 데몬이 아직 테마를 모르면(옛 데몬·처음) 남겨 둔 테마를 그대로 둬요. 데몬이 아는 테마는 늘 남겨 둔 것보다 이겨요.
+ */
+export function syncHubTheme(conn: HubConnection, apply: (theme: unknown) => void, cache?: HubThemeCache): () => void {
   let gen = 0;
+  const cached = (() => {
+    try {
+      return sanitizeHubTheme(cache?.load());
+    } catch {
+      return undefined;
+    }
+  })();
+  if (cached) apply(cached);
   const load = async () => {
     const my = ++gen;
     try {
       const r = await conn.request('theme.get', {});
-      if (my === gen) apply(r.theme ?? null);
+      if (my !== gen) return;
+      const theme = sanitizeHubTheme(r.theme);
+      if (theme) {
+        apply(theme);
+        try {
+          cache?.save(theme);
+        } catch {
+          // 저장소가 막혀 있어도 계속
+        }
+      } else if (!cached) apply(null);
     } catch {
       // 옛 데몬(theme.get 없음)·끊김: 지금 모양 그대로
     }

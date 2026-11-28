@@ -9,6 +9,7 @@ import {
   buildLaunchArgs,
   disabledExtensionsFor,
   discoverInstalls,
+  mark42LaunchEnv,
   sanitizeLaunchEnv,
   selectInstall,
   type DiscoveredInstall,
@@ -42,6 +43,20 @@ test('launcher: args order and flags', () => {
 test('launcher: env sanitizing drops VSCODE_* and ELECTRON_*', () => {
   const env = sanitizeLaunchEnv({ PATH: 'p', ELECTRON_RUN_AS_NODE: '1', VSCODE_IPC_HOOK: 'x', vscode_pid: '2' });
   assert.deepEqual(env, { PATH: 'p' });
+});
+
+test('launcher: Mk42 launch env turns the Claude PowerShell tool on (Windows only) unless already set — 교훈 014', () => {
+  assert.deepEqual(mark42LaunchEnv({ PATH: 'p', VSCODE_IPC_HOOK: 'x', ELECTRON_RUN_AS_NODE: '1' }, 'win32'), {
+    PATH: 'p',
+    CLAUDE_CODE_USE_POWERSHELL_TOOL: '1',
+  });
+  // the user's own choice wins, in any case (Windows env names are case-insensitive)
+  assert.deepEqual(mark42LaunchEnv({ CLAUDE_CODE_USE_POWERSHELL_TOOL: '0' }, 'win32'), { CLAUDE_CODE_USE_POWERSHELL_TOOL: '0' });
+  assert.deepEqual(mark42LaunchEnv({ claude_code_use_powershell_tool: '0' }, 'win32'), { claude_code_use_powershell_tool: '0' });
+  assert.deepEqual(mark42LaunchEnv({ PATH: 'p' }, 'linux'), { PATH: 'p' });
+  const src = { PATH: 'p' };
+  mark42LaunchEnv(src, 'win32');
+  assert.deepEqual(src, { PATH: 'p' }, 'the source env is not touched');
 });
 
 test('launcher: extensionDevelopmentPath goes on fresh launches only, through a per-window link', async () => {

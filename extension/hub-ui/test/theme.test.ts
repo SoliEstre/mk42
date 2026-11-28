@@ -58,3 +58,42 @@ test('theme: loaded on connect and on state.changed {theme}; old daemons without
   await flush();
   assert.equal(none.length, 0);
 });
+
+test('theme: the last theme is painted from the cache before connecting, saved when the daemon sends one', async () => {
+  const saved: unknown[] = [];
+  let stored: unknown = { kind: 'light', name: 'Last', colors: { foreground: '#111111', 'input.border': 'red' } };
+  const cache = { load: () => stored, save: (t: unknown) => void saved.push((stored = t)) };
+
+  const conn = new FakeConnection();
+  conn.status = 'disconnected';
+  let reply: unknown = {}; // a daemon that does not know a theme yet
+  conn.on('theme.get', () => reply);
+  const applied: unknown[] = [];
+  syncHubTheme(conn, (t) => applied.push(t), cache);
+  assert.deepEqual(applied, [{ kind: 'light', name: 'Last', colors: { foreground: '#111111' } }], 'painted at once, re-checked');
+  conn.setStatus('connected');
+  await flush();
+  assert.equal(applied.length, 1, 'the daemon knows nothing: the cached theme stays');
+  assert.equal(saved.length, 0);
+
+  reply = { theme: { kind: 'dark', name: 'Now', colors: {} } };
+  conn.emitNotification('state.changed', { topics: ['theme'] });
+  await flush();
+  assert.deepEqual(applied.at(-1), { kind: 'dark', name: 'Now', colors: {} }, 'the daemon theme wins');
+  assert.deepEqual(saved, [{ kind: 'dark', name: 'Now', colors: {} }]);
+
+  // a broken or blocked cache is not fatal; with nothing cached the old behavior (null → default) stays
+  const broken = new FakeConnection();
+  broken.on('theme.get', () => ({}));
+  const got: unknown[] = [];
+  syncHubTheme(broken, (t) => got.push(t), {
+    load: () => {
+      throw new Error('blocked');
+    },
+    save: () => {
+      throw new Error('blocked');
+    },
+  });
+  await flush();
+  assert.deepEqual(got, [null]);
+});

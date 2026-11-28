@@ -132,6 +132,22 @@ export function sanitizeLaunchEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return out;
 }
 
+/** Claude Code CLI가 PowerShell 도구를 켤지 정하는 환경 변수(있으면 기능 스위치 대신 이 값을 따라요) */
+export const CLAUDE_POWERSHELL_TOOL_ENV = 'CLAUDE_CODE_USE_POWERSHELL_TOOL';
+
+/**
+ * Mark42 창에 넘기는 환경. Mk42는 원격 측정을 꺼 둔 빌드라 Claude Code 확장이 CLI를 `DISABLE_TELEMETRY=1`로 띄우고
+ * (확장: `vscode.env.isTelemetryEnabled ? {} : {DISABLE_TELEMETRY:"1"}`), 그러면 CLI가 기능 스위치를 받아 오지 않아
+ * 스위치(`tengu_cobalt_ridge`)로 켜지는 PowerShell 도구가 Windows에서 늘 꺼져요 — 같은 계정의 VS Code에서는 켜져 있어도요(교훈 014).
+ * 이 변수가 있으면 CLI가 스위치 대신 그 값을 따르니 켜서 넘겨요. 사용자가 이미 정한 값(환경 변수 — 끄려면 `0`)은 그대로 두고,
+ * Windows가 아니면 넣지 않아요(거기서는 이 변수가 pwsh 도구를 새로 켜요).
+ */
+export function mark42LaunchEnv(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
+  const out = sanitizeLaunchEnv(env);
+  if (platform === 'win32' && !Object.keys(out).some((k) => k.toUpperCase() === CLAUDE_POWERSHELL_TOOL_ENV)) out[CLAUDE_POWERSHELL_TOOL_ENV] = '1';
+  return out;
+}
+
 /** settings.apps + 덧층이 더 찾은 설치본(같은 exe는 한 번만) */
 export async function discoverInstalls(
   settings: DaemonSettings,
@@ -690,7 +706,8 @@ export class AppLauncher implements AppLauncherLike {
     });
     const launched = await this.#opts.overlay?.beforeSpawn?.(install, settings, this.#opts.log);
     try {
-      const r = await this.#spawn(install.exe, args, sanitizeLaunchEnv(this.#opts.env ?? process.env));
+      const baseEnv = this.#opts.env ?? process.env;
+      const r = await this.#spawn(install.exe, args, (install.product ?? 'vscode') === 'mark42' ? mark42LaunchEnv(baseEnv) : sanitizeLaunchEnv(baseEnv));
       this.#opts.log?.info(`launched ${install.exe} (${install.version}) pid=${r.pid ?? '?'} ${req.workspaceFile}`);
       // 준비가 있었던 띄우기면 창의 Mark42 확장이 hello할 때까지 «창 여는 중»
       ticket?.waitForWindow(req.workspaceFile);

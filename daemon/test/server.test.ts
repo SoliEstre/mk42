@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { ErrorCode, PROTOCOL_VERSION, RpcError } from '@mark42/protocol';
 import { normalizePath } from '@mark42/protocol/paths';
 import { Registry } from '../src/registry.ts';
-import { DaemonCore, PipeServer } from '../src/server.ts';
+import { DaemonCore, HUB_THEME_FILE, PipeServer } from '../src/server.ts';
 import { roleWorkspacePath } from '../src/workspaces.ts';
 import {
   connectPipe,
@@ -426,6 +426,54 @@ test('theme: the hub follows the most recently focused window that reported its 
   b.close();
   await delay(60);
   assert.equal((await hub.request('theme.get', {})).theme?.name, 'A', 'B gone: back to A (focused before)');
+});
+
+test('theme: the last synced theme is kept on disk — a restarted daemon (reboot) shows it before any window reports', async () => {
+  const own = await setup();
+  const freshCore = (registry: Registry) =>
+    new DaemonCore({
+      home: own.home,
+      registry,
+      indexers: [new FakeIndexer('claude'), new FakeIndexer('codex')],
+      launcher: fakeLauncher(own.home, () => registry.settings, []),
+      newId: sequenceIds(),
+      stateDebounceMs: 20,
+      resumeGapMs: 0,
+    });
+  try {
+    const w = await client(own);
+    await w.hello({ role: 'editor', folderPath: join(own.project, 'theme-keep') });
+    w.peer.notify('window.theme', { kind: 'light', name: 'Kept', colors: { foreground: '#123456' } });
+    await until(() => own.core.hubTheme?.name === 'Kept');
+    await own.core.close(); // waits for the file write
+    const file = join(own.home, HUB_THEME_FILE);
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { kind: 'light', name: 'Kept', colors: { foreground: '#123456' } });
+
+    const again = freshCore(own.registry);
+    assert.equal(again.hubTheme, undefined, 'nothing before start');
+    await again.start();
+    assert.deepEqual(again.hubTheme, { kind: 'light', name: 'Kept', colors: { foreground: '#123456' } });
+    await again.close();
+
+    // a broken or hand-edited file is checked like a window report: bad colors dropped, a bad kind means no theme
+    writeFileSync(file, JSON.stringify({ kind: 'dark', name: 'Hand', colors: { foreground: '#ABCDEF', 'input.border': 'url(x)' } }));
+    const hand = freshCore(own.registry);
+    await hand.start();
+    assert.deepEqual(hand.hubTheme, { kind: 'dark', name: 'Hand', colors: { foreground: '#abcdef' } });
+    await hand.close();
+    for (const text of ['{not json', JSON.stringify({ kind: 'purple', colors: {} })]) {
+      writeFileSync(file, text);
+      const bad = freshCore(own.registry);
+      await bad.start();
+      assert.equal(bad.hubTheme, undefined, `ignored: ${text}`);
+      await bad.close();
+    }
+  } finally {
+    for (const c of own.clients) c.close();
+    await own.server.close();
+    await own.core.close();
+    own.cleanup();
+  }
 });
 
 test('extensions: checkUpdates without an updater is empty; an installed update is announced to attached windows', async () => {

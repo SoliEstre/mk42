@@ -28,6 +28,7 @@ import {
   type RoleConfig,
 } from './lib/role.ts';
 import { isSafeSessionId } from './lib/agentUris.ts';
+import { CLAUDE_POWERSHELL_TOOL_ENV, ensureClaudePowerShellTool } from './lib/claudeToolEnv.ts';
 import { buildHubTheme, findThemeFile, resolveActiveThemeName, themeKindOf } from './lib/themeColors.ts';
 import { t } from './l10n.ts';
 import { createLogger, type Logger } from './log.ts';
@@ -77,6 +78,8 @@ export function activate(context: vscode.ExtensionContext): void {
   const log = createLogger(context);
   let cfg = readConfig();
   log.info(`Mark42 activate: role=${cfg.role ?? '(unmanaged)'} slot=${cfg.slotId ?? '-'} vscode=${vscode.version}`);
+  // Mk42 창(원격 측정 꺼짐)에서는 Claude Code가 기능 스위치를 못 받아 PowerShell 도구가 빠져요 — 확장 호스트 환경에 켜 둬요(lib/claudeToolEnv.ts)
+  if (ensureClaudePowerShellTool(process.env, process.platform, vscode.env.appName)) log.info(`${CLAUDE_POWERSHELL_TOOL_ENV}=1 set for Claude Code in this window`);
   const env = () => hostEnv(context);
 
   let controller: AgentController | undefined;

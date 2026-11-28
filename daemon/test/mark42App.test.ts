@@ -74,6 +74,37 @@ test('app choice: Code.exe unless the window asks for Mark42 — same version nu
   }
 });
 
+test('app choice: a Mk42 window gets the Claude PowerShell switch in its env, the official app does not', async () => {
+  const { dir: home, cleanup } = tempDir();
+  try {
+    const settings: DaemonSettings = { ...emptyRegistry().settings, separateFromUserVsCode: false };
+    const envs: { exe: string; env: NodeJS.ProcessEnv }[] = [];
+    const l = new AppLauncher({
+      home,
+      getSettings: () => settings,
+      discover: async () => [mk42In(home), CODE],
+      spawn: async (exe, _args, env) => {
+        envs.push({ exe, env });
+        return { pid: 1 };
+      },
+      extensions: { ensure: async () => {}, ensureVsix: async () => false },
+      env: { PATH: 'p', VSCODE_PID: '9' },
+      defaultAppProduct: 'vscode',
+      uiLanguage: async () => 'en',
+      argvJsonPath: join(home, 'user-home', '.mk42', 'argv.json'),
+    });
+    await l.launch({ workspaceFile: 'w', role: 'agent-claude', appProduct: 'mark42' });
+    await l.launch({ workspaceFile: 'w', role: 'editor', appProduct: 'vscode' });
+    const mk = envs.find((e) => e.exe === MK42.exe)!;
+    const code = envs.find((e) => e.exe === CODE.exe)!;
+    assert.equal(mk.env.VSCODE_PID, undefined, 'still sanitized');
+    if (process.platform === 'win32') assert.equal(mk.env.CLAUDE_CODE_USE_POWERSHELL_TOOL, '1');
+    assert.equal(code.env.CLAUDE_CODE_USE_POWERSHELL_TOOL, undefined, 'the official app keeps its own feature flags');
+  } finally {
+    cleanup();
+  }
+});
+
 test('installer: gallery ids in one run, sideloaded ones from their VSIX; a failed VSIX is skipped', async () => {
   const { dir, cleanup } = tempDir();
   try {
