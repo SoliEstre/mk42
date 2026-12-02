@@ -30,6 +30,11 @@ export interface HelloResult {
   windowId: string;
   /** base64url(HMAC-SHA256(<home>/auth.secret, "m42d-hello-v1" LF 파이프 이름(canonical) LF challenge)) — challenge가 있을 때만 */
   proof?: string;
+  /**
+   * 에이전트 창: 이 창의 세션 — hello에 실어 보낸 것, 없으면 슬롯에 기록된 것. 확장 호스트만 다시 시작한 창(«확장 다시 시작»·
+   * 창 다시 로드)은 재개 요청(agent.openSession) 없이 켜져 자기 세션을 몰라요 — 이걸로 되찾아요(2026-12-02). 옛 데몬은 안 보내요.
+   */
+  sessionId?: string;
 }
 
 /** `$/auth` — 창 등록 없이 서버 인증만(관리하지 않는 창, 데몬 두 번째 실행). proof 식은 HelloResult.proof와 같아요. */

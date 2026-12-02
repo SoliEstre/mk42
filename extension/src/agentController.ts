@@ -9,6 +9,7 @@ import { sleep, type AgentAdapter, type FillResult } from './agents.ts';
 import type { ClaudeSessionBinder } from './claudeSessions.ts';
 import type { DaemonClient } from './daemonClient.ts';
 import { planAgentSteps, type PromptStep } from './lib/agentPlan.ts';
+import { acceptBinding, type BindSource } from './lib/bindSource.ts';
 import { agentOfRole, resolveFolderPath, type HostEnv, type RoleConfig } from './lib/role.ts';
 import {
   SMOKE_MARKER_PREFIX,
@@ -77,6 +78,7 @@ export class AgentController {
   #queue: Promise<void> = Promise.resolve();
   #activatedAt = Date.now();
   #sessionId: string | undefined;
+  #source: BindSource | undefined;
 
   constructor(deps: AgentControllerDeps) {
     this.#d = deps;
@@ -97,11 +99,27 @@ export class AgentController {
     return isSmokeRecord(r) ? r : undefined;
   }
 
-  #bind(agent: AgentKind, sessionId: string): void {
-    if (this.#sessionId === sessionId) return;
+  /** 받았으면 true. 같은 세션을 다시 명시적으로 열면 출처만 explicit로 올라가요. */
+  #bind(agent: AgentKind, sessionId: string, source: BindSource = 'explicit'): boolean {
+    if (!acceptBinding({ sessionId: this.#sessionId, source: this.#source }, { sessionId, source })) return false;
+    this.#source = source;
+    if (this.#sessionId === sessionId) return true;
     this.#sessionId = sessionId;
-    this.#d.daemon.api?.notify('window.sessionBound', { agent, sessionId });
+    // 데몬이 알려 준 세션은 데몬이 이미 알아요 — 되돌려 보내지 않아요
+    if (source !== 'remembered') this.#d.daemon.api?.notify('window.sessionBound', { agent, sessionId });
     this.#d.onBound(agent, sessionId);
+    return true;
+  }
+
+  /**
+   * 데몬이 기억하는 이 창의 세션(hello 응답)을 받아요 — 아직 아무것도 안 묶였을 때만.
+   * 확장 호스트만 다시 시작한 창(«확장 다시 시작»·창 다시 로드)은 재개 요청 없이 켜져 자기 세션을 몰라요.
+   */
+  adoptRemembered(agent: AgentKind, sessionId: string): boolean {
+    if (agentOfRole(this.#d.config().role) !== agent) return false;
+    const ok = this.#bind(agent, sessionId, 'remembered');
+    if (ok) this.#d.log.info(`adopted remembered ${agent} session ${sessionId}`);
+    return ok;
   }
 
   /** 데몬 알림 agent.openSession — 맞는 역할 창에서만, 한 번에 하나씩 */

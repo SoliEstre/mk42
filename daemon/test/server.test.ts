@@ -182,6 +182,7 @@ test('window.open: new session → slot workspace launch → pending delivered o
   // 새 창의 확장이 붙어요
   const agent = await client(ctx);
   const hello = await agent.hello({ role: 'agent-claude', slotId, folderPath: ctx.project, workspaceFile: wsFile });
+  assert.equal(hello.sessionId, undefined, 'new session: nothing to remember yet');
   const open = await agent.waitFor('agent.openSession');
   assert.equal(open.newSession, true);
   assert.equal(open.agent, 'claude');
@@ -222,6 +223,14 @@ test('window.open: new session → slot workspace launch → pending delivered o
   await until(() => !ctx.core.windows().some((w) => w.windowId === hello.windowId), 2000, 'window removed');
   const wins = await hub.request('windows.list', {});
   assert.ok(!wins.some((w) => w.windowId === hello.windowId));
+
+  // 확장 호스트만 다시 시작(«확장 다시 시작»): 세션을 모르는 채 다시 hello → 슬롯의 세션을 돌려받고, 재개 요청은 없어요
+  const again = await client(ctx);
+  const rehello = await again.hello({ role: 'agent-claude', slotId, folderPath: ctx.project, workspaceFile: wsFile });
+  assert.equal(rehello.sessionId, 'sess-1', 'hello returns the slot session');
+  await delay(20);
+  assert.equal(again.notifications.filter((n) => n.method === 'agent.openSession').length, 0, 'no resume request on re-hello');
+  again.close();
 });
 
 test('window.open: existing session without window → new slot bound to session; reopen reuses the slot', async () => {
@@ -240,6 +249,7 @@ test('window.open: existing session without window → new slot bound to session
 
   const agent = await client(ctx);
   const hello = await agent.hello({ role: 'agent-codex', slotId, folderPath: ctx.project });
+  assert.equal(hello.sessionId, 'thread-7', 'hello returns the session filled from the slot');
   const open = await agent.waitFor('agent.openSession');
   assert.equal(open.sessionId, 'thread-7');
   assert.equal(open.agent, 'codex');

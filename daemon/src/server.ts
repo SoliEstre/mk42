@@ -1420,6 +1420,8 @@ export class DaemonCore {
       this.#log.warn(`onWindowHello failed: ${errMsg(e)}`);
     }
     const result: HelloResult = { protocolVersion: PROTOCOL_VERSION, daemonVersion: DAEMON_VERSION, windowId };
+    // 확장 호스트만 다시 시작한 창은 자기 세션을 몰라요 — 슬롯에 기록된 세션을 알려 줘요(창이 실어 보낸 게 있으면 그대로)
+    if (agent && info.sessionId) result.sessionId = info.sessionId;
     const proof = challenge === undefined ? undefined : this.#proof(client, challenge);
     if (proof !== undefined) result.proof = proof;
     return result;

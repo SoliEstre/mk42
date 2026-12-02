@@ -81,6 +81,11 @@ export class DaemonClient {
   get daemonVersion(): string | undefined {
     return this.#hello?.daemonVersion;
   }
+  /** 데몬이 기억하는 이 창의 세션(hello 응답, 에이전트 창만 — 옛 데몬은 없음) */
+  get rememberedSessionId(): string | undefined {
+    const s = this.#hello?.sessionId;
+    return typeof s === 'string' && s ? s : undefined;
+  }
   get lastError(): string | undefined {
     return this.#lastError;
   }

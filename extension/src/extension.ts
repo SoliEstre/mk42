@@ -195,6 +195,10 @@ export function activate(context: vscode.ExtensionContext): void {
     daemon.onStateChange((s) => {
       refreshStatus();
       if (s === 'connected') {
+        // 확장 호스트만 다시 시작한 창: 데몬이 기억하는 이 창의 세션으로 작업·실행 보기를 되살려요(이미 묶였으면 그대로)
+        const agent = agentOfRole(cfg.role);
+        const remembered = daemon.rememberedSessionId;
+        if (agent && remembered) controller?.adoptRemembered(agent, remembered);
         sendWindowStatus();
         void windowTitle?.refresh();
       }
