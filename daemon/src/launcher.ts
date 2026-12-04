@@ -3,7 +3,7 @@ import { spawn as nodeSpawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { promises as fsp, readdirSync } from 'node:fs';
 import { dirname, join, resolve, win32 } from 'node:path';
-import type { WindowRole } from '@mark42/protocol';
+import { AGENT_EXTENSION_IDS, AGENT_KINDS, agentOfRole, isAgentRole, type AgentKind, type WindowRole } from '@mark42/protocol';
 import { pathKey, samePath } from '@mark42/protocol/paths';
 import type { AppInstall, AppProduct, DaemonSettings } from './registry.ts';
 import type { DownloadProgressFn } from './gallery.ts';
@@ -24,13 +24,28 @@ import {
 import { ensureArgvLocale, mk42ArgvJsonPath } from './argvJson.ts';
 import { ensureLanguagePacksJson } from './languagePacks.ts';
 import { osUiLanguage, type UiLanguage } from './i18n.ts';
-import type { LaunchProgressLike, LaunchStepEnd, LaunchTicket } from './launchProgress.ts';
+import type { LaunchProgressLike, LaunchStepEnd, LaunchStepId, LaunchTicket } from './launchProgress.ts';
 import { applyManagedUserSettings, userDefaultUserDataDir } from './userData.ts';
 import { defaultProcessIdLister, type ProcessIdLister } from './processes.ts';
 
 /** 확장 ID — ~/.vscode/extensions 폴더 이름(anthropic.claude-code-2.1.301-win32-x64, openai.chatgpt-26.1007.21434-win32-x64)으로 확인 */
-export const CLAUDE_EXTENSION_ID = 'anthropic.claude-code';
-export const CODEX_EXTENSION_ID = 'openai.chatgpt';
+export const CLAUDE_EXTENSION_ID = AGENT_EXTENSION_IDS.claude;
+export const CODEX_EXTENSION_ID = AGENT_EXTENSION_IDS.codex;
+/** Google Antigravity(Gemini) — 범용 VSIX(플랫폼 판 없음). R1 목록에는 없고 agent-antigravity 창을 띄울 때만 깔아요(D56) */
+export const ANTIGRAVITY_EXTENSION_ID = AGENT_EXTENSION_IDS.antigravity;
+
+/** 에이전트 확장 ID → 그 에이전트(소문자 비교). 에이전트 확장이 아니면 undefined */
+export function agentOfExtension(id: string): AgentKind | undefined {
+  const want = id.toLowerCase();
+  return AGENT_KINDS.find((a) => AGENT_EXTENSION_IDS[a] === want);
+}
+
+/** 그 에이전트 확장을 까는 동안 준비 진행 창에 보이는 단계 */
+export type AgentExtensionStepId = `${AgentKind}-extension` & LaunchStepId;
+
+export function agentExtensionStep(agent: AgentKind): AgentExtensionStepId {
+  return `${agent}-extension`;
+}
 
 /**
  * R1 — 버전별 확장 폴더에 첫 실행 때 깔아 둘 에이전트 확장 (WBS 3.4). 한국어 언어 팩은 Windows 표시 언어가 한국어일 때만
@@ -47,23 +62,19 @@ export const ROLE_PROFILES: Record<WindowRole, string | undefined> = {
   hub: undefined,
   'agent-claude': 'Agent-Claude',
   'agent-codex': 'Agent-Codex',
+  'agent-antigravity': 'Agent-Antigravity',
   editor: 'Editor',
 };
 
 /**
- * R4 «한 창에 확장 하나» 임시방편 — 역할별로 끌 에이전트 확장 (architecture §3: hub·editor는 둘 다 끔).
+ * R4 «한 창에 확장 하나» 임시방편 — 역할별로 끌 에이전트 확장 (architecture §3: hub·editor는 모두 끔).
+ * 에이전트 창은 제 확장만 남기고 다른 에이전트 확장을 모두 꺼요 — Antigravity는 창마다 agy 허브를 띄워서 다른 창에서는 꼭 꺼요(D56).
  * 정본은 워크스페이스 범위 «사용 안 함(작업 영역)»이지만 CLI·API가 없어서, PoC는 실행 인자 --disable-extension을 써요.
  * 한계: 앱 재시작 뒤 창 복원(window.restoreWindows)으로 열린 창에는 인자가 없어서 다시 켜져요.
  */
 export function disabledAgentExtensions(role: WindowRole): string[] {
-  switch (role) {
-    case 'agent-claude':
-      return [CODEX_EXTENSION_ID];
-    case 'agent-codex':
-      return [CLAUDE_EXTENSION_ID];
-    default:
-      return [CLAUDE_EXTENSION_ID, CODEX_EXTENSION_ID];
-  }
+  const own = agentOfRole(role);
+  return AGENT_KINDS.filter((a) => a !== own).map((a) => AGENT_EXTENSION_IDS[a]);
 }
 
 /**
@@ -87,8 +98,18 @@ export const AGENT_WINDOW_TRIMMED_BUILTINS: readonly string[] = [
 /** 창 역할에 따라 끌 확장: 다른 에이전트(D31) + (켜 두면) agent 창의 쓰지 않는 기본 확장(D47) */
 export function disabledExtensionsFor(role: WindowRole, settings: { disableOtherAgentExtension?: boolean; trimAgentWindowBuiltins?: boolean }): string[] {
   const out = settings.disableOtherAgentExtension !== false ? disabledAgentExtensions(role) : [];
-  if (settings.trimAgentWindowBuiltins === true && (role === 'agent-claude' || role === 'agent-codex')) out.push(...AGENT_WINDOW_TRIMMED_BUILTINS);
+  if (settings.trimAgentWindowBuiltins === true && isAgentRole(role)) out.push(...AGENT_WINDOW_TRIMMED_BUILTINS);
   return out;
+}
+
+/** R1 목록 밖에서 그 역할의 창을 띄울 때만 까는 에이전트 확장 — agent-antigravity 창의 Antigravity(D56) */
+export function onDemandExtensionsFor(role: WindowRole): string[] {
+  return role === 'agent-antigravity' ? [ANTIGRAVITY_EXTENSION_ID] : [];
+}
+
+/** 창을 띄울 때 빠졌으면 검증해서 깔 에이전트 확장(Mk42 앱) — R1 목록 + 그 역할의 필요할 때 깔기 */
+export function verifiedExtensionsFor(role: WindowRole): string[] {
+  return [...REQUIRED_EXTENSIONS, ...onDemandExtensionsFor(role)];
 }
 
 export interface DiscoveredInstall extends AppInstall {
@@ -576,7 +597,7 @@ export class AppLauncher implements AppLauncherLike {
   }
 
   /** 뒤에서 하는 설치의 Promise를 단계로 — 끝나면 done/failed/skipped */
-  #trackStep(ticket: LaunchTicket | undefined, id: 'codex-extension' | 'claude-extension', p: Promise<unknown>): void {
+  #trackStep(ticket: LaunchTicket | undefined, id: AgentExtensionStepId, p: Promise<unknown>): void {
     if (!ticket) return;
     ticket.start(id);
     p.then(
@@ -630,14 +651,15 @@ export class AppLauncher implements AppLauncherLike {
         const lang = await this.#uiLanguage();
         languageReady = this.#prepareLanguage(target, lang, ticket).catch((e) => this.#opts.log?.warn(`language prep: ${errMsg(e)}`));
         // 에이전트 확장은 검증해서 깔아야 해요 — 빠졌으면 업데이트 확인이 검증한 뒤 깔아요(확인 못 하면 창에서 사용자에게 물어요).
-        // 덧층이 사이드로드로 마련하는 확장만 여기서 바로 깔아요
+        // 덧층이 사이드로드로 마련하는 확장만 여기서 바로 깔아요. Antigravity는 그 창을 띄울 때만(필요할 때 깔기, D56)
         const overlay = this.#opts.overlay;
         const sideloadIds = overlay?.sideloadIds ?? [];
-        const verified = [CLAUDE_EXTENSION_ID, CODEX_EXTENSION_ID].filter((id) => !sideloadIds.includes(id));
+        const verified = verifiedExtensionsFor(req.role).filter((id) => !sideloadIds.includes(id));
         for (const id of await missingExtensions(extensionsDir, verified).catch(() => [])) {
           const r = this.#opts.onVerifiedExtensionMissing?.(id);
-          if (r && typeof (r as Promise<unknown>).then === 'function') {
-            this.#trackStep(ticket, id === CODEX_EXTENSION_ID ? 'codex-extension' : 'claude-extension', r as Promise<unknown>);
+          const agent = agentOfExtension(id);
+          if (agent && r && typeof (r as Promise<unknown>).then === 'function') {
+            this.#trackStep(ticket, agentExtensionStep(agent), r as Promise<unknown>);
           }
         }
         const background = requiredExtensions(lang).filter((id) => id !== KOREAN_LANGUAGE_PACK_ID && !verified.includes(id));
@@ -664,8 +686,15 @@ export class AppLauncher implements AppLauncherLike {
         }
       }
     } else if (dirs.managed && userDataDir && extensionsDir && settings.installExtensions !== false)
-      // 덧층이 정한 다른 앱의 확장 폴더 — 필요한 확장을 깔아요
-      await this.#extensions.ensure({ exe: install.exe, userDataDir, extensionsDir, sharedDataDir, agentPluginsDir, ids: requiredExtensions(await this.#uiLanguage()) });
+      // 덧층이 정한 다른 앱의 확장 폴더 — 필요한 확장을 깔아요(Antigravity는 그 창을 띄울 때만)
+      await this.#extensions.ensure({
+        exe: install.exe,
+        userDataDir,
+        extensionsDir,
+        sharedDataDir,
+        agentPluginsDir,
+        ids: [...requiredExtensions(await this.#uiLanguage()), ...onDemandExtensionsFor(req.role)],
+      });
     // Mark42 확장 .vsix: Mark42가 맡은 확장 폴더(버전별 또는 settings.apps에 직접 지정)에 깔고, 깔렸으면 개발 경로를 붙이지 않아요.
     // 사용자 기본 ~/.vscode/extensions(확장 폴더 지정 없음)에는 깔지 않아요.
     let packaged = false;

@@ -51,6 +51,8 @@ export interface SessionsListParams {
   agent?: AgentKind;
   includeSubagents?: boolean;
   limit?: number;
+  /** true면 인덱서 목록 읽기가 실패할 때 빈 목록 대신 오류로 답해요 — «열기 전 목록»을 찍는 묶기(Antigravity)가 실패를 빈 폴더로 오해하지 않게(2026-12-04) */
+  strict?: boolean;
 }
 
 export interface WindowOpenParams {
@@ -101,6 +103,12 @@ export interface RequestMap {
   'folders.remove': { params: { folderId: string }; result: Empty };
   'sessions.list': { params: SessionsListParams; result: SessionSummary[] };
   'windows.list': { params: Empty; result: WindowInfo[] };
+  /**
+   * 목록에서 «새로 생긴 세션»을 찾아 묶는 창(Antigravity — 프로세스로 대화를 가릴 수 없어요)이 묶기 전에 묻는 요청(2026-12-04).
+   * 데몬이 한 번에 하나씩 판정해요: 다른 연결된 창이 같은 에이전트의 그 세션을 쥐고 있으면 ok:false(묶지 않음),
+   * 아니면 window.sessionBound와 똑같이 이 창·슬롯에 묶고 ok:true. 옛 데몬은 METHOD_NOT_FOUND — 창은 묶지 않아요.
+   */
+  'window.claimSession': { params: { agent: AgentKind; sessionId: string }; result: { ok: boolean } };
   'window.open': { params: WindowOpenParams; result: WindowOpenResult };
   'editor.route': { params: EditorRouteParams; result: EditorRouteResult };
   'pinned.list': { params: Empty; result: PinnedSession[] };

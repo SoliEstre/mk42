@@ -30,3 +30,19 @@ test('isSmokeRecord validates shape', () => {
   assert.match(smokePrompt('abc'), /\[m42-smoke-abc\]$/);
   assert.match(smokePrompt('abc', koT), /^Mark42 스모크 테스트예요\..* \[m42-smoke-abc\]$/);
 });
+
+test('command send (Antigravity): needs request, setting, sender not none and no failed smoke — not window focus', () => {
+  const cmd: SendGateInput = { ...base, sendVia: 'command' };
+  assert.deepEqual(gateSend(cmd), { send: true, sender: 'command' });
+  // mark42.sender 'none' = 자동 전송 끄기 — 명령으로 보내는 어댑터도 지켜요
+  assert.deepEqual(gateSend({ ...cmd, sender: 'none' }), { send: false, reason: 'sender-none' });
+  assert.deepEqual(gateSend({ ...cmd, sender: 'none', windowFocused: false }), { send: false, reason: 'sender-none' });
+  assert.deepEqual(gateSend({ ...cmd, windowFocused: false }), { send: true, sender: 'command' });
+  assert.deepEqual(gateSend({ ...cmd, requested: false }), { send: false, reason: 'not-requested' });
+  assert.deepEqual(gateSend({ ...cmd, settingEnabled: false }), { send: false, reason: 'disabled' });
+  assert.deepEqual(gateSend({ ...cmd, smoke: { ok: false, at: 'x', sender: 'command' } }), { send: false, reason: 'smoke-failed' });
+  // osKeys(기본·명시) 판정은 그대로
+  assert.deepEqual(gateSend({ ...base, sendVia: 'osKeys', windowFocused: false }), { send: false, reason: 'not-focused' });
+  assert.deepEqual(gateSend({ ...base, sendVia: 'osKeys', sender: 'none' }), { send: false, reason: 'sender-none' });
+  assert.equal(isSmokeRecord({ ok: true, at: '2026', sender: 'command' }), true);
+});

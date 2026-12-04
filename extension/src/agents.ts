@@ -1,10 +1,11 @@
-// 에이전트 어댑터 — Claude Code / Codex 확장을 공개 명령·URI로만 조작해요.
-// 명령 ID·인자 순서는 설치된 번들(Claude 2.1.301, Codex 26.1007.21434)에서 읽은 내부 계약이라 버전마다 스모크로 확인해요.
+// 에이전트 어댑터 — Claude Code / Codex / Antigravity 확장을 공개 명령·URI로만 조작해요.
+// 명령 ID·인자 순서는 설치된 번들(Claude 2.1.301, Codex 26.1007.21434, Antigravity 1.14.0)에서 읽은 내부 계약이라 버전마다 스모크로 확인해요.
 import * as vscode from 'vscode';
 import type { AgentKind } from '@mark42/protocol';
 import { claudeOpenUri, codexConversationEditorUri, codexThreadUri, isSafeSessionId } from './lib/agentUris.ts';
-import { CLAUDE_EXTENSION_ID, CODEX_EXTENSION_ID } from './lib/role.ts';
+import { ANTIGRAVITY_EXTENSION_ID, CLAUDE_EXTENSION_ID, CODEX_EXTENSION_ID } from './lib/role.ts';
 import { normalizeViewType } from './lib/routing.ts';
+import type { SendVia } from './lib/smoke.ts';
 import type { Logger } from './log.ts';
 import type { OsKeySender, SendResult } from './sender.ts';
 
@@ -17,7 +18,15 @@ export interface FillResult {
    * 엉뚱한 입력창에 Enter를 치고 «보냈다»고 보고하지 않게 해요.
    */
   sendable?: boolean;
+  /** false면 세션 자체를 열지 못했어요(명령이 없는 판). 없으면 열었어요 */
+  opened?: boolean;
 }
+
+/**
+ * 보내는 길(SendVia): osKeys = 입력창에 포커스를 주고 OS 키(Enter·붙여 넣기)를 쳐요(창이 전경이어야 해요).
+ * command = 확장 명령으로 보내요(포커스·OS 키·클립보드 없음).
+ */
+export type { SendVia };
 
 /** 이 창의 product-scheme URI를 «이 창으로» 돌아오게 바꿔요(windowId 쿼리). 실패하면 그대로. */
 async function toThisWindow(uri: vscode.Uri): Promise<vscode.Uri> {
@@ -38,6 +47,8 @@ function claudePanelTabOpen(): boolean {
 export interface AgentAdapter {
   readonly agent: AgentKind;
   readonly extensionId: string;
+  /** 보내는 길 — gateSend가 이걸 보고 포커스·sender 설정을 따질지 정해요 */
+  readonly sendVia: SendVia;
   installed(): boolean;
   version(): string | undefined;
   /** 세션 열기 + (있으면) 프롬프트 채우기. sessionId 없으면 새 세션 */
@@ -67,6 +78,7 @@ function extVersion(id: string): string | undefined {
 export class ClaudeAdapter implements AgentAdapter {
   readonly agent = 'claude' as const;
   readonly extensionId = CLAUDE_EXTENSION_ID;
+  readonly sendVia = 'osKeys' as const;
   #log: Logger;
   constructor(log: Logger) {
     this.#log = log;
@@ -130,6 +142,7 @@ export class ClaudeAdapter implements AgentAdapter {
 export class CodexAdapter implements AgentAdapter {
   readonly agent = 'codex' as const;
   readonly extensionId = CODEX_EXTENSION_ID;
+  readonly sendVia = 'osKeys' as const;
   #log: Logger;
   constructor(log: Logger) {
     this.#log = log;
@@ -189,6 +202,138 @@ export class CodexAdapter implements AgentAdapter {
   }
 }
 
-export function createAdapters(log: Logger): Record<AgentKind, AgentAdapter> {
-  return { claude: new ClaudeAdapter(log), codex: new CodexAdapter(log) };
+/**
+ * Antigravity(Google, Gemini) 확장 명령 — 번들 1.14.0. openConversation·addContext·triggerSend는 package.json에 없는 숨은 명령이라
+ * 쓰기 전에 getCommands(true)로 있는지 보고, 없으면 «antigravity-no-<명령>»으로 물러나요.
+ * 확장이 activate()에서 내보내는 {csrfToken, port}는 쓰지 않아요(AGENTS.md §5.11 — 토큰은 읽지 않아요). hub RPC·agy 실행도 없어요.
+ */
+export const ANTIGRAVITY_COMMANDS = {
+  /** (workspaceUri?: string) → 새 대화 */
+  newConversation: 'antigravity.startNewConversation',
+  /** (cascadeId?: string, path?: string) → 보기에 포커스 + 그 대화 열기(숨은 명령) */
+  openConversation: 'antigravity.openConversation',
+  /** (...items) → 입력창에 넣기 — 문자열은 글로 들어가요. 확장 안에서 500ms 간격으로 10번까지 다시 해 봐요(숨은 명령) */
+  addContext: 'antigravity.addContext',
+  /** () → 입력창 내용을 보내요(숨은 명령) */
+  triggerSend: 'antigravity.triggerSend',
+  /** ('focus') → 입력창에 포커스 */
+  toggleChatFocus: 'antigravity.toggleChatFocus',
+  /** 보기 antigravity.panel의 자동 포커스 명령 */
+  panelFocus: 'antigravity.panel.focus',
+} as const;
+
+/** 이 창이 든 세션의 패널만 보여 줄 때 부르는 명령(세션 탭의 «열기») — claude-vscode.sidebar.open은 사용자 설정을 바꿔서 쓰지 않아요 */
+export const PANEL_FOCUS_COMMANDS: Record<AgentKind, string> = {
+  claude: 'claudeVSCodeSidebarSecondary.focus',
+  codex: 'chatgpt.openSidebar',
+  antigravity: ANTIGRAVITY_COMMANDS.panelFocus,
+};
+
+/** 대화를 연 뒤 입력창에 넣기 전 잠깐(웹뷰가 그 대화로 바뀌는 시간). addContext가 따로 다시 해 봐서 짧아도 돼요 */
+const ANTIGRAVITY_OPEN_SETTLE_MS = 800;
+
+export interface AntigravityAdapterOptions {
+  /** 새 대화의 작업 영역 폴더(이 창 폴더). 없으면 첫 작업 영역 폴더 */
+  folder?: () => string | undefined;
+  /** 시험에서 줄여요 */
+  settleMs?: number;
+}
+
+/** Antigravity: 명령만으로 열기·채우기·보내기(OS 키·클립보드 없음) */
+export class AntigravityAdapter implements AgentAdapter {
+  readonly agent = 'antigravity' as const;
+  readonly extensionId = ANTIGRAVITY_EXTENSION_ID;
+  readonly sendVia = 'command' as const;
+  #log: Logger;
+  #folder: () => string | undefined;
+  #settleMs: number;
+  constructor(log: Logger, o: AntigravityAdapterOptions = {}) {
+    this.#log = log;
+    this.#folder = o.folder ?? (() => undefined);
+    this.#settleMs = o.settleMs ?? ANTIGRAVITY_OPEN_SETTLE_MS;
+  }
+  installed(): boolean {
+    return vscode.extensions.getExtension(this.extensionId) !== undefined;
+  }
+  version(): string | undefined {
+    return extVersion(this.extensionId);
+  }
+
+  /** 숨은 명령은 판마다 없어질 수 있어요 — 부르기 전에 있는지 봐요 */
+  async #has(command: string): Promise<boolean> {
+    try {
+      return (await vscode.commands.getCommands(true)).includes(command);
+    } catch {
+      return false;
+    }
+  }
+
+  #workspaceUri(): string | undefined {
+    const folder = this.#folder();
+    if (folder) return vscode.Uri.file(folder).toString();
+    return vscode.workspace.workspaceFolders?.find((f) => f.uri.scheme === 'file')?.uri.toString();
+  }
+
+  async open(sessionId: string | undefined, fillText: string | undefined): Promise<FillResult> {
+    if (sessionId !== undefined && !isSafeSessionId(sessionId)) throw new Error(`invalid session id`);
+    await ensureActive(this.extensionId);
+    if (sessionId === undefined) {
+      if (!(await this.#has(ANTIGRAVITY_COMMANDS.newConversation))) return { filled: false, opened: false, detail: 'antigravity-no-startNewConversation' };
+      const ws = this.#workspaceUri();
+      await vscode.commands.executeCommand(ANTIGRAVITY_COMMANDS.newConversation, ...(ws ? [ws] : []));
+    } else {
+      if (!(await this.#has(ANTIGRAVITY_COMMANDS.openConversation))) return { filled: false, opened: false, detail: 'antigravity-no-openConversation' };
+      await vscode.commands.executeCommand(ANTIGRAVITY_COMMANDS.openConversation, sessionId);
+    }
+    if (fillText === undefined) return { filled: true };
+    await sleep(this.#settleMs);
+    return this.fill(sessionId, fillText);
+  }
+
+  /** 지금 보이는 대화의 입력창에 넣어요(addContext는 그 웹뷰 입력창으로만 가요 — 그래서 그대로 보낼 수 있어요) */
+  async fill(_sessionId: string | undefined, text: string): Promise<FillResult> {
+    if (!(await this.#has(ANTIGRAVITY_COMMANDS.addContext))) return { filled: false, detail: 'antigravity-no-addContext' };
+    try {
+      await vscode.commands.executeCommand(ANTIGRAVITY_COMMANDS.addContext, text);
+    } catch (e) {
+      this.#log.warn(`antigravity.addContext failed: ${e instanceof Error ? e.message : String(e)}`);
+      return { filled: false, detail: 'antigravity-addContext-failed' };
+    }
+    return { filled: true, sendable: true };
+  }
+
+  async focusInput(): Promise<void> {
+    if (await this.#has(ANTIGRAVITY_COMMANDS.toggleChatFocus)) {
+      try {
+        await vscode.commands.executeCommand(ANTIGRAVITY_COMMANDS.toggleChatFocus, 'focus');
+        return;
+      } catch {
+        // 아래 보기 포커스로
+      }
+    }
+    await vscode.commands.executeCommand(ANTIGRAVITY_COMMANDS.panelFocus).then(undefined, () => {});
+  }
+
+  /** 명령으로 보내요 — sender(OS 키)는 쓰지 않아요. pendingText가 있으면 먼저 넣어요 */
+  async send(_sender: OsKeySender, pendingText: string | undefined): Promise<SendResult> {
+    if (pendingText !== undefined) {
+      const f = await this.fill(undefined, pendingText);
+      if (!f.filled) return { ok: false, detail: f.detail ?? 'not filled' };
+    }
+    if (!(await this.#has(ANTIGRAVITY_COMMANDS.triggerSend))) return { ok: false, detail: 'antigravity-no-triggerSend' };
+    try {
+      await vscode.commands.executeCommand(ANTIGRAVITY_COMMANDS.triggerSend);
+    } catch (e) {
+      return { ok: false, detail: `antigravity.triggerSend failed: ${e instanceof Error ? e.message : String(e)}` };
+    }
+    return { ok: true, detail: 'triggerSend' };
+  }
+}
+
+export function createAdapters(log: Logger, o: { folder?: () => string | undefined } = {}): Record<AgentKind, AgentAdapter> {
+  return {
+    claude: new ClaudeAdapter(log),
+    codex: new CodexAdapter(log),
+    antigravity: new AntigravityAdapter(log, { folder: o.folder }),
+  };
 }

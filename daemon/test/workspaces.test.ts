@@ -25,6 +25,11 @@ test('workspaces: file path per role and slot', () => {
     roleWorkspacePath({ home, role: 'agent-claude', folderPath: FOLDER, slotId: 'ab12' }),
     join(home, 'roles', id, 'agent-claude.ab12.code-workspace'),
   );
+  assert.equal(
+    roleWorkspacePath({ home, role: 'agent-antigravity', folderPath: FOLDER, slotId: 'cd34' }),
+    join(home, 'roles', id, 'agent-antigravity.cd34.code-workspace'),
+  );
+  assert.throws(() => roleWorkspacePath({ home, role: 'agent-antigravity', folderPath: FOLDER }), /slotId/);
   assert.equal(roleWorkspacePath({ home, role: 'hub' }), join(home, 'roles', '_hub', 'hub.code-workspace'));
   assert.throws(() => roleWorkspacePath({ home, role: 'agent-codex', folderPath: FOLDER }), /slotId/);
   assert.throws(() => roleWorkspacePath({ home, role: 'agent-codex', folderPath: FOLDER, slotId: '../x' }), /slotId/);
@@ -49,6 +54,17 @@ test('workspaces: managed settings per role', () => {
   const codex = managedSettings({ role: 'agent-codex', folderPath: FOLDER, slotId: 's2' });
   assert.equal(codex['claudeCode.preferredLocation'], undefined);
   assert.equal(codex['workbench.secondarySideBar.defaultVisibility'], 'maximizedInWorkspace');
+
+  // D56: Antigravity 창도 에이전트 창 배치 그대로(보조 사이드바 최대화·활동 막대 숨김), Claude 설정은 없어요
+  const antigravity = managedSettings({ role: 'agent-antigravity', folderPath: FOLDER, slotId: 's3' });
+  assert.equal(antigravity['mark42.role'], 'agent-antigravity');
+  assert.equal(antigravity['mark42.slotId'], 's3');
+  assert.equal(antigravity['claudeCode.preferredLocation'], undefined);
+  assert.equal(antigravity['workbench.secondarySideBar.defaultVisibility'], 'maximizedInWorkspace');
+  assert.equal(antigravity['workbench.secondarySideBar.forceMaximized'], true);
+  assert.equal(antigravity['workbench.activityBar.location'], 'hidden');
+  assert.equal(antigravity['workbench.view.alwaysShowHeaderActions'], true);
+  assert.equal(antigravity['extensions.autoRestart'], false);
 
   const editor = managedSettings({ role: 'editor', folderPath: FOLDER });
   assert.equal(editor['workbench.secondarySideBar.defaultVisibility'], 'hidden');
@@ -81,6 +97,7 @@ test('workspaces: merge keeps user keys (theme) and rewrites only managed keys',
 test('workspaces: Mk42 title prefix per role and Mk42 colors merged into the user’s color customizations', () => {
   assert.equal(roleWindowTitle('agent-claude'), '[Mk42 Claude${mark42Session}] ${dirty}${activeEditorShort}${separator}${rootName}');
   assert.equal(roleWindowTitle('agent-codex'), '[Mk42 Codex${mark42Session}] ${dirty}${activeEditorShort}${separator}${rootName}');
+  assert.equal(roleWindowTitle('agent-antigravity'), '[Mk42 Antigravity${mark42Session}] ${dirty}${activeEditorShort}${separator}${rootName}');
   assert.equal(roleWindowTitle('editor'), '[Mk42 편집] ${dirty}${activeEditorShort}${separator}${rootName}', 'session name only in agent windows');
   assert.equal(managedSettings({ role: 'hub' })['window.title'], roleWindowTitle('hub'));
   assert.ok(!roleWindowTitle('editor').includes('${appName}'), 'no «Visual Studio Code» in our titles');

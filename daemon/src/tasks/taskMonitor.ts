@@ -1,6 +1,7 @@
-// 백그라운드 작업 모니터 — Claude·Codex 수집기를 합쳐 tasks.list에 답하고, 싼 stat 서명을 폴링해 바뀌면 알려요.
+// 백그라운드 작업 모니터 — 에이전트(Claude·Codex·Antigravity) 수집기를 합쳐 tasks.list에 답하고, 싼 stat 서명을 폴링해 바뀌면 알려요.
 // 에이전트 홈은 읽기만 해요. 폴더·DB가 없거나 줄이 깨져 있어도 빈 목록으로 버텨요.
-import type { TasksListParams, SessionTasks } from '@mark42/protocol';
+import { AGENT_KINDS, assertNever, type AgentKind, type TasksListParams, type SessionTasks } from '@mark42/protocol';
+import { createAntigravityTaskCollector } from './antigravityTasks.ts';
 import { createClaudeTaskCollector, type TaskCollector } from './claudeTasks.ts';
 import { createCodexTaskCollector } from './codexTasks.ts';
 import { compareSessions, DEFAULT_SINCE_MS, MAX_SINCE_MS } from './common.ts';
@@ -12,12 +13,14 @@ export const TASKS_MAX_LIMIT = 100;
 export interface TaskMonitorOptions {
   claudeDir?: string;
   codexHome?: string;
+  /** Antigravity 데이터 폴더(기본 antigravityDataDir()) */
+  antigravityDataDir?: string;
   /** 서명 폴링 간격(기본 4초) */
   pollMs?: number;
   now?: () => number;
   log?: (m: string) => void;
   /** 수집기 바꿔 끼우기(테스트용) */
-  collectors?: { claude?: TaskCollector; codex?: TaskCollector };
+  collectors?: Partial<Record<AgentKind, TaskCollector>>;
 }
 
 export interface TaskMonitor {
@@ -28,10 +31,19 @@ export interface TaskMonitor {
 }
 
 export function createTaskMonitor(opts: TaskMonitorOptions = {}): TaskMonitor {
-  const collectors: { agent: 'claude' | 'codex'; c: TaskCollector }[] = [
-    { agent: 'claude', c: opts.collectors?.claude ?? createClaudeTaskCollector({ claudeDir: opts.claudeDir, now: opts.now }) },
-    { agent: 'codex', c: opts.collectors?.codex ?? createCodexTaskCollector({ codexHome: opts.codexHome, now: opts.now }) },
-  ];
+  const create = (agent: AgentKind): TaskCollector => {
+    switch (agent) {
+      case 'claude':
+        return createClaudeTaskCollector({ claudeDir: opts.claudeDir, now: opts.now });
+      case 'codex':
+        return createCodexTaskCollector({ codexHome: opts.codexHome, now: opts.now });
+      case 'antigravity':
+        return createAntigravityTaskCollector({ dataDir: opts.antigravityDataDir, now: opts.now });
+      default:
+        return assertNever(agent, 'agent');
+    }
+  };
+  const collectors: { agent: AgentKind; c: TaskCollector }[] = AGENT_KINDS.map((agent) => ({ agent, c: opts.collectors?.[agent] ?? create(agent) }));
   let poller: Poller | undefined;
   let stopped = false;
 

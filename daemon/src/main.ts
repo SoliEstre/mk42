@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AuthSecretError, loadOrCreateAuthSecret } from '@mark42/protocol/auth';
-import { claudeConfigDir, codexHome } from '@mark42/protocol/paths';
+import { antigravityDataDir, claudeConfigDir, codexHome } from '@mark42/protocol/paths';
 import { Autostart, LEGACY_TASK_NAME, TASK_NAME } from './autostart.ts';
 import {
   ArgError,
@@ -19,6 +19,7 @@ import {
 import { hubHostExe, hubHostRunning, openHubWindow } from './edge.ts';
 import { errCode } from './fsutil.ts';
 import { readHubPort, saveHubPort, startHubServer, type HubServer } from './hubServer.ts';
+import { createAntigravityIndexer } from './indexers/antigravity.ts';
 import { createClaudeIndexer } from './indexers/claude.ts';
 import { createCodexIndexer } from './indexers/codex.ts';
 import type { SessionIndexer } from './indexers/types.ts';
@@ -181,6 +182,12 @@ async function main(): Promise<number> {
   } catch (e) {
     log.error(`codex indexer init failed: ${errMsg(e)}`);
   }
+  try {
+    // Antigravity 확장 hub의 conversation_summaries.db 읽기 전용(D56) — 확장을 안 썼으면 빈 목록
+    indexers.push(createAntigravityIndexer({ dataDir: antigravityDataDir(), log: indexerLog('antigravity') }));
+  } catch (e) {
+    log.error(`antigravity indexer init failed: ${errMsg(e)}`);
+  }
 
   // 아래 에이전트 확장 업데이트가 만들어진 뒤에 이어 붙여요(빠진 Claude Code는 검증해서 깔아요)
   let onVerifiedExtensionMissing: (id: string) => Promise<LaunchStepEnd> | undefined = () => undefined;
@@ -256,9 +263,14 @@ async function main(): Promise<number> {
     log: log.child('self-update'),
   });
 
-  // 백그라운드 작업(워크플로우·서브에이전트) 모니터 — ~/.claude·~/.codex 읽기 전용
+  // 백그라운드 작업(워크플로우·서브에이전트) 모니터 — ~/.claude·~/.codex·Antigravity 데이터 폴더 읽기 전용
   const taskLog = log.child('tasks');
-  const tasks = createTaskMonitor({ claudeDir: claudeConfigDir(), codexHome: codexHome(), log: (m) => taskLog.info(m) });
+  const tasks = createTaskMonitor({
+    claudeDir: claudeConfigDir(),
+    codexHome: codexHome(),
+    antigravityDataDir: antigravityDataDir(),
+    log: (m) => taskLog.info(m),
+  });
 
   let boot: BootResumeHandle | undefined;
   let shutdown: (signal: string, exitCode?: number) => Promise<void> = async () => undefined;

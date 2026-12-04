@@ -155,6 +155,7 @@ await fsp.writeFile(
     '',
     '처음 설치한 PC에서는 Mk42 창을 처음 띄울 때 한국어 언어팩·Codex·Claude Code 확장을 받아요(인터넷 필요).',
     'Claude Code·Codex는 깔기 전에 공식 판의 기준 해시와 대조하고, 기준이 없으면 설치 전에 확인을 물어요.',
+    'Antigravity(Gemini) 확장은 처음부터 깔지 않고, Antigravity 창을 처음 띄울 때 같은 방식(대조·확인)으로 받아요.',
     '',
   ].join('\r\n'),
 );

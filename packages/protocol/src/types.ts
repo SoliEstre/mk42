@@ -1,12 +1,50 @@
 // 공용 데이터 타입(데몬·확장·통합 창)
 
-export type AgentKind = 'claude' | 'codex';
-export type WindowRole = 'hub' | 'agent-claude' | 'agent-codex' | 'editor';
+/**
+ * 에이전트 종류의 정본 목록(표시 순서). 새 에이전트는 여기와 AGENT_EXTENSION_IDS에만 더하면 타입·역할·판별이 따라와요.
+ * antigravity = Google Antigravity 확장(Gemini) — 2026-12-04
+ */
+export const AGENT_KINDS = ['claude', 'codex', 'antigravity'] as const;
+export type AgentKind = (typeof AGENT_KINDS)[number];
+export type AgentRole = `agent-${AgentKind}`;
+export type WindowRole = 'hub' | AgentRole | 'editor';
 
-export const AGENT_ROLES: Record<AgentKind, WindowRole> = {
+export const AGENT_ROLES: Record<AgentKind, AgentRole> = {
   claude: 'agent-claude',
   codex: 'agent-codex',
+  antigravity: 'agent-antigravity',
 };
+
+/** 에이전트 창에서 도는 확장(소문자 — 확장 폴더 비교는 소문자로 해요) */
+export const AGENT_EXTENSION_IDS: Record<AgentKind, string> = {
+  claude: 'anthropic.claude-code',
+  codex: 'openai.chatgpt',
+  antigravity: 'google.google-antigravity',
+};
+
+export const WINDOW_ROLES: readonly WindowRole[] = ['hub', ...AGENT_KINDS.map((a) => AGENT_ROLES[a]), 'editor'];
+
+export function isAgentKind(v: unknown): v is AgentKind {
+  return typeof v === 'string' && (AGENT_KINDS as readonly string[]).includes(v);
+}
+
+export function isWindowRole(v: unknown): v is WindowRole {
+  return typeof v === 'string' && (WINDOW_ROLES as readonly string[]).includes(v);
+}
+
+export function isAgentRole(role: unknown): role is AgentRole {
+  return agentOfRole(role) !== undefined;
+}
+
+/** 에이전트 창 역할 → 에이전트(아니면 undefined) */
+export function agentOfRole(role: unknown): AgentKind | undefined {
+  return AGENT_KINDS.find((a) => AGENT_ROLES[a] === role);
+}
+
+/** switch의 빠진 경우를 컴파일러가 잡게 — default에서 assertNever(x) */
+export function assertNever(x: never, what = 'value'): never {
+  throw new Error(`unexpected ${what}: ${String(x)}`);
+}
 
 export interface Folder {
   /** 정규화 경로의 sha256 앞 16자 */
@@ -92,7 +130,12 @@ export interface CodexSettings {
   serviceTier?: string;
 }
 
-export type AgentSettings = ClaudeSettings | CodexSettings;
+/** Antigravity는 모델·모드를 확장(hub)이 대화마다 쥐고 있어 밖에서 바꿀 길이 없어요 — 지금은 기록만(복원 안 함) */
+export interface AntigravitySettings {
+  model?: string;
+}
+
+export type AgentSettings = ClaudeSettings | CodexSettings | AntigravitySettings;
 
 export interface PinnedSession {
   id: string;

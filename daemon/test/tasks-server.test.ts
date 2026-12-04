@@ -57,8 +57,11 @@ test('parseTasksListParams: accepts valid params, rejects bad ones', () => {
     sinceMs: 0,
     limit: 100,
   });
+  assert.deepEqual(parseTasksListParams({ agent: 'antigravity' }), { agent: 'antigravity' }, 'every agent kind (D56)');
+  assert.deepEqual(parseTasksListParams({ agent: 'claude' }), { agent: 'claude' });
   const bad: unknown[] = [
     { agent: 'gpt' },
+    { agent: 'agent-antigravity' },
     { sessionId: '' },
     { sessionId: 'x'.repeat(129) },
     { sessionId: 5 },

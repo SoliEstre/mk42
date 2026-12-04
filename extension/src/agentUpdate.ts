@@ -1,4 +1,4 @@
-// 에이전트 창의 «업데이트 확인·적용» 단추(에이전트 패널 제목줄, 최대화 단추 옆). 이 창의 에이전트 확장(Claude Code·Codex)이 실행 중인
+// 에이전트 창의 «업데이트 확인·적용» 단추(에이전트 패널 제목줄, 최대화 단추 옆). 이 창의 에이전트 확장(Claude Code·Codex·Antigravity)이 실행 중인
 // 버전보다 높은 버전이 확장 폴더에 깔려 있으면 «업데이트 적용»으로 바뀌어요. 아니면 누르면 데몬에 지금 확인을 맡기고
 // (extensions.checkUpdates — 갤러리 판을 데몬이 검증해서 깔아요), 새 버전이 깔리면 적용할지 물어요.
 // 적용: 밖(CLI·데몬)에서 깐 새 버전은 «확장 다시 로드»(restartExtensionHost)로는 안 바뀌어요(확장 목록을 다시 읽지 않아요) — Mk42 패치의
@@ -8,7 +8,7 @@
 import { promises as fsp } from 'node:fs';
 import { dirname, join } from 'node:path';
 import * as vscode from 'vscode';
-import type { AgentExtensionUpdate, DaemonApi, WindowRole } from '@mark42/protocol';
+import { AGENT_EXTENSION_IDS, type AgentExtensionUpdate, type DaemonApi, type WindowRole } from '@mark42/protocol';
 import { compareVersions, newestVersion } from './lib/extVersions.ts';
 import type { Logger } from './log.ts';
 
@@ -29,6 +29,8 @@ export const RESTART_UPDATED_COMMAND = 'mark42.extensions.restartUpdated';
 const AGENTS: Partial<Record<WindowRole, { id: string; name: string; views: readonly string[] }>> = {
   'agent-claude': { id: 'anthropic.claude-code', name: 'Claude Code', views: ['claudeVSCodeSidebarSecondary', 'claudeVSCodeSidebar'] },
   'agent-codex': { id: 'openai.chatgpt', name: 'Codex', views: ['chatgpt.sidebarSecondaryView', 'chatgpt.sidebarView'] },
+  // 보기 하나(antigravity.panel) — Mark42 컨테이너로 옮겨도 보기 ID는 같아요
+  'agent-antigravity': { id: AGENT_EXTENSION_IDS.antigravity, name: 'Antigravity', views: ['antigravity.panel'] },
 };
 
 function verificationLabel(v: string): string | undefined {

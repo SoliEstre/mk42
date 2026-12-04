@@ -173,6 +173,8 @@ export const state = {
   commandImpl: new Map<string, (...a: unknown[]) => unknown>(),
   /** createStatusBarItem으로 만든 항목(만든 순서) */
   statusItems: [] as StubStatusItem[],
+  /** window.setStatusBarMessage — disposed: 치웠는지 */
+  statusMessages: [] as { text: string; disposed: boolean }[],
   /** registerWebviewViewProvider로 등록한 보기 공급자 */
   webviewViewProviders: new Map<string, { resolveWebviewView(view: unknown): unknown }>(),
   /** createTreeView로 만든 트리 보기 — changes: 공급자가 onDidChangeTreeData를 쏜 횟수 */
@@ -272,6 +274,7 @@ export function reset(): void {
   state.activeTextEditor = undefined;
   state.commandImpl.clear();
   state.statusItems = [];
+  state.statusMessages = [];
   state.webviewViewProviders.clear();
   state.treeViews.clear();
   state.l10nBundle = KO_BUNDLE;
@@ -316,6 +319,11 @@ export const window = {
     return state.activeTextEditor;
   },
   createOutputChannel: () => ({ info() {}, warn() {}, error() {}, debug() {}, show() {}, dispose() {} }),
+  setStatusBarMessage: (text: string) => {
+    const rec = { text, disposed: false };
+    state.statusMessages.push(rec);
+    return { dispose: () => void (rec.disposed = true) };
+  },
   createStatusBarItem: (id?: string) => {
     const it: StubStatusItem = {
       id,

@@ -1,32 +1,43 @@
 // 역할 판별·WindowInfo 조립 — vscode에 의존하지 않는 로직이에요(역할 워크스페이스 신뢰 판단만 파일 시스템 realpath를 봐요).
 import { realpathSync } from 'node:fs';
 import { posix, win32 } from 'node:path';
-import { CAPABILITY_QUIT_FOR_UPDATE, type AgentKind, type ExtensionVersion, type WindowInfo, type WindowRole } from '@mark42/protocol';
+import {
+  AGENT_EXTENSION_IDS,
+  AGENT_KINDS,
+  CAPABILITY_QUIT_FOR_UPDATE,
+  WINDOW_ROLES,
+  agentOfRole as protocolAgentOfRole,
+  isWindowRole,
+  type AgentKind,
+  type AgentRole,
+  type ExtensionVersion,
+  type WindowInfo,
+  type WindowRole,
+} from '@mark42/protocol';
 import { defaultMark42Home, pathKey } from '@mark42/protocol/paths';
 import { sourceText, type Translate } from './l10n.ts';
 
-export const CLAUDE_EXTENSION_ID = 'anthropic.claude-code';
-export const CODEX_EXTENSION_ID = 'openai.chatgpt';
+export const CLAUDE_EXTENSION_ID = AGENT_EXTENSION_IDS.claude;
+export const CODEX_EXTENSION_ID = AGENT_EXTENSION_IDS.codex;
+export const ANTIGRAVITY_EXTENSION_ID = AGENT_EXTENSION_IDS.antigravity;
 export const MARK42_EXTENSION_ID = 'mark42.mark42';
-export const TRACKED_EXTENSION_IDS: readonly string[] = [CLAUDE_EXTENSION_ID, CODEX_EXTENSION_ID, MARK42_EXTENSION_ID];
+/** hello로 버전을 알리는 확장 — 에이전트 확장 전부(AGENT_KINDS 순서) + Mark42 */
+export const TRACKED_EXTENSION_IDS: readonly string[] = [...AGENT_KINDS.map((a) => AGENT_EXTENSION_IDS[a]), MARK42_EXTENSION_ID];
 
 export type VirtualDocPlacement = 'agentWindow' | 'auxWindow';
-
-const ROLES: ReadonlySet<string> = new Set<WindowRole>(['hub', 'agent-claude', 'agent-codex', 'editor']);
 
 export function parseRole(v: unknown): WindowRole | undefined {
   if (typeof v !== 'string') return undefined;
   const s = v.trim();
-  return ROLES.has(s) ? (s as WindowRole) : undefined;
+  return isWindowRole(s) ? s : undefined;
 }
 
+/** 에이전트 창 역할 → 에이전트(프로토콜 정본을 그대로 써요) */
 export function agentOfRole(role: WindowRole | undefined): AgentKind | undefined {
-  if (role === 'agent-claude') return 'claude';
-  if (role === 'agent-codex') return 'codex';
-  return undefined;
+  return protocolAgentOfRole(role);
 }
 
-export function isAgentRole(role: WindowRole | undefined): role is 'agent-claude' | 'agent-codex' {
+export function isAgentRole(role: WindowRole | undefined): role is AgentRole {
   return agentOfRole(role) !== undefined;
 }
 
@@ -79,8 +90,10 @@ export interface ScopedValue {
 // 데몬(workspaces.ts roleWorkspacePath)이 만드는 모양 그대로만:
 //   hub    → <home>\roles\_hub\hub.code-workspace
 //   editor → <home>\roles\<folderId 16 hex>\editor.code-workspace
-//   agent  → <home>\roles\<folderId 16 hex>\agent-<claude|codex>.<slotId>.code-workspace
-const ROLE_WS_FILE = /^(hub|agent-claude|agent-codex|editor)(?:\.([A-Za-z0-9_-]{1,64}))?\.code-workspace$/i;
+//   agent  → <home>\roles\<folderId 16 hex>\agent-<에이전트>.<slotId>.code-workspace
+// 역할 이름은 WINDOW_ROLES(AGENT_KINDS에서 나와요)에서 만들어요 — 에이전트를 더하면 신뢰 검사도 따라와요.
+const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+export const ROLE_WS_FILE = new RegExp(`^(${WINDOW_ROLES.map(escapeRe).join('|')})(?:\\.([A-Za-z0-9_-]{1,64}))?\\.code-workspace$`, 'i');
 const HUB_DIR = '_hub';
 const FOLDER_DIR = /^[0-9a-f]{16}$/i;
 const WIN_RESERVED = /^(con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])(\..*)?$/i;
@@ -370,9 +383,17 @@ export function roleLabel(role: WindowRole | undefined, t: Translate = sourceTex
       return t('Claude agent window');
     case 'agent-codex':
       return t('Codex agent window');
+    case 'agent-antigravity':
+      return t('Antigravity agent window');
     case 'editor':
       return t('Editor window');
-    default:
+    case undefined:
       return t('Unmanaged window');
+    default: {
+      // 빠진 역할이 있으면 컴파일러가 잡아요(실행 중에는 던지지 않고 «관리 안 함»으로)
+      const missing: never = role;
+      void missing;
+      return t('Unmanaged window');
+    }
   }
 }

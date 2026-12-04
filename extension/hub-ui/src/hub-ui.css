@@ -20,6 +20,7 @@
   --m42-fb-warn: #9a6700;
   --m42-fb-claude: #c15f3c;
   --m42-fb-codex: #10a37f;
+  --m42-fb-antigravity: #1a73e8;
 
   --m42-bg: var(--vscode-sideBar-background, var(--vscode-editor-background, var(--m42-fb-bg)));
   --m42-fg: var(--vscode-foreground, var(--m42-fb-fg));
@@ -43,6 +44,7 @@
   --m42-link: var(--vscode-textLink-foreground, var(--m42-fb-accent));
   --m42-claude: var(--m42-fb-claude);
   --m42-codex: var(--m42-fb-codex);
+  --m42-antigravity: var(--m42-fb-antigravity);
   --m42-font: var(--vscode-font-family, system-ui, -apple-system, 'Segoe UI', 'Malgun Gothic', sans-serif);
   --m42-font-size: var(--vscode-font-size, 13px);
   --m42-mono: var(--vscode-editor-font-family, ui-monospace, Consolas, monospace);
@@ -71,6 +73,7 @@
     --m42-fb-warn: #fbbf24;
     --m42-fb-claude: #e08a68;
     --m42-fb-codex: #34d3a6;
+    --m42-fb-antigravity: #8ab4f8;
   }
 }
 
@@ -95,6 +98,7 @@
   --m42-fb-warn: #9a6700;
   --m42-fb-claude: #c15f3c;
   --m42-fb-codex: #10a37f;
+  --m42-fb-antigravity: #1a73e8;
   color-scheme: light;
 }
 :root[data-m42-kind='dark'],
@@ -117,6 +121,7 @@
   --m42-fb-warn: #fbbf24;
   --m42-fb-claude: #e08a68;
   --m42-fb-codex: #34d3a6;
+  --m42-fb-antigravity: #8ab4f8;
   color-scheme: dark;
 }
 
@@ -125,11 +130,13 @@ body.vscode-dark,
 body.vscode-high-contrast {
   --m42-claude: #e08a68;
   --m42-codex: #34d3a6;
+  --m42-antigravity: #8ab4f8;
 }
 body.vscode-light,
 body.vscode-high-contrast-light {
   --m42-claude: #c15f3c;
   --m42-codex: #10a37f;
+  --m42-antigravity: #1a73e8;
 }
 
 * {
@@ -410,6 +417,9 @@ body.m42-ws .topbar .update-menu-panel .muted {
 .btn.new-session.codex {
   border-color: color-mix(in srgb, var(--m42-codex) 55%, transparent);
 }
+.btn.new-session.antigravity {
+  border-color: color-mix(in srgb, var(--m42-antigravity) 55%, transparent);
+}
 
 button:focus-visible,
 input:focus-visible,
@@ -642,6 +652,10 @@ input[type='checkbox'] {
   border-color: var(--m42-codex);
   color: var(--m42-codex);
 }
+.agent-chip.antigravity {
+  border-color: var(--m42-antigravity);
+  color: var(--m42-antigravity);
+}
 .badge {
   display: inline-block;
   padding: 0 7px;
@@ -718,6 +732,10 @@ input[type='checkbox'] {
   align-items: center;
   gap: 14px;
   flex-wrap: wrap;
+}
+/* 고칠 설정이 없는 에이전트(Antigravity)의 안내 한 줄 */
+.pinned-opts .settings-note {
+  font-size: 0.9em;
 }
 .prompt-row {
   display: grid;

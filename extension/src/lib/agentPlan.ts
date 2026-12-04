@@ -1,5 +1,5 @@
 // agent.openSession → «채울 텍스트 + 전송 여부» 단계 목록. 설정 복원은 패널에 입력하는 슬래시 명령이에요(보고서 4.4).
-import type { AgentKind, AgentSettings, ClaudeSettings } from '@mark42/protocol';
+import { assertNever, type AgentKind, type AgentSettings, type ClaudeSettings } from '@mark42/protocol';
 
 export interface PromptStep {
   text: string;
@@ -33,6 +33,22 @@ export function claudeSettingCommands(settings: AgentSettings | undefined, newSe
   return out;
 }
 
+/** 에이전트별 설정 복원 명령 — 빠진 에이전트가 있으면 컴파일러가 잡아요 */
+export function settingCommands(agent: AgentKind, settings: AgentSettings | undefined, newSession: boolean): string[] {
+  switch (agent) {
+    case 'claude':
+      return claudeSettingCommands(settings, newSession);
+    case 'codex':
+      // Codex 스레드 설정(model·effort·approval·sandbox)은 app-server가 스레드별로 저장·복원해요(보고서 5.3) — 창에서는 건드리지 않아요.
+      return [];
+    case 'antigravity':
+      // Antigravity는 모델·모드를 확장(hub)이 대화마다 쥐고 있고 밖에서 바꿀 명령이 없어요 — 복원하지 않아요(D56).
+      return [];
+    default:
+      return assertNever(agent, 'agent');
+  }
+}
+
 export function planAgentSteps(input: {
   agent: AgentKind;
   settings?: AgentSettings | undefined;
@@ -40,8 +56,7 @@ export function planAgentSteps(input: {
   newSession: boolean;
   sendAllowed: boolean;
 }): AgentPlan {
-  // Codex 스레드 설정(model·effort·approval·sandbox)은 app-server가 스레드별로 저장·복원해요(보고서 5.3) — 창에서는 건드리지 않아요.
-  const commands = input.agent === 'claude' ? claudeSettingCommands(input.settings, input.newSession) : [];
+  const commands = settingCommands(input.agent, input.settings, input.newSession);
   const prompt = typeof input.prompt === 'string' && input.prompt.trim().length > 0 ? input.prompt : undefined;
   if (!input.sendAllowed) {
     // 채우기만: 입력창은 하나라서 재개 프롬프트만 채우고 설정 명령은 건너뛰어요

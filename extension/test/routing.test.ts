@@ -48,3 +48,12 @@ test('RecentSet suppresses repeats within ttl', () => {
   assert.equal(r.add('a', 500), false);
   assert.equal(r.add('a', 1600), true);
 });
+
+test('antigravity window: its artifact editor stays; files are routed like the other agents', () => {
+  const ag: RouteContext = { ...agent, role: 'agent-antigravity' };
+  assert.deepEqual(
+    decideTabRouting({ kind: 'custom', viewType: 'antigravity.artifactEditor', scheme: 'file', uri: 'file:///c%3A/Users/u/.gemini/antigravity/brain/x/plan.md' }, ag),
+    { action: 'keep', reason: 'agent-surface' },
+  );
+  assert.deepEqual(decideTabRouting(fileTab, ag), { action: 'route', kind: 'file', uri: fileTab.uri });
+});

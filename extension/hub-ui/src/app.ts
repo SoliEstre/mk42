@@ -1,6 +1,7 @@
 // hub UI 화면. 상태는 HubStore가 들고, 여기서는 그리기와 입력 연결만 해요.
 import type {
   AgentKind,
+  AntigravitySettings,
   BackgroundAgent,
   BackgroundRun,
   BackgroundWorkflow,
@@ -12,7 +13,7 @@ import type {
   SessionTasks,
   TokenUsage,
 } from '@mark42/protocol';
-import { AGENT_ROLES, modelEffortText, parseCloneUrl, PINNED_GROUP_MAX } from '@mark42/protocol';
+import { AGENT_ROLES, assertNever, modelEffortText, parseCloneUrl, PINNED_GROUP_MAX } from '@mark42/protocol';
 import { ANCHOR_TTL_MS, anchorElement, Bubble, type Anchor } from './bubble.ts';
 import { clear, confirmButton, el } from './dom.ts';
 import { canPickFolder, isAbsoluteWinPath, looksLikeRepoAddress, pickFolder, pushRecentFolder } from './host-bridge.ts';
@@ -40,6 +41,7 @@ import {
   type HubTab,
   isClaudeEffort,
   isOpen,
+  newSessionButtons,
   isPinnedGroupBy,
   liveStartMs,
   type OpenState,
@@ -1077,7 +1079,7 @@ export class HubApp {
       { cls: 'pinned-opts' },
       el('label', { cls: 'check', attrs: { title: t('pinned.bootResumeTitle') } }, enabled, t('pinned.bootResume')),
       el('label', { cls: 'check', attrs: { title: t('pinned.autoSendTitle') } }, autoSend, t('pinned.autoSend')),
-      ...(p.agent === 'claude' ? this.#claudeSettings(p, update) : this.#codexSettings(p, update)),
+      ...this.#agentSettings(p, update),
       el('label', { cls: 'check', attrs: { title: t('pinned.groupFieldTitle') } }, `${t('pinned.groupField')} `, groupInput),
     );
 
@@ -1106,6 +1108,29 @@ export class HubApp {
     );
 
     return el('li', { cls: ['pinned', !p.enabled && 'disabled'] }, head, opts, promptRow);
+  }
+
+  /** 에이전트별 고정 세션 설정 칸 — 새 에이전트가 다른 에이전트의 편집기로 새지 않게 빠짐없이 나눠요 */
+  #agentSettings(p: PinnedSession, update: (patch: Partial<Omit<PinnedSession, 'id'>>) => void): HTMLElement[] {
+    switch (p.agent) {
+      case 'claude':
+        return this.#claudeSettings(p, update);
+      case 'codex':
+        return this.#codexSettings(p, update);
+      case 'antigravity':
+        return this.#antigravitySettings(p);
+      default:
+        return assertNever(p.agent, 'agent');
+    }
+  }
+
+  /** Antigravity는 모델·모드를 확장이 대화마다 쥐고 있어 고칠 칸이 없어요 — 안내 한 줄과 기록된 모델만 */
+  #antigravitySettings(p: PinnedSession): HTMLElement[] {
+    const st = p.settings as AntigravitySettings;
+    return [
+      el('span', { cls: 'settings-note muted', text: t('settings.antigravityNote') }),
+      st.model ? el('span', { cls: 'chip', attrs: { title: t('settings.antigravityModelTitle') }, text: st.model }) : null,
+    ].filter((x): x is HTMLElement => x !== null);
   }
 
   #claudeSettings(p: PinnedSession, update: (patch: Partial<Omit<PinnedSession, 'id'>>) => void): HTMLElement[] {
@@ -1251,18 +1276,14 @@ export class HubApp {
       el(
         'div',
         { cls: 'row-actions' },
-        el('button', {
-          cls: 'btn new-session claude',
-          attrs: { type: 'button', title: t('folders.newClaude') },
-          text: 'Claude',
-          on: { click: () => void store.openNewSession(f, 'claude') },
-        }),
-        el('button', {
-          cls: 'btn new-session codex',
-          attrs: { type: 'button', title: t('folders.newCodex') },
-          text: 'Codex',
-          on: { click: () => void store.openNewSession(f, 'codex') },
-        }),
+        newSessionButtons().map((b) =>
+          el('button', {
+            cls: b.cls,
+            attrs: { type: 'button', title: b.title },
+            text: b.text,
+            on: { click: () => void store.openNewSession(f, b.agent) },
+          }),
+        ),
         el('button', {
           cls: 'btn',
           attrs: { type: 'button', title: t('folders.editorTitle') },

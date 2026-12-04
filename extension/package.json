@@ -40,7 +40,7 @@
       "properties": {
         "mark42.role": {
           "type": "string",
-          "enum": ["", "hub", "agent-claude", "agent-codex", "editor"],
+          "enum": ["", "hub", "agent-claude", "agent-codex", "agent-antigravity", "editor"],
           "default": "",
           "scope": "window",
           "markdownDescription": "%config.role.description%"
@@ -140,28 +140,29 @@
         { "command": "mark42.addFolder", "when": "view == mark42.sessions", "group": "overflow@2" },
         {
           "command": "mark42.agentUpdate.check",
-          "when": "(view == claudeVSCodeSidebarSecondary || view == claudeVSCodeSidebar || view == chatgpt.sidebarSecondaryView || view == chatgpt.sidebarView) && mark42.agentWindow && !mark42.agentUpdateReady && !mark42.agentUpdateUnverified",
+          "when": "(view == claudeVSCodeSidebarSecondary || view == claudeVSCodeSidebar || view == chatgpt.sidebarSecondaryView || view == chatgpt.sidebarView || view == antigravity.panel) && mark42.agentWindow && !mark42.agentUpdateReady && !mark42.agentUpdateUnverified",
           "group": "navigation@90"
         },
         {
           "command": "mark42.agentUpdate.apply",
-          "when": "(view == claudeVSCodeSidebarSecondary || view == claudeVSCodeSidebar || view == chatgpt.sidebarSecondaryView || view == chatgpt.sidebarView) && mark42.agentWindow && mark42.agentUpdateReady",
+          "when": "(view == claudeVSCodeSidebarSecondary || view == claudeVSCodeSidebar || view == chatgpt.sidebarSecondaryView || view == chatgpt.sidebarView || view == antigravity.panel) && mark42.agentWindow && mark42.agentUpdateReady",
           "group": "navigation@90"
         },
         {
           "command": "mark42.agentUpdate.reload",
-          "when": "(view == claudeVSCodeSidebarSecondary || view == claudeVSCodeSidebar || view == chatgpt.sidebarSecondaryView || view == chatgpt.sidebarView) && mark42.agentWindow",
+          "when": "(view == claudeVSCodeSidebarSecondary || view == claudeVSCodeSidebar || view == chatgpt.sidebarSecondaryView || view == chatgpt.sidebarView || view == antigravity.panel) && mark42.agentWindow",
           "group": "navigation@91"
         },
         {
           "command": "mark42.agentUpdate.unverified",
-          "when": "(view == claudeVSCodeSidebarSecondary || view == claudeVSCodeSidebar || view == chatgpt.sidebarSecondaryView || view == chatgpt.sidebarView) && mark42.agentWindow && !mark42.agentUpdateReady && mark42.agentUpdateUnverified",
+          "when": "(view == claudeVSCodeSidebarSecondary || view == claudeVSCodeSidebar || view == chatgpt.sidebarSecondaryView || view == chatgpt.sidebarView || view == antigravity.panel) && mark42.agentWindow && !mark42.agentUpdateReady && mark42.agentUpdateUnverified",
           "group": "navigation@90"
         }
       ]
     },
     "viewsContainers": {
-      "activitybar": [{ "id": "mark42", "title": "Mark42", "icon": "$(layers)" }]
+      "activitybar": [{ "id": "mark42", "title": "Mark42", "icon": "$(layers)" }],
+      "secondarySidebar": [{ "id": "mark42-antigravity", "title": "Antigravity", "icon": "$(sparkle)" }]
     },
     "views": {
       "mark42": [{ "id": "mark42.sessions", "name": "%view.sessions%", "type": "tree" }],
@@ -187,6 +188,15 @@
           "name": "%view.tasks%",
           "visibility": "collapsed",
           "when": "mark42.agentWindow && mark42.agentKind == codex"
+        }
+      ],
+      "mark42-antigravity": [
+        {
+          "id": "mark42.tasks.antigravity",
+          "type": "webview",
+          "name": "%view.tasks%",
+          "visibility": "collapsed",
+          "when": "mark42.agentWindow && mark42.agentKind == antigravity"
         }
       ]
     }

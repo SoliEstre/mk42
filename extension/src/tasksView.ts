@@ -31,7 +31,12 @@ import { t as l10nT } from './l10n.ts';
 import type { Logger } from './log.ts';
 
 /** package.json views — 각 에이전트 확장의 보조 사이드바 컨테이너에 넣어요(이 창 에이전트 것만 when으로 보여요) */
-export const TASKS_VIEW_IDS: Record<AgentKind, string> = { claude: 'mark42.tasks.claude', codex: 'mark42.tasks.codex' };
+export const TASKS_VIEW_IDS: Record<AgentKind, string> = {
+  claude: 'mark42.tasks.claude',
+  codex: 'mark42.tasks.codex',
+  // Antigravity는 보조 사이드바 컨테이너가 없어 Mark42가 만든 컨테이너(mark42-antigravity)에 넣고 패널을 그리로 옮겨요(agentLayout.ts)
+  antigravity: 'mark42.tasks.antigravity',
+};
 /** «실행»(터미널 명령) 보기 — Claude만(Codex 기록에는 명령 설명이 없어요) */
 export const RUNS_VIEW_IDS: Partial<Record<AgentKind, string>> = { claude: 'mark42.runs.claude' };
 const RUNS_VIEW_SET = new Set(Object.values(RUNS_VIEW_IDS));

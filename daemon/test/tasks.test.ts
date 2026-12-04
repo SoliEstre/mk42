@@ -825,9 +825,24 @@ describe('task monitor', () => {
     try {
       const fx = buildClaude(t.dir);
       const cx = buildCodex(t.dir);
-      const m = createTaskMonitor({ claudeDir: fx.claudeDir, codexHome: cx.home });
+      // Antigravity는 가짜 수집기 — 실제 ~/.gemini를 읽지 않게요(실제 수집기는 antigravityTasks.test.ts)
+      const agy: SessionTasks = {
+        agent: 'antigravity',
+        sessionId: 'a9000000-0000-4000-8000-000000000001',
+        cwd: CWD,
+        workflows: [],
+        subagents: [{ id: 'a9000000-0000-4000-8000-000000000011', label: 'research', status: 'running', updatedAt: iso(500) }],
+        running: 1,
+        tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0, total: 0 },
+        updatedAt: iso(500),
+      };
+      const m = createTaskMonitor({
+        claudeDir: fx.claudeDir,
+        codexHome: cx.home,
+        collectors: { antigravity: { collect: async () => [agy], fingerprint: async () => 'agy' } },
+      });
       const all = await m.list({});
-      assert.deepEqual(all.map((s) => s.agent).sort(), ['claude', 'codex']);
+      assert.deepEqual(all.map((s) => s.agent).sort(), ['antigravity', 'claude', 'codex']);
       assert.ok(all.every((s) => s.running > 0));
       assert.ok(all[0]!.updatedAt >= all[1]!.updatedAt);
       assert.equal((await m.list({ limit: 1 })).length, 1);
@@ -842,7 +857,7 @@ describe('task monitor', () => {
     const t = tempDir('m42d-tasks-mon2-');
     try {
       const fx = buildClaude(t.dir);
-      const m = createTaskMonitor({ claudeDir: fx.claudeDir, codexHome: join(t.dir, 'no-codex'), pollMs: 30 });
+      const m = createTaskMonitor({ claudeDir: fx.claudeDir, codexHome: join(t.dir, 'no-codex'), antigravityDataDir: join(t.dir, 'no-antigravity'), pollMs: 30 });
       let changes = 0;
       m.start(() => changes++);
       // 기준값은 첫 목록을 모은 뒤에 잡혀요(부하가 크면 늦어요) — 덧붙임이 기준값에 묻히지 않게 바뀜이 잡힐 때까지 조금씩 덧붙여요

@@ -51,6 +51,8 @@ interface DaemonBehavior {
   secret?: Uint8Array | null;
   /** 연결되자마자(인증 전에) 보낼 알림 */
   eager?: { method: string; params: unknown }[];
+  /** sessions.list 답(없으면 예전처럼 빈 객체) */
+  sessions?: unknown[];
 }
 
 function startDaemon(behavior: DaemonBehavior = {}): Promise<FakeDaemon> {
@@ -80,6 +82,8 @@ function startDaemon(behavior: DaemonBehavior = {}): Promise<FakeDaemon> {
             return [{ id: 'f1', path: 'C:\\Dev\\proj', label: 'proj', addedAt: '2026-10-17T00:00:00Z' }];
           case 'editor.route':
             return { status: 'forwarded' };
+          case 'sessions.list':
+            return behavior.sessions ?? {};
           default:
             return {};
         }
@@ -408,4 +412,35 @@ test('a role workspace under a user-trusted custom home authenticates with that 
   );
   await until(() => d.requests.find((r) => r.method === 'hello'));
   await until(() => d.notes.find((n) => n.method === 'window.status'));
+});
+
+test('agent-antigravity window: trusted role, hello, panel moved once, openSession by commands (no OS keys)', async () => {
+  // ID로 이어 보내려면 이 폴더의 대화 목록에 그 ID가 있어야 해요
+  const d = await activateWith(
+    { 'mark42.role': 'agent-antigravity', 'mark42.slotId': 'g1', 'mark42.folderPath': 'C:\Dev\proj' },
+    { daemon: { sessions: [{ agent: 'antigravity', id: '6f1d2c3b-aaaa-4bbb-8ccc-0123456789ab', cwd: 'C:\\Dev\\proj', updatedAt: '2026-12-04T00:00:00Z' }] } },
+  );
+  vs.state.extensions.set('google.google-antigravity', { id: 'google.google-antigravity', packageJSON: { version: '1.14.0' }, isActive: true, activate: async () => {} });
+  for (const c of ['antigravity.startNewConversation', 'antigravity.openConversation', 'antigravity.addContext', 'antigravity.triggerSend']) vs.state.commandImpl.set(c, () => undefined);
+  const hello = await until(() => d.requests.find((r) => r.method === 'hello'));
+  assert.equal(hello.params.window.role, 'agent-antigravity');
+  assert.equal(hello.params.window.slotId, 'g1');
+  // 처음 최대화 전에 패널을 Mark42 보조 사이드바 컨테이너로 옮겨요
+  const move = await until(() => vs.state.executed.find((e) => e.id === 'vscode.moveViews'), 5000);
+  assert.deepEqual(move.args, [{ viewIds: ['antigravity.panel'], destinationId: 'workbench.view.extension.mark42-antigravity' }]);
+  const at = (id: string) => vs.state.executed.findIndex((e) => e.id === id);
+  await until(() => (at('workbench.action.maximizeAuxiliaryBar') >= 0 ? true : undefined));
+  assert.ok(at('vscode.moveViews') < at('workbench.action.maximizeAuxiliaryBar'));
+
+  vs.state.focused = false; // 명령으로 보내서 포커스가 없어도 돼요
+  d.notifyAll('agent.openSession', { requestId: 'ra', agent: 'antigravity', sessionId: '6f1d2c3b-aaaa-4bbb-8ccc-0123456789ab', prompt: '계속', autoSend: true });
+  const report = await until(() => d.requests.find((r) => r.method === 'window.reportResult'), 20_000);
+  assert.equal(report.params.ok, true, report.params.detail);
+  assert.match(report.params.detail, /^send; steps 1, sent 1$/);
+  const order = vs.state.executed.map((e) => e.id).filter((id) => id.startsWith('antigravity.'));
+  assert.deepEqual(order, ['antigravity.openConversation', 'antigravity.addContext', 'antigravity.triggerSend']);
+  const bound = await until(() => d.notes.find((n) => n.method === 'window.sessionBound'));
+  assert.deepEqual(bound.params, { agent: 'antigravity', sessionId: '6f1d2c3b-aaaa-4bbb-8ccc-0123456789ab' });
+  assert.ok(vs.state.webviewViewProviders.has('mark42.tasks.antigravity'));
+  assert.ok(vs.state.executed.some((e) => e.id === 'setContext' && e.args[0] === 'mark42.agentKind' && e.args[1] === 'antigravity'));
 });

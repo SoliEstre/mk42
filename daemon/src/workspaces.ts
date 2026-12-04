@@ -3,7 +3,7 @@
 // 같은 폴더를 agent 창과 editor 창으로 따로 열 수 있어요.
 import { promises as fsp } from 'node:fs';
 import { join } from 'node:path';
-import type { WindowRole } from '@mark42/protocol';
+import { isAgentRole, type WindowRole } from '@mark42/protocol';
 import { folderIdFor, normalizePath } from '@mark42/protocol/paths';
 import { atomicWriteFile, timestampForFile } from './fsutil.ts';
 
@@ -39,6 +39,7 @@ export const ROLE_TITLE_LABELS: Readonly<Record<WindowRole, string>> = {
   hub: '허브',
   'agent-claude': 'Claude',
   'agent-codex': 'Codex',
+  'agent-antigravity': 'Antigravity',
   editor: '편집',
 };
 export const MK42_COLORS: Readonly<Record<string, string>> = {
@@ -59,7 +60,7 @@ const COLOR_KEY = 'workbench.colorCustomizations';
  * 예전 제목과 글자까지 같아요(구분자 규칙에 기대지 않게 대괄호 안 글자로 둬요).
  */
 export function roleWindowTitle(role: WindowRole): string {
-  const session = role === 'agent-claude' || role === 'agent-codex' ? '${mark42Session}' : '';
+  const session = isAgentRole(role) ? '${mark42Session}' : '';
   return `[Mk42 ${ROLE_TITLE_LABELS[role]}${session}] \${dirty}\${activeEditorShort}\${separator}\${rootName}`;
 }
 
@@ -82,9 +83,8 @@ export const MANAGED_KEYS: readonly string[] = [
 
 export const HUB_DIR_NAME = '_hub';
 
-export function isAgentRole(role: WindowRole): role is 'agent-claude' | 'agent-codex' {
-  return role === 'agent-claude' || role === 'agent-codex';
-}
+/** 에이전트 창 역할 판별은 프로토콜의 정본을 써요(에이전트가 늘면 따라와요) — 옛 import 경로를 위해 다시 내보내요 */
+export { isAgentRole };
 
 export function validSlotId(slotId: string): boolean {
   return /^[A-Za-z0-9_-]{1,64}$/.test(slotId);

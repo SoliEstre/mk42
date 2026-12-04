@@ -11,7 +11,7 @@ import { defineMessages, osUiLanguage, type UiLanguage } from './i18n.ts';
 import { defaultSpawn, sanitizeLaunchEnv } from './launcher.ts';
 import { errMsg, type Logger } from './log.ts';
 
-export type LaunchStepId = 'mark42-extension' | 'language-pack' | 'open-window' | 'codex-extension' | 'claude-extension';
+export type LaunchStepId = 'mark42-extension' | 'language-pack' | 'open-window' | 'codex-extension' | 'claude-extension' | 'antigravity-extension';
 export type LaunchStepState = 'pending' | 'running' | 'done' | 'failed' | 'skipped';
 export type LaunchStepEnd = 'done' | 'failed' | 'skipped';
 
@@ -42,6 +42,7 @@ const t = defineMessages({
     'open-window': 'Opening the window',
     'codex-extension': 'Downloading the Codex extension',
     'claude-extension': 'Installing the Claude Code extension',
+    'antigravity-extension': 'Antigravity extension',
     error: 'Something went wrong while preparing — log: {0}',
   },
   ko: {
@@ -51,12 +52,20 @@ const t = defineMessages({
     'open-window': '창 여는 중',
     'codex-extension': 'Codex 확장 받는 중',
     'claude-extension': 'Claude Code 확장 설치',
+    'antigravity-extension': 'Antigravity 확장',
     error: '준비하다 문제가 생겼어요 — 로그: {0}',
   },
 });
 
 /** 단계 순서(파일에 이 순서로 써요) */
-const STEP_ORDER: readonly LaunchStepId[] = ['mark42-extension', 'language-pack', 'open-window', 'codex-extension', 'claude-extension'];
+const STEP_ORDER: readonly LaunchStepId[] = [
+  'mark42-extension',
+  'language-pack',
+  'open-window',
+  'codex-extension',
+  'claude-extension',
+  'antigravity-extension',
+];
 
 export function launchProgressPath(home: string): string {
   return join(home, 'run', 'launch-progress.json');
@@ -148,7 +157,7 @@ const TERMINAL: ReadonlySet<LaunchStepState> = new Set(['done', 'failed', 'skipp
  * 한 번 실패·건너뜀으로 끝난 뒤에는 이 데몬 실행 동안 다시 보이지 않는 단계(검토 2026-11-05) — 검증에 막힌 Claude Code·프록시 뒤 Codex 받기·
  * 언어 팩처럼 계속 실패하는 상태면 창을 띄울 때마다 진행·오류 창이 뜨지 않게. 설치 시도는 그대로 해요(로그에 남아요). 성공하면 다시 보여요.
  */
-const QUIET_AFTER_FAILURE: ReadonlySet<LaunchStepId> = new Set(['language-pack', 'codex-extension', 'claude-extension']);
+const QUIET_AFTER_FAILURE: ReadonlySet<LaunchStepId> = new Set(['language-pack', 'codex-extension', 'claude-extension', 'antigravity-extension']);
 /** 오류 줄은 사용자가 기다리는 단계가 실패했을 때만 — 뒤에서 하는 에이전트 확장 설치 실패는 단계 표시(✕)와 로그로만 */
 const ERROR_LINE_STEPS: ReadonlySet<LaunchStepId> = new Set(['mark42-extension', 'language-pack']);
 

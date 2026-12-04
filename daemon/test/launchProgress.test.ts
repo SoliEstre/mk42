@@ -372,6 +372,48 @@ test('launcher (non-Korean Windows): no language pack, no argv.json; a missing C
   }
 });
 
+test('launcher: an Antigravity window installs its missing extension on demand as the antigravity-extension step (D56)', async () => {
+  const { dir: home, cleanup } = tempDir();
+  try {
+    const settings: DaemonSettings = { ...emptyRegistry().settings, separateFromUserVsCode: false };
+    const install = mk42(home);
+    // Claude·Codex는 깔려 있고 Antigravity만 빠졌어요
+    mkdirSync(join(install.extensionsDir!, 'openai.chatgpt-26.1.1-win32-x64'), { recursive: true });
+    mkdirSync(join(install.extensionsDir!, 'anthropic.claude-code-2.1.1-win32-x64'), { recursive: true });
+    const asked: string[] = [];
+    const antigravity = deferred<unknown>();
+    const spawned: string[] = [];
+    const progress = progressIn(home, spawned, { showDelayMs: 0 });
+    const launcher = new AppLauncher({
+      defaultAppProduct: 'vscode',
+      home,
+      env: {},
+      getSettings: () => settings,
+      discover: async () => [install],
+      spawn: async () => ({ pid: 1 }),
+      uiLanguage: async () => 'en',
+      argvJsonPath: join(home, 'argv.json'),
+      progress,
+      extensions: { ensure: async () => undefined, ensureVsix: async () => true },
+      onVerifiedExtensionMissing: (id) => (asked.push(id), antigravity.promise),
+    });
+    // 다른 역할의 창은 Antigravity를 깔지 않아요
+    await launcher.launch({ workspaceFile: 'C:\\w0', role: 'agent-codex', appProduct: 'mark42' });
+    assert.deepEqual(asked, []);
+    await launcher.launch({ workspaceFile: 'C:\\w', role: 'agent-antigravity', appProduct: 'mark42' });
+    assert.deepEqual(asked, ['google.google-antigravity']);
+    await waitFor(() => readDoc(home)?.steps.some((s) => s.id === 'antigravity-extension') === true, 'antigravity step');
+    const step = readDoc(home)!.steps.find((s) => s.id === 'antigravity-extension')!;
+    assert.deepEqual([step.label, step.state], ['Antigravity 확장', 'running']);
+    progress.windowHello('C:\\w');
+    antigravity.resolve('done');
+    await waitFor(() => readDoc(home)?.done === true, 'done');
+    assert.equal(readDoc(home)!.steps.find((s) => s.id === 'antigravity-extension')!.state, 'done');
+  } finally {
+    cleanup();
+  }
+});
+
 test('installer: Mark42 vsix and the language pack jump the queue; the Codex download does not hold the queue', async () => {
   const { dir, cleanup } = tempDir();
   try {

@@ -109,10 +109,23 @@ test('launcher: extensionDevelopmentPath goes on fresh launches only, through a 
 });
 
 test('launcher: role-based disabled extensions — other agent always, unused built-ins in agent windows only when trimming is on (D47)', () => {
-  assert.deepEqual(disabledExtensionsFor('agent-claude', {}), ['openai.chatgpt']);
-  assert.deepEqual(disabledExtensionsFor('editor', {}), ['anthropic.claude-code', 'openai.chatgpt']);
-  assert.deepEqual(disabledExtensionsFor('agent-codex', { trimAgentWindowBuiltins: true }), ['anthropic.claude-code', ...AGENT_WINDOW_TRIMMED_BUILTINS]);
-  assert.deepEqual(disabledExtensionsFor('editor', { trimAgentWindowBuiltins: true }), ['anthropic.claude-code', 'openai.chatgpt'], 'editor windows keep git');
+  const ALL = ['anthropic.claude-code', 'openai.chatgpt', 'google.google-antigravity'];
+  assert.deepEqual(disabledExtensionsFor('agent-claude', {}), ['openai.chatgpt', 'google.google-antigravity']);
+  assert.deepEqual(disabledExtensionsFor('editor', {}), ALL);
+  assert.deepEqual(disabledExtensionsFor('hub', {}), ALL);
+  assert.deepEqual(disabledExtensionsFor('agent-codex', { trimAgentWindowBuiltins: true }), [
+    'anthropic.claude-code',
+    'google.google-antigravity',
+    ...AGENT_WINDOW_TRIMMED_BUILTINS,
+  ]);
+  // D56: Antigravity 창은 Claude·Codex를 끄고, 다른 창은 모두 Antigravity를 꺼요(창마다 agy 허브를 띄우니까)
+  assert.deepEqual(disabledExtensionsFor('agent-antigravity', {}), ['anthropic.claude-code', 'openai.chatgpt']);
+  assert.deepEqual(disabledExtensionsFor('agent-antigravity', { trimAgentWindowBuiltins: true }), [
+    'anthropic.claude-code',
+    'openai.chatgpt',
+    ...AGENT_WINDOW_TRIMMED_BUILTINS,
+  ]);
+  assert.deepEqual(disabledExtensionsFor('editor', { trimAgentWindowBuiltins: true }), ALL, 'editor windows keep git');
   assert.deepEqual(disabledExtensionsFor('agent-claude', { disableOtherAgentExtension: false, trimAgentWindowBuiltins: true }), [...AGENT_WINDOW_TRIMMED_BUILTINS]);
   assert.ok(!AGENT_WINDOW_TRIMMED_BUILTINS.includes('vscode.git-base'));
   // language servers go, grammars (syntax colouring) stay

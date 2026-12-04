@@ -261,6 +261,93 @@ test('window.open: existing session without window → new slot bound to session
   agent.close();
 });
 
+test('window.open: an Antigravity session opens in its own slot window with Claude and Codex disabled (D56)', async () => {
+  const hub = await client(ctx);
+  await hub.hello({ role: 'hub' });
+  ctx.calls.length = 0;
+  const sid = 'b7c1d2e3-0000-4000-8000-000000000002';
+  const r = await hub.request('window.open', { folderPath: ctx.project, role: 'agent-antigravity', sessionId: sid });
+  assert.equal(r.status, 'launched');
+  const slotId = r.slotId!;
+  const slot = ctx.registry.data.slots.find((s) => s.slotId === slotId);
+  assert.deepEqual([slot?.agent, slot?.sessionId], ['antigravity', sid]);
+  assert.deepEqual(ctx.calls[0]!.args.slice(0, 4), ['--disable-extension', 'anthropic.claude-code', '--disable-extension', 'openai.chatgpt']);
+  assert.ok(!ctx.calls[0]!.args.includes('google.google-antigravity'), 'its own extension stays on');
+  const wsFile = roleWorkspacePath({ home: ctx.home, role: 'agent-antigravity', folderPath: ctx.project, slotId });
+  assert.equal(ctx.calls[0]!.args.at(-1), wsFile);
+  assert.equal(JSON.parse(readFileSync(wsFile, 'utf8')).settings['mark42.role'], 'agent-antigravity');
+
+  const agent = await client(ctx);
+  const hello = await agent.hello({ role: 'agent-antigravity', slotId, folderPath: ctx.project });
+  assert.equal(hello.sessionId, sid);
+  const open = await agent.waitFor('agent.openSession');
+  assert.deepEqual([open.agent, open.sessionId], ['antigravity', sid]);
+  agent.close();
+});
+
+test('window.claimSession: first window binds, a second window gets ok:false, after the holder leaves the claim succeeds', async () => {
+  const hub = await client(ctx);
+  await hub.hello({ role: 'hub' });
+  const sid = 'c1aa0000-0000-4000-8000-0000000000c1';
+  const folder = join(ctx.project, 'claim');
+  mkdirSync(folder, { recursive: true });
+
+  const createdAt = new Date().toISOString();
+  await ctx.registry.update((d) => {
+    d.slots.push(
+      { slotId: 's-claim-a', folderPath: normalizePath(folder), agent: 'antigravity', createdAt },
+      { slotId: 's-claim-b', folderPath: normalizePath(folder), agent: 'antigravity', createdAt },
+    );
+  });
+  const a = await client(ctx);
+  const ha = await a.hello({ role: 'agent-antigravity', slotId: 's-claim-a', folderPath: folder });
+  const b = await client(ctx);
+  const hb = await b.hello({ role: 'agent-antigravity', slotId: 's-claim-b', folderPath: folder });
+
+  const seen = hub.notifications.length;
+  assert.deepEqual(await a.request('window.claimSession', { agent: 'antigravity', sessionId: sid }), { ok: true });
+  assert.equal(ctx.core.windows().find((w) => w.windowId === ha.windowId)?.sessionId, sid);
+  await until(() => ctx.registry.data.slots.find((s) => s.slotId === 's-claim-a')?.sessionId === sid, 2000, 'slot a bound');
+  await until(() => hub.notifications.slice(seen).some((n) => n.method === 'state.changed'), 2000, 'state.changed after claim');
+  // 같은 창이 다시 집어도 ok(자기 것)
+  assert.deepEqual(await a.request('window.claimSession', { agent: 'antigravity', sessionId: sid }), { ok: true });
+
+  // 다른 창 — 거절, 첫 창은 그대로
+  assert.deepEqual(await b.request('window.claimSession', { agent: 'antigravity', sessionId: sid }), { ok: false });
+  await delay(30);
+  assert.equal(ctx.core.windows().find((w) => w.windowId === hb.windowId)?.sessionId, undefined);
+  assert.equal(ctx.core.windows().find((w) => w.windowId === ha.windowId)?.sessionId, sid);
+  assert.equal(ctx.registry.data.slots.find((s) => s.slotId === 's-claim-a')?.sessionId, sid);
+  assert.equal(ctx.registry.data.slots.find((s) => s.slotId === 's-claim-b')?.sessionId, undefined);
+
+  // 같은 id라도 다른 에이전트 창이 쥔 건 막지 않아요 — 역할이 다른 창은 아예 거절(InvalidParams)
+  await assert.rejects(
+    b.request('window.claimSession', { agent: 'claude', sessionId: sid }),
+    (e: RpcError) => e.code === ErrorCode.InvalidParams,
+  );
+  await assert.rejects(
+    hub.request('window.claimSession', { agent: 'antigravity', sessionId: sid }),
+    (e: RpcError) => e.code === ErrorCode.InvalidParams,
+  );
+  await assert.rejects(
+    b.request('window.claimSession', { agent: 'antigravity', sessionId: '../x' }),
+    (e: RpcError) => e.code === ErrorCode.InvalidParams,
+  );
+  await assert.rejects(
+    b.request('window.claimSession', { agent: 'gemini' as never, sessionId: sid }),
+    (e: RpcError) => e.code === ErrorCode.InvalidParams,
+  );
+
+  // 쥔 창이 닫히면 다른 창이 집을 수 있어요(슬롯 매핑도 옮겨 가요)
+  a.close();
+  await until(() => !ctx.core.windows().some((w) => w.windowId === ha.windowId), 2000, 'holder removed');
+  assert.deepEqual(await b.request('window.claimSession', { agent: 'antigravity', sessionId: sid }), { ok: true });
+  assert.equal(ctx.core.windows().find((w) => w.windowId === hb.windowId)?.sessionId, sid);
+  await until(() => ctx.registry.data.slots.find((s) => s.slotId === 's-claim-b')?.sessionId === sid, 2000, 'slot b bound');
+  assert.equal(ctx.registry.data.slots.find((s) => s.slotId === 's-claim-a')?.sessionId, undefined, 'one session, one slot');
+  b.close();
+});
+
 test('window.open: invalid role / missing folder', async () => {
   const c = await client(ctx);
   await assert.rejects(
@@ -331,6 +418,21 @@ test('sessions.list: aggregates indexers, filters cwd/agent/subagents, applies l
   assert.deepEqual(limited.map((s) => s.id), ['c2']);
   await assert.rejects(c.request('sessions.list', { folderId: 'unknown' }), (e: RpcError) => e.code === ErrorCode.NotFound);
 
+  // 인덱서 읽기 실패: 보통은 빈 목록으로 버티고, strict면 오류(묶기가 실패를 빈 폴더로 오해하지 않게)
+  const realList = ctx.codex.list.bind(ctx.codex);
+  ctx.codex.list = async () => {
+    throw new Error('database is locked');
+  };
+  try {
+    assert.deepEqual(await c.request('sessions.list', { agent: 'codex', cwd: ctx.project }), []);
+    await assert.rejects(
+      c.request('sessions.list', { agent: 'codex', cwd: ctx.project, strict: true }),
+      (e: RpcError) => e.code === ErrorCode.InternalError,
+    );
+  } finally {
+    ctx.codex.list = realList;
+  }
+
   // 인덱서 변경 → sessions 토픽
   const hub = await client(ctx);
   await hub.hello({ role: 'hub' });
@@ -379,6 +481,10 @@ test('pinned: upsert generates id and defaults, update keeps fields, remove', as
     c.request('pinned.upsert', { ...p, agent: 'gpt' as never }),
     (e: RpcError) => e.code === ErrorCode.InvalidParams,
   );
+  // D56: Antigravity 세션도 고정해요(설정은 그대로 담기만 — 되살리는 설정은 없어요)
+  const ag = await c.request('pinned.upsert', { folderPath: ctx.project, agent: 'antigravity', sessionId: 'b7c1d2e3-0000-4000-8000-000000000001' } as never);
+  assert.equal(ag.agent, 'antigravity');
+  await c.request('pinned.remove', { pinnedId: ag.id });
   await c.request('pinned.remove', { pinnedId: p.id });
   assert.equal((await c.request('pinned.list', {})).length, 0);
   await assert.rejects(c.request('pinned.remove', { pinnedId: p.id }), (e: RpcError) => e.code === ErrorCode.NotFound);

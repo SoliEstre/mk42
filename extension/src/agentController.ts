@@ -1,15 +1,18 @@
 // 에이전트 창 동작: agent.openSession 처리(열기 → 설정 명령 → 재개 프롬프트, D11 채우기+전송), 세션 묶기, 스모크.
+// 에이전트마다 길이 달라요(switch — 새 에이전트가 다른 에이전트 길로 새지 않게): Claude = 편집기 명령 채우기 + OS 키 Enter,
+// Codex = 열기 + 붙여 넣기·Enter, Antigravity = 명령으로 채우기·보내기(addContext·triggerSend) + 데몬 세션 목록으로 새 대화 묶기.
 import { randomBytes } from 'node:crypto';
 import { readdir, open as openFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import * as vscode from 'vscode';
-import type { AgentKind, AgentOpenSessionParams } from '@mark42/protocol';
+import { AGENT_KINDS, assertNever, type AgentKind, type AgentOpenSessionParams, type SessionSummary } from '@mark42/protocol';
 import { claudeConfigDir } from '@mark42/protocol/paths';
 import { sleep, type AgentAdapter, type FillResult } from './agents.ts';
 import type { ClaudeSessionBinder } from './claudeSessions.ts';
 import type { DaemonClient } from './daemonClient.ts';
 import { planAgentSteps, type PromptStep } from './lib/agentPlan.ts';
 import { acceptBinding, type BindSource } from './lib/bindSource.ts';
+import { DaemonSessionBinder, promptMatches } from './lib/daemonBinding.ts';
 import { agentOfRole, resolveFolderPath, type HostEnv, type RoleConfig } from './lib/role.ts';
 import {
   SMOKE_MARKER_PREFIX,
@@ -34,24 +37,64 @@ const FOCUS_WAIT_MS = 10_000;
 const EXTENSION_WAIT_MS = 15_000;
 const FILL_SETTLE_MS = 1_200;
 
-/** `installed()`가 참이 될 때까지(확장 목록이 바뀔 때마다 확인) 최대 `ms` 기다려요 */
-export function waitForExtension(installed: () => boolean, ms: number): Promise<boolean> {
+/**
+ * `installed()`가 참이 될 때까지(확장 목록이 바뀔 때마다 확인) 최대 `ms` 기다려요.
+ * pollMs를 주면 그 간격으로도 봐요(설치 중 확장 목록 알림을 놓쳐도 찾게 — 따로 깔리는 에이전트).
+ */
+export function waitForExtension(installed: () => boolean, ms: number, pollMs?: number): Promise<boolean> {
   if (installed()) return Promise.resolve(true);
   return new Promise((resolve) => {
+    let finished = false;
     const done = (v: boolean) => {
+      if (finished) return;
+      finished = true;
       sub.dispose();
       clearTimeout(timer);
+      if (poll) clearInterval(poll);
       resolve(v);
     };
     const sub = vscode.extensions.onDidChange(() => {
       if (installed()) done(true);
     });
+    const poll =
+      pollMs !== undefined && pollMs > 0
+        ? setInterval(() => {
+            if (installed()) done(true);
+          }, pollMs)
+        : undefined;
     const timer = setTimeout(() => done(installed()), ms);
   });
 }
+
+/**
+ * 기본 설치가 아니라 그 에이전트 창을 열 때 데몬이 까는 에이전트(설계 결정 2 — Antigravity). 창이 확장보다 먼저 뜰 수 있어서
+ * 확장이 없으면 설치가 끝날 때까지 기다려요. 시험에서 줄여요.
+ */
+export const ON_DEMAND_AGENTS: ReadonlySet<AgentKind> = new Set<AgentKind>(['antigravity']);
+export const ON_DEMAND_EXTENSION_TUNING = {
+  waitMs: 10 * 60_000,
+  pollMs: 2_000,
+};
 const AFTER_SETTING_SEND_MS = 2_500;
 const BIND_AFTER_SEND_TIMEOUT_MS = 60_000;
 const BIND_FILL_ONLY_TIMEOUT_MS = 30 * 60_000;
+
+/** 스모크·세션 고르기 창에 쓰는 이름 */
+export const AGENT_DISPLAY_NAMES: Record<AgentKind, string> = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity' };
+
+/**
+ * 데몬 세션 목록으로 새 대화를 묶는 시간(Antigravity). 보냈으면 대화가 곧 기록돼서 2분이면 돼요(설계 8). 채우기만 했으면 사용자가
+ * 보낼 때 기록되니 Claude처럼 30분을 기다리되 더 드물게 읽어요. 스모크는 90초 안에 표식이 든 새 대화가 보여야 해요. 시험에서 줄여요.
+ */
+export const DAEMON_BIND_TUNING = {
+  pollMs: 2_000,
+  sentTimeoutMs: 120_000,
+  fillOnlyPollMs: 10_000,
+  fillOnlyTimeoutMs: 30 * 60_000,
+  smokeTimeoutMs: 90_000,
+  /** 채운 뒤 보내기 전 */
+  fillSettleMs: 1_200,
+};
 
 export interface AgentControllerDeps {
   context: vscode.ExtensionContext;
@@ -66,6 +109,8 @@ export interface AgentControllerDeps {
   onBound: (agent: AgentKind, sessionId: string) => void;
   /** 에이전트 확장이 나타나길 기다리는 시간(기본 15초, 시험에서 줄여요) */
   extensionWaitMs?: number;
+  /** 열고 채우기 전 기다리는 시간(기본: 2.5초, 막 뜬 창은 +4초 — 시험에서 줄여요) */
+  settleMs?: number;
 }
 
 interface Outcome {
@@ -79,12 +124,20 @@ export class AgentController {
   #activatedAt = Date.now();
   #sessionId: string | undefined;
   #source: BindSource | undefined;
+  /** 창에서 세션 ID를 알 길이 없는 에이전트(Antigravity)의 새 세션 묶기 */
+  #daemonBinder: DaemonSessionBinder;
 
   constructor(deps: AgentControllerDeps) {
     this.#d = deps;
+    this.#daemonBinder = new DaemonSessionBinder(() => deps.daemon.api, deps.log);
+  }
+
+  dispose(): void {
+    this.#daemonBinder.dispose();
   }
 
   #settleMs(): number {
+    if (this.#d.settleMs !== undefined) return this.#d.settleMs;
     return FIRST_OPEN_SETTLE_MS + (Date.now() - this.#activatedAt < COLD_START_WINDOW_MS ? COLD_START_EXTRA_MS : 0);
   }
 
@@ -99,14 +152,17 @@ export class AgentController {
     return isSmokeRecord(r) ? r : undefined;
   }
 
-  /** 받았으면 true. 같은 세션을 다시 명시적으로 열면 출처만 explicit로 올라가요. */
-  #bind(agent: AgentKind, sessionId: string, source: BindSource = 'explicit'): boolean {
+  /**
+   * 받았으면 true. 같은 세션을 다시 명시적으로 열면 출처만 explicit로 올라가요.
+   * notifyDaemon false: 데몬이 이미 묶었어요(window.claimSession ok:true) — window.sessionBound를 또 보내지 않아요.
+   */
+  #bind(agent: AgentKind, sessionId: string, source: BindSource = 'explicit', o: { notifyDaemon?: boolean } = {}): boolean {
     if (!acceptBinding({ sessionId: this.#sessionId, source: this.#source }, { sessionId, source })) return false;
     this.#source = source;
     if (this.#sessionId === sessionId) return true;
     this.#sessionId = sessionId;
     // 데몬이 알려 준 세션은 데몬이 이미 알아요 — 되돌려 보내지 않아요
-    if (source !== 'remembered') this.#d.daemon.api?.notify('window.sessionBound', { agent, sessionId });
+    if (source !== 'remembered' && o.notifyDaemon !== false) this.#d.daemon.api?.notify('window.sessionBound', { agent, sessionId });
     this.#d.onBound(agent, sessionId);
     return true;
   }
@@ -145,25 +201,47 @@ export class AgentController {
     return next;
   }
 
+  /**
+   * 에이전트 확장이 나타나길 기다려요. 따로 깔리는 에이전트(Antigravity — 기본 설치가 아니라 창을 열 때 데몬이 깔아요)가 아직
+   * 없으면 설치가 끝날 때까지 최대 10분, 상태 표시줄에 알리며 기다려요. Claude·Codex는 예전처럼 15초.
+   */
+  async #waitForAgentExtension(agent: AgentKind, adapter: AgentAdapter): Promise<{ ok: boolean; note: string }> {
+    if (!ON_DEMAND_AGENTS.has(agent) || adapter.installed()) {
+      return { ok: await waitForExtension(() => adapter.installed(), this.#d.extensionWaitMs ?? EXTENSION_WAIT_MS), note: '' };
+    }
+    const t = ON_DEMAND_EXTENSION_TUNING;
+    this.#d.log.info(`${adapter.extensionId} not installed yet — waiting up to ${Math.round(t.waitMs / 1000)} s for the on-demand install`);
+    const status = vscode.window.setStatusBarMessage(
+      `$(sync~spin) ${vscode.l10n.t('Waiting for the {0} extension to finish installing…', AGENT_DISPLAY_NAMES[agent])}`,
+    );
+    try {
+      const ok = await waitForExtension(() => adapter.installed(), t.waitMs, t.pollMs);
+      return { ok, note: ok ? '' : ` (waited ${Math.round(t.waitMs / 1000)} s for the on-demand install)` };
+    } finally {
+      status.dispose();
+    }
+  }
+
   async #openSession(p: AgentOpenSessionParams): Promise<Outcome> {
     const cfg = this.#d.config();
     const myAgent = agentOfRole(cfg.role);
     if (myAgent !== p.agent) return { ok: false, detail: `role mismatch (${cfg.role ?? 'unmanaged'} vs ${p.agent})` };
     const adapter = this.#d.adapters[p.agent];
-    if (!(await waitForExtension(() => adapter.installed(), this.#d.extensionWaitMs ?? EXTENSION_WAIT_MS)))
-      return { ok: false, detail: `${adapter.extensionId} not installed` };
+    const found = await this.#waitForAgentExtension(p.agent, adapter);
+    if (!found.ok) return { ok: false, detail: `${adapter.extensionId} not installed${found.note}` };
     const folderPath = resolveFolderPath(cfg, this.#d.hostEnv());
     const sessionId = p.sessionId;
     const newSession = sessionId === undefined;
 
-    // 막 뜬 창은 포커스가 늦게 올 수 있어요 — 보낼 생각일 때만 잠깐 기다려요
-    if (p.autoSend && cfg.autoSend && cfg.sender !== 'none') await waitForFocus(FOCUS_WAIT_MS);
+    // 막 뜬 창은 포커스가 늦게 올 수 있어요 — OS 키로 보낼 생각일 때만 잠깐 기다려요(명령으로 보내면 포커스가 필요 없어요)
+    if (adapter.sendVia === 'osKeys' && p.autoSend && cfg.autoSend && cfg.sender !== 'none') await waitForFocus(FOCUS_WAIT_MS);
     const gate = gateSend({
       requested: p.autoSend,
       settingEnabled: cfg.autoSend,
       sender: cfg.sender,
       smoke: this.getSmoke(adapter),
       windowFocused: vscode.window.state.focused,
+      sendVia: adapter.sendVia,
     });
     const plan = planAgentSteps({ agent: p.agent, settings: p.settings, prompt: p.prompt, newSession, sendAllowed: gate.send });
     const notes: string[] = [gate.send ? 'send' : `fill-only(${gate.reason})`];
@@ -171,13 +249,29 @@ export class AgentController {
 
     if (sessionId !== undefined) this.#bind(p.agent, sessionId);
 
-    if (p.agent === 'codex') return this.#openCodex(adapter, sessionId, plan.steps, gate.send, notes);
+    switch (p.agent) {
+      case 'claude':
+        return this.#openClaude(adapter, sessionId, plan.steps, notes, folderPath);
+      case 'codex':
+        return this.#openCodex(adapter, sessionId, plan.steps, gate.send, notes);
+      case 'antigravity':
+        return this.#openAntigravity(adapter, sessionId, plan.steps, gate.send, notes, folderPath);
+      default:
+        return assertNever(p.agent, 'agent');
+    }
+  }
 
-    // Claude
+  async #openClaude(
+    adapter: AgentAdapter,
+    sessionId: string | undefined,
+    steps: PromptStep[],
+    notes: string[],
+    folderPath: string | undefined,
+  ): Promise<Outcome> {
+    const newSession = sessionId === undefined;
     const exclude = newSession ? await this.#d.binder.snapshotIds() : new Set<string>();
     const openedAt = Date.now();
     let current = sessionId;
-    const steps = plan.steps;
     if (steps.length === 0) {
       await adapter.open(sessionId, undefined);
       if (newSession && folderPath) this.#watchBinding(folderPath, openedAt, exclude, BIND_FILL_ONLY_TIMEOUT_MS);
@@ -243,6 +337,108 @@ export class AgentController {
     return { ok: r.ok, detail: notes.concat(r.ok ? 'pasted+sent' : r.detail).join('; ') };
   }
 
+  /**
+   * Antigravity: 명령으로 열고(새 대화·ID로 열기) 채우고 보내요. 새 대화는 데몬 세션 목록으로 묶어요(ID로 열면 이미 묶었어요).
+   * 숨은 명령이 없는 판이면 Codex처럼 재개 프롬프트를 클립보드에 넣고 알려요.
+   */
+  async #openAntigravity(
+    adapter: AgentAdapter,
+    sessionId: string | undefined,
+    steps: PromptStep[],
+    sendAllowed: boolean,
+    notes: string[],
+    folderPath: string | undefined,
+  ): Promise<Outcome> {
+    const newSession = sessionId === undefined;
+    // 설정 복원 명령은 없어요(agentPlan) — 프롬프트 하나만
+    const step = steps.find((s) => !s.isSetting);
+    // 새 대화 묶기: 열기 전 목록을 못 읽으면 열기 전 대화를 가릴 수 없어서 묶기를 시작하지 않아요
+    let exclude: Set<string> | undefined;
+    if (newSession && folderPath) {
+      exclude = await this.#daemonBinder.snapshot('antigravity', folderPath);
+      if (!exclude) {
+        this.#d.log.warn('antigravity session list unavailable before opening — the new conversation will not be bound');
+        notes.push('not bound (session list unavailable)');
+      }
+    }
+    // ID로 이어 보내기: 이 폴더의 대화 목록에 그 ID가 있을 때만 보내요. 없거나 확인을 못 하면 열고 채우기만(엉뚱한 대화에 보내지 않게)
+    if (sessionId !== undefined && sendAllowed && step?.send) {
+      const known = await this.#knownConversation(sessionId, folderPath);
+      if (known !== true) {
+        this.#d.log.warn(`antigravity ${sessionId}: ${known} — filling only, not sending`);
+        sendAllowed = false;
+        notes[0] = 'fill-only(unknown-session)';
+      }
+    }
+    const openedAt = Date.now();
+    const o = await adapter.open(sessionId, undefined);
+    if (o.opened === false) {
+      if (o.detail) notes.push(o.detail);
+      if (step) await this.#copyPromptNotice(step.text, 'Antigravity');
+      return { ok: false, detail: notes.concat('not opened').join('; ') };
+    }
+    let f: FillResult = o;
+    if (step) {
+      // 웹뷰가 그 대화로 바뀔 때까지(막 뜬 창은 더) — 그다음 지금 보이는 대화 입력창에 넣어요
+      await sleep(this.#settleMs());
+      f = await adapter.fill(sessionId, step.text);
+      if (f.detail) notes.push(f.detail);
+    }
+    let sent = false;
+    let result: Outcome;
+    if (!step) {
+      result = { ok: true, detail: notes.concat('opened').join('; ') };
+    } else if (!f.filled) {
+      await this.#copyPromptNotice(step.text, 'Antigravity');
+      result = { ok: true, detail: notes.concat('prompt copied to clipboard').join('; ') };
+    } else if (!sendAllowed || !step.send) {
+      result = { ok: true, detail: notes.concat('steps 1, sent 0').join('; ') };
+    } else {
+      await sleep(DAEMON_BIND_TUNING.fillSettleMs);
+      const r = await adapter.send(this.#d.sender, undefined);
+      sent = r.ok;
+      result = { ok: r.ok, detail: notes.concat(r.ok ? 'steps 1, sent 1' : `sent 0/1; ${r.detail}`).join('; ') };
+    }
+    if (exclude && folderPath) {
+      const t = DAEMON_BIND_TUNING;
+      // 이 창이 채운 글을 알면 첫 프롬프트가 그 글로 시작하는 대화만 받아요(같은 폴더 다른 창의 새 대화와 섞이지 않게)
+      const text = step && f.filled ? step.text : undefined;
+      void this.#daemonBinder
+        .waitForNew({
+          agent: 'antigravity',
+          cwd: folderPath,
+          openedAt,
+          exclude,
+          claim: true,
+          ...(text ? { match: (s: SessionSummary) => promptMatches(s.lastPrompt, text), requireMatch: true } : {}),
+          pollMs: sent ? t.pollMs : t.fillOnlyPollMs,
+          timeoutMs: sent ? t.sentTimeoutMs : t.fillOnlyTimeoutMs,
+        })
+        .then((s) => {
+          // 데몬이 claimSession으로 이미 묶었어요 — window.sessionBound는 다시 보내지 않아요
+          if (s) this.#bind('antigravity', s.id, 'explicit', { notifyDaemon: false });
+          else this.#d.log.warn('antigravity new conversation not bound (timed out, held elsewhere or claim unsupported)');
+        });
+    }
+    return result;
+  }
+
+  /** 이 폴더의 Antigravity 대화 목록에 그 ID가 있는지. 있으면 true, 아니면 왜 아닌지 */
+  async #knownConversation(sessionId: string, folderPath: string | undefined): Promise<true | string> {
+    if (!folderPath) return 'no folder to check the session list';
+    const list = await this.#daemonBinder.list('antigravity', folderPath);
+    if (!list) return 'session list unavailable';
+    return list.some((s) => s.id === sessionId) ? true : 'not a known conversation in this folder';
+  }
+
+  /** 채울 길이 없을 때: 재개 프롬프트를 클립보드에 넣고 알려요 */
+  async #copyPromptNotice(text: string, name: string): Promise<void> {
+    await vscode.env.clipboard.writeText(text);
+    void vscode.window.showInformationMessage(
+      vscode.l10n.t('{0} could not fill its input box, so the prompt was copied to the clipboard. Paste it and send.', name),
+    );
+  }
+
   #watchBinding(folderPath: string, openedAt: number, exclude: Set<string>, timeoutMs: number): void {
     void this.#d.binder.waitForNewSession({ folderPath, openedAt, excludeSessionIds: exclude, timeoutMs }).then((id) => {
       if (id) this.#bind('claude', id);
@@ -256,11 +452,9 @@ export class AgentController {
     const cfg = this.#d.config();
     let agent = agentOfRole(cfg.role);
     if (!agent) {
-      const picks = (['claude', 'codex'] as const)
-        .filter((a) => this.#d.adapters[a].installed())
-        .map((a) => ({ label: a === 'claude' ? 'Claude Code' : 'Codex', agent: a }));
+      const picks = AGENT_KINDS.filter((a) => this.#d.adapters[a].installed()).map((a) => ({ label: AGENT_DISPLAY_NAMES[a], agent: a }));
       if (picks.length === 0) {
-        void vscode.window.showWarningMessage(vscode.l10n.t('Neither the Claude Code nor the Codex extension is installed.'));
+        void vscode.window.showWarningMessage(vscode.l10n.t('No agent extension (Claude Code, Codex or Antigravity) is installed.'));
         return;
       }
       const pick = await vscode.window.showQuickPick(picks, { placeHolder: vscode.l10n.t('Choose the extension to smoke-test') });
@@ -279,7 +473,9 @@ export class AgentController {
       {
         modal: true,
         detail:
-          vscode.l10n.t('Opens a new temporary session in this window and automatically sends a short test prompt. Existing sessions are not touched. Keep this window in front and do not touch the keyboard during the test.'),
+          adapter.sendVia === 'command'
+            ? vscode.l10n.t('Opens a new temporary session in this window and sends a short test prompt through the extension commands. Existing sessions are not touched. The result is checked in the daemon session list (up to 90 seconds).')
+            : vscode.l10n.t('Opens a new temporary session in this window and automatically sends a short test prompt. Existing sessions are not touched. Keep this window in front and do not touch the keyboard during the test.'),
       },
       startLabel,
     );
@@ -288,11 +484,28 @@ export class AgentController {
     const prompt = smokePrompt(nonce, t);
     let result: { ok: boolean; detail: string };
     try {
-      result = agent === 'claude' ? await this.#smokeClaude(adapter, prompt, nonce) : await this.#smokeCodex(adapter, prompt);
+      switch (agent) {
+        case 'claude':
+          result = await this.#smokeClaude(adapter, prompt, nonce);
+          break;
+        case 'codex':
+          result = await this.#smokeCodex(adapter, prompt);
+          break;
+        case 'antigravity':
+          result = await this.#smokeAntigravity(adapter, prompt, nonce);
+          break;
+        default:
+          result = assertNever(agent, 'agent');
+      }
     } catch (e) {
       result = { ok: false, detail: `error: ${e instanceof Error ? e.message : String(e)}` };
     }
-    const record: SmokeRecord = { ok: result.ok, at: new Date().toISOString(), sender: cfg.sender, detail: result.detail };
+    const record: SmokeRecord = {
+      ok: result.ok,
+      at: new Date().toISOString(),
+      sender: adapter.sendVia === 'command' ? 'command' : cfg.sender,
+      detail: result.detail,
+    };
     await this.#d.context.globalState.update(smokeKey(adapter.extensionId, version), record);
     this.#d.log.info(`smoke ${adapter.extensionId}@${version} ok=${result.ok} ${result.detail}`);
     try {
@@ -323,6 +536,40 @@ export class AgentController {
       if (sid && (await transcriptHasMarker(sid, `${SMOKE_MARKER_PREFIX}${nonce}`))) return { ok: true, detail: `verified in transcript ${sid}` };
     }
     return askUser('Claude');
+  }
+
+  /**
+   * Antigravity 스모크(자동 확인): 새 대화를 열어 addContext로 채우고 triggerSend로 보낸 뒤, 데몬 세션 목록에 이 폴더의 새 대화로
+   * 표식이 든 첫 프롬프트가 90초 안에 보이면 통과. 사용자에게 묻지 않아요(포커스·키보드와 상관없어요).
+   */
+  async #smokeAntigravity(adapter: AgentAdapter, prompt: string, nonce: string): Promise<{ ok: boolean; detail: string }> {
+    const folderPath = resolveFolderPath(this.#d.config(), this.#d.hostEnv());
+    if (!folderPath) return { ok: false, detail: 'no folder to check the session list' };
+    if (!this.#d.daemon.api) return { ok: false, detail: 'daemon not connected (cannot verify)' };
+    const marker = `${SMOKE_MARKER_PREFIX}${nonce}`;
+    const exclude = await this.#daemonBinder.snapshot('antigravity', folderPath);
+    if (!exclude) return { ok: false, detail: 'session list unavailable (cannot verify)' };
+    const openedAt = Date.now();
+    const o = await adapter.open(undefined, undefined);
+    if (o.opened === false) return { ok: false, detail: `not opened: ${o.detail ?? 'unknown'}` };
+    await sleep(this.#settleMs());
+    const f = await adapter.fill(undefined, prompt);
+    if (!f.filled) return { ok: false, detail: `not filled: ${f.detail ?? 'unknown'}` };
+    await sleep(DAEMON_BIND_TUNING.fillSettleMs);
+    const r = await adapter.send(this.#d.sender, undefined);
+    if (!r.ok) return { ok: false, detail: r.detail };
+    const s = await this.#daemonBinder.waitForNew({
+      agent: 'antigravity',
+      cwd: folderPath,
+      openedAt,
+      exclude,
+      match: (x) => x.lastPrompt?.includes(marker) === true,
+      requireMatch: true,
+      pollMs: DAEMON_BIND_TUNING.pollMs,
+      timeoutMs: DAEMON_BIND_TUNING.smokeTimeoutMs,
+    });
+    if (s) return { ok: true, detail: `verified in session ${s.id}` };
+    return { ok: false, detail: 'no new session with the smoke marker within 90 s' };
   }
 
   async #smokeCodex(adapter: AgentAdapter, prompt: string): Promise<{ ok: boolean; detail: string }> {

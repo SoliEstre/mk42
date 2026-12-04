@@ -328,3 +328,41 @@ test('expandTopics·TopicDebouncer', () => {
   timers.advance(1000);
   assert.equal(flushed.length, 1);
 });
+
+test('Antigravity: 새 대화 창은 agent-antigravity 역할, 고정하면 모델만 기록해요', async () => {
+  const { store, conn } = makeStore();
+  const ag: SessionSummary = {
+    agent: 'antigravity',
+    id: '0b6f8d1e-2c3a-4f5b-9a7c-1d2e3f4a5b6c',
+    cwd: 'c:\\dev\\b',
+    updatedAt: '2026-12-04T01:00:00Z',
+    model: 'gemini-3-pro',
+    effort: 'high',
+    title: '조사',
+  };
+  conn.on('sessions.list', (p) => ((p as { cwd: string }).cwd === 'C:\\Dev\\B' ? [ag] : (SESSIONS[(p as { cwd: string }).cwd] ?? [])));
+  store.start();
+  await flush(20);
+
+  await store.openNewSession(FOLDERS[1]!, 'antigravity');
+  assert.deepEqual(conn.requests.find((r) => r.method === 'window.open')?.params, {
+    folderPath: 'C:\\Dev\\B',
+    role: 'agent-antigravity',
+    newSession: true,
+  });
+
+  const s = store.data.sessions.get('f2')!.find((x) => x.agent === 'antigravity')!;
+  assert.ok(s);
+  await store.openSession(FOLDERS[1]!, s);
+  assert.deepEqual(conn.requests.filter((r) => r.method === 'window.open').at(-1)?.params, {
+    folderPath: 'C:\\Dev\\B',
+    role: 'agent-antigravity',
+    sessionId: ag.id,
+  });
+
+  await store.togglePin(FOLDERS[1]!, s);
+  const up = conn.requests.find((r) => r.method === 'pinned.upsert')!.params as Omit<PinnedSession, 'id'>;
+  assert.equal(up.agent, 'antigravity');
+  assert.deepEqual(up.settings, { model: 'gemini-3-pro' });
+  assert.ok(store.isPinned(s));
+});

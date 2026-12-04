@@ -61,3 +61,12 @@ export function claudeConfigDir(env: NodeJS.ProcessEnv = process.env): string {
 export function codexHome(env: NodeJS.ProcessEnv = process.env): string {
   return env.CODEX_HOME ?? join(homedir(), '.codex');
 }
+
+/**
+ * Antigravity 확장(VS Code)이 띄우는 hub(`agy --hub --app_data_dir=antigravity`)의 데이터 폴더 — `~/.gemini/antigravity`.
+ * 대화 색인 `conversation_summaries.db`(SQLite)가 여기 있어요. agy CLI는 `~/.gemini/antigravity-cli`라 따로예요.
+ * MARK42_ANTIGRAVITY_DATA_DIR로 바꿀 수 있어요(시험용).
+ */
+export function antigravityDataDir(env: NodeJS.ProcessEnv = process.env): string {
+  return env.MARK42_ANTIGRAVITY_DATA_DIR ?? join(homedir(), '.gemini', 'antigravity');
+}

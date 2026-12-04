@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { claudeSettingCommands, planAgentSteps } from '../src/lib/agentPlan.ts';
+import { claudeSettingCommands, planAgentSteps, settingCommands } from '../src/lib/agentPlan.ts';
 import { claudeOpenUri, codexConversationEditorUri, codexThreadUri } from '../src/lib/agentUris.ts';
 
 test('claude settings map to slash commands', () => {
@@ -43,4 +43,18 @@ test('agent URIs', () => {
     'vscode://anthropic.claude-code/open?session=0b6c4f7e-1111-2222-3333-444455556666&prompt=a+b%26c',
   );
   assert.throws(() => codexThreadUri('vscode', '../x'));
+});
+
+test('codex and antigravity restore no settings (exhaustive switch)', () => {
+  assert.deepEqual(settingCommands('antigravity', { model: 'gemini-3-pro' }, true), []);
+  assert.deepEqual(settingCommands('codex', { model: 'gpt-5' }, true), []);
+  assert.deepEqual(settingCommands('claude', { effort: 'low' }, false), ['/effort low']);
+  assert.deepEqual(planAgentSteps({ agent: 'antigravity', settings: { model: 'gemini-3-pro' }, prompt: 'go on', newSession: true, sendAllowed: true }), {
+    steps: [{ text: 'go on', send: true, isSetting: false }],
+    skipped: [],
+  });
+  assert.deepEqual(planAgentSteps({ agent: 'antigravity', prompt: 'go on', newSession: false, sendAllowed: false }), {
+    steps: [{ text: 'go on', send: false, isSetting: false }],
+    skipped: [],
+  });
 });

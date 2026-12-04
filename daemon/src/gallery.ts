@@ -62,9 +62,36 @@ export function engineAccepts(range: string, appVersion: string): boolean {
 
 export const OPEN_VSX_API_URL = 'https://open-vsx.org/api';
 
+/** 플랫폼 판이 없는 범용 확장(Antigravity 등)의 Open VSX 플랫폼 이름 */
+export const UNIVERSAL_PLATFORM = 'universal';
+
 /**
- * Open VSX(Mk42 갤러리)에서 그 플랫폼의 최신 정식판 — `GET /api/<ns>/<name>/<platform>`. 최신이 시험판이면 undefined(새 정식판 없음 —
- * Mk42 자동 업데이트에 맡겨요).
+ * Open VSX 확장 정보 — 그 플랫폼 판을 먼저 묻고, 없으면(404) 범용 판을 물어요. Open VSX API는 정확한 플랫폼만 찾아서
+ * (`/<ns>/<name>/win32-x64` → 범용 확장이면 404) VS Code처럼 범용 판으로 물러서야 해요(2026-12-04 실측: google.google-antigravity).
+ * 돌려주는 platform은 실제로 찾은 판이에요.
+ */
+async function openVsxMeta(
+  ns: string,
+  name: string,
+  targetPlatform: string,
+  version: string | undefined,
+  fetchFn: FetchFn,
+): Promise<{ r: Awaited<ReturnType<FetchFn>>; platform: string }> {
+  const ask = (platform: string) =>
+    fetchFn(`${OPEN_VSX_API_URL}/${ns}/${name}/${platform}${version ? `/${version}` : ''}`, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(30_000),
+    });
+  const r = await ask(targetPlatform);
+  if (r.status !== 404 || targetPlatform === UNIVERSAL_PLATFORM) return { r, platform: targetPlatform };
+  const u = await ask(UNIVERSAL_PLATFORM);
+  // 범용 판도 없으면 처음 답(플랫폼 판 404)을 그대로 알려요
+  return u.ok ? { r: u, platform: UNIVERSAL_PLATFORM } : { r, platform: targetPlatform };
+}
+
+/**
+ * Open VSX(Mk42 갤러리)에서 그 플랫폼의 최신 정식판 — `GET /api/<ns>/<name>/<platform>`(그 플랫폼 판이 없으면 범용 판). 최신이 시험판이면
+ * undefined(새 정식판 없음 — Mk42 자동 업데이트에 맡겨요).
  */
 export async function latestOpenVsxVersion(
   id: string,
@@ -74,7 +101,7 @@ export async function latestOpenVsxVersion(
 ): Promise<string | undefined> {
   if (!ID.test(id) || !PLATFORM.test(targetPlatform)) throw new Error(`bad extension id or platform: ${id} ${targetPlatform}`);
   const [ns, name] = id.split('.') as [string, string];
-  const r = await fetchFn(`${OPEN_VSX_API_URL}/${ns}/${name}/${targetPlatform}`, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(30_000) });
+  const { r } = await openVsxMeta(ns, name, targetPlatform, undefined, fetchFn);
   if (!r.ok) throw new Error(`open vsx ${id}: HTTP ${r.status}`);
   const j = (await r.json()) as { version?: unknown; preRelease?: unknown; engines?: { vscode?: unknown } };
   if (typeof j.version !== 'string' || !VERSION.test(j.version)) throw new Error(`open vsx ${id}: no version`);
@@ -86,8 +113,8 @@ export async function latestOpenVsxVersion(
 }
 
 /**
- * Open VSX에서 그 버전·플랫폼의 VSIX를 `<dir>\openvsx-<id>-<버전>-<플랫폼>.vsix`로 받아요(검증 전 후보). 임시 파일에 받아 ZIP인지
- * 확인한 뒤 이름을 바꿔요. 받은 주소는 API가 준 files.download — open-vsx.org가 아니면 받지 않아요.
+ * Open VSX에서 그 버전·플랫폼의 VSIX를 `<dir>\openvsx-<id>-<버전>-<플랫폼>.vsix`로 받아요(검증 전 후보 — 범용 판이면 플랫폼 자리에
+ * universal). 임시 파일에 받아 ZIP인지 확인한 뒤 이름을 바꿔요. 받은 주소는 API가 준 files.download — open-vsx.org가 아니면 받지 않아요.
  */
 export async function downloadOpenVsxVsix(
   id: string,
@@ -99,11 +126,11 @@ export async function downloadOpenVsxVsix(
 ): Promise<string> {
   if (!ID.test(id) || !VERSION.test(version) || !PLATFORM.test(targetPlatform)) throw new Error(`bad vsix ref: ${id} ${version} ${targetPlatform}`);
   const [ns, name] = id.split('.') as [string, string];
-  const meta = await fetchFn(`${OPEN_VSX_API_URL}/${ns}/${name}/${targetPlatform}/${version}`, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(30_000) });
+  const { r: meta, platform } = await openVsxMeta(ns, name, targetPlatform, version, fetchFn);
   if (!meta.ok) throw new Error(`open vsx ${id} ${version}: HTTP ${meta.status}`);
   const url = ((await meta.json()) as { files?: { download?: unknown } }).files?.download;
   if (typeof url !== 'string' || !/^https:\/\/open-vsx\.org\//i.test(url)) throw new Error(`open vsx ${id} ${version}: no download url`);
-  const file = join(dir, `openvsx-${id}-${version}-${targetPlatform}.vsix`);
+  const file = join(dir, `openvsx-${id}-${version}-${platform}.vsix`);
   await fsp.mkdir(dir, { recursive: true });
   const r = await fetchFn(url, { signal: AbortSignal.timeout(15 * 60_000) });
   if (!r.ok) throw new Error(`download ${id} ${version} (open vsx): HTTP ${r.status}`);

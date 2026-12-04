@@ -1,9 +1,13 @@
 // hub UI 순수 로직 — DOM·전송과 무관해서 node:test로 바로 시험해요.
 import {
+  AGENT_KINDS,
+  AGENT_ROLES,
   ErrorCode,
+  assertNever,
   type AgentCliCall,
   type AgentKind,
   type AgentSettings,
+  type AntigravitySettings,
   type BackgroundAgent,
   type BackgroundRun,
   type BackgroundTaskStatus,
@@ -22,8 +26,9 @@ import {
 } from '@mark42/protocol';
 import { locale, t, t as tr, type MessageKey } from './i18n.ts';
 
-export const AGENT_ORDER: readonly AgentKind[] = ['claude', 'codex'];
-export const AGENT_LABEL: Record<AgentKind, string> = { claude: 'Claude', codex: 'Codex' };
+/** 화면에 늘어놓는 에이전트 순서 — protocol의 정본 목록(AGENT_KINDS) 그대로예요 */
+export const AGENT_ORDER: readonly AgentKind[] = AGENT_KINDS;
+export const AGENT_LABEL: Record<AgentKind, string> = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity' };
 export const CLAUDE_EFFORTS: readonly ClaudeEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 export function sessionKey(s: { agent: AgentKind; id: string }): string {
@@ -145,7 +150,7 @@ export function statusView(status: SessionStatus | undefined): StatusView | unde
 }
 
 export function groupByAgent(list: readonly SessionSummary[]): Record<AgentKind, SessionSummary[]> {
-  const out: Record<AgentKind, SessionSummary[]> = { claude: [], codex: [] };
+  const out = Object.fromEntries(AGENT_ORDER.map((k) => [k, [] as SessionSummary[]])) as Record<AgentKind, SessionSummary[]>;
   for (const s of list) (out[s.agent] ??= []).push(s);
   for (const k of AGENT_ORDER) out[k] = sortNewestFirst(out[k]);
   return out;
@@ -255,16 +260,49 @@ export function isClaudeEffort(v: unknown): v is ClaudeEffort {
 }
 
 export function settingsFromSession(s: Pick<SessionSummary, 'agent' | 'model' | 'effort'>): AgentSettings {
-  if (s.agent === 'claude') {
-    const st: ClaudeSettings = {};
-    if (s.model) st.model = s.model;
-    if (isClaudeEffort(s.effort)) st.effort = s.effort;
-    return st;
+  switch (s.agent) {
+    case 'claude': {
+      const st: ClaudeSettings = {};
+      if (s.model) st.model = s.model;
+      if (isClaudeEffort(s.effort)) st.effort = s.effort;
+      return st;
+    }
+    case 'codex': {
+      const st: CodexSettings = {};
+      if (s.model) st.model = s.model;
+      if (s.effort) st.reasoningEffort = s.effort;
+      return st;
+    }
+    case 'antigravity': {
+      // 모델·모드는 확장이 대화마다 쥐고 있어 복원하지 않아요 — 모델만 기록으로 남겨요
+      const st: AntigravitySettings = {};
+      if (s.model) st.model = s.model;
+      return st;
+    }
+    default:
+      return assertNever(s.agent, 'agent');
   }
-  const st: CodexSettings = {};
-  if (s.model) st.model = s.model;
-  if (s.effort) st.reasoningEffort = s.effort;
-  return st;
+}
+
+/** 폴더 줄의 «새 세션 창» 버튼 — 에이전트마다 하나씩, AGENT_ORDER 순서로 */
+export interface NewSessionButton {
+  agent: AgentKind;
+  cls: string;
+  text: string;
+  title: string;
+}
+const NEW_SESSION_TITLE: Record<AgentKind, MessageKey> = {
+  claude: 'folders.newClaude',
+  codex: 'folders.newCodex',
+  antigravity: 'folders.newAntigravity',
+};
+export function newSessionButtons(): NewSessionButton[] {
+  return AGENT_ORDER.map((agent) => ({
+    agent,
+    cls: `btn new-session ${agent}`,
+    text: AGENT_LABEL[agent],
+    title: t(NEW_SESSION_TITLE[agent]),
+  }));
 }
 
 export function sortPinned(list: readonly PinnedSession[]): PinnedSession[] {
@@ -374,7 +412,7 @@ export interface PinnedGroup {
 }
 
 /**
- * 묶기. 묶음 안은 재개 순서 그대로. 묶음 순서: 폴더·내 그룹은 이름순(«그룹 없음»은 맨 뒤), 에이전트는 Claude → Codex.
+ * 묶기. 묶음 안은 재개 순서 그대로. 묶음 순서: 폴더·내 그룹은 이름순(«그룹 없음»은 맨 뒤), 에이전트는 AGENT_ORDER(Claude → Codex → Antigravity).
  * `none`이면 묶음 하나(이름 없음).
  */
 export function groupPinned(views: readonly PinnedView[], by: PinnedGroupBy): PinnedGroup[] {
@@ -425,12 +463,18 @@ export function windowsByFolder(windows: readonly WindowInfo[], folders: readonl
 }
 
 function roleLabel(role: WindowRole): string {
-  return role === 'hub' ? t('role.hub') : role === 'agent-claude' ? 'Claude' : role === 'agent-codex' ? 'Codex' : t('role.editor');
+  if (role === 'hub') return t('role.hub');
+  if (role === 'editor') return t('role.editor');
+  const agent = AGENT_ORDER.find((a) => AGENT_ROLES[a] === role);
+  return agent ? AGENT_LABEL[agent] : role;
 }
+
+/** 툴팁에 늘어놓는 창 역할 순서: 에이전트(AGENT_ORDER) → 편집기 */
+const TOOLTIP_ROLES: readonly WindowRole[] = [...AGENT_ORDER.map((a) => AGENT_ROLES[a]), 'editor'];
 
 export function windowCountTooltip(c: WindowCount): string {
   const parts: string[] = [];
-  for (const role of ['agent-claude', 'agent-codex', 'editor'] as const) {
+  for (const role of TOOLTIP_ROLES) {
     const n = c.byRole[role];
     if (n) parts.push(`${roleLabel(role)} ${n}`);
   }

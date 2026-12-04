@@ -1,10 +1,12 @@
 {
   "Codex has no official way to fill its input box, so the resume prompt was copied to the clipboard. Paste it and send.": "Codex는 입력창을 채우는 공식 경로가 없어서 재개 프롬프트를 클립보드에 복사했어요. 붙여 넣어 보내 주세요.",
-  "Neither the Claude Code nor the Codex extension is installed.": "Claude Code나 Codex 확장이 설치돼 있지 않아요.",
+  "No agent extension (Claude Code, Codex or Antigravity) is installed.": "에이전트 확장(Claude Code·Codex·Antigravity)이 하나도 설치돼 있지 않아요.",
+  "{0} could not fill its input box, so the prompt was copied to the clipboard. Paste it and send.": "{0} 입력창을 채우지 못해서 프롬프트를 클립보드에 복사했어요. 붙여 넣어 보내 주세요.",
   "Choose the extension to smoke-test": "스모크 테스트할 확장을 골라 주세요",
   "Could not find the {0} extension.": "{0} 확장을 찾지 못했어요.",
   "{0} {1} smoke test": "{0} {1} 스모크 테스트",
   "Opens a new temporary session in this window and automatically sends a short test prompt. Existing sessions are not touched. Keep this window in front and do not touch the keyboard during the test.": "이 창에서 새 임시 세션을 열고 짧은 테스트 프롬프트를 자동 전송해 봐요. 기존 세션은 건드리지 않아요. 테스트 중에는 이 창을 앞에 두고 키보드를 만지지 말아 주세요.",
+  "Opens a new temporary session in this window and sends a short test prompt through the extension commands. Existing sessions are not touched. The result is checked in the daemon session list (up to 90 seconds).": "이 창에서 새 임시 세션을 열고 확장 명령으로 짧은 테스트 프롬프트를 보내 봐요. 기존 세션은 건드리지 않아요. 결과는 데몬 세션 목록에서 확인해요(최대 90초).",
   "Start test": "테스트 시작",
   "Smoke test passed. Auto-send will be used with this version. ({0})": "스모크 테스트를 통과했어요. 이 버전에서는 자동 전송을 써요. ({0})",
   "Smoke test failed. With this version the prompt is only filled in. ({0})": "스모크 테스트가 실패했어요. 이 버전에서는 채우기만 해요. ({0})",
@@ -37,7 +39,7 @@
   "{0} {1} is up to date.": "{0} {1}은(는) 최신이에요.",
   "The daemon pipe name changed. Reload the window to apply it.": "데몬 파이프 이름이 바뀌었어요. 창을 다시 로드하면 적용돼요.",
   "Reload window": "창 다시 로드",
-  "This Mark42 role window is in Restricted Mode. Trust it to turn on the Claude/Codex extensions and the Mark42 role. To stop being asked in every window, add {0} and your work folder to «Trusted Folders».": "Mark42 역할 창이 제한 모드예요. 신뢰해야 Claude·Codex 확장과 Mark42 역할이 켜져요. 창마다 다시 묻지 않게 하려면 «신뢰할 수 있는 폴더»에 {0}와 작업 폴더를 추가하세요.",
+  "This Mark42 role window is in Restricted Mode. Trust it to turn on the agent extensions (Claude Code, Codex, Antigravity) and the Mark42 role. To stop being asked in every window, add {0} and your work folder to «Trusted Folders».": "Mark42 역할 창이 제한 모드예요. 신뢰해야 에이전트 확장(Claude Code·Codex·Antigravity)과 Mark42 역할이 켜져요. 창마다 다시 묻지 않게 하려면 «신뢰할 수 있는 폴더»에 {0}와 작업 폴더를 추가하세요.",
   "Manage trust": "신뢰 관리",
   "Could not connect to the mk42d daemon. Set mark42.daemonPath and the hub window will start the daemon.": "mk42d 데몬에 연결하지 못했어요. 설정 mark42.daemonPath를 지정하면 통합 창이 데몬을 띄워요.",
   "Open settings": "설정 열기",
@@ -74,6 +76,7 @@
   "Hub window": "통합 창",
   "Claude agent window": "Claude 에이전트 창",
   "Codex agent window": "Codex 에이전트 창",
+  "Antigravity agent window": "Antigravity 에이전트 창",
   "Editor window": "편집기 창",
   "Unmanaged window": "관리하지 않는 창",
   "Mark42 daemon connection": "Mark42 데몬 연결",
@@ -176,5 +179,6 @@
   "No terminal commands in this session yet.": "이 세션에서 실행한 터미널 명령이 아직 없어요.",
   "Commands Claude runs in the terminal appear here with their description and run time.": "Claude가 터미널에서 실행하는 명령이 설명·실행 시간과 함께 여기에 나와요.",
   "background": "백그라운드",
-  "effort {0}": "effort {0}"
+  "effort {0}": "effort {0}",
+  "Waiting for the {0} extension to finish installing…": "{0} 확장 설치가 끝나기를 기다리고 있어요…"
 }

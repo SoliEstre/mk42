@@ -13,7 +13,10 @@ import {
   preferRenamedDaemonEntry,
   readRoleConfig,
   readRoleConfigScoped,
+  ROLE_WS_FILE,
+  roleLabel,
   roleOfWorkspaceFile,
+  TRACKED_EXTENSION_IDS,
   type HostEnv,
   type TrustOptions,
 } from '../src/lib/role.ts';
@@ -386,4 +389,38 @@ test('folderPath falls back to first workspace folder; hub has none', () => {
   assert.equal(hub?.folderPath, undefined);
   assert.equal(hub?.slotId, undefined);
   assert.equal(hub?.sessionId, undefined);
+});
+
+test('antigravity role: parsed, agent of role, label, tracked id, and its role workspace is trusted like the others', () => {
+  assert.equal(parseRole('agent-antigravity'), 'agent-antigravity');
+  assert.equal(parseRole(' AGENT-ANTIGRAVITY '), undefined, 'role values are case-sensitive');
+  assert.equal(agentOfRole('agent-antigravity'), 'antigravity');
+  assert.equal(agentOfRole('hub'), undefined);
+  assert.equal(roleLabel('agent-antigravity'), 'Antigravity agent window');
+  assert.equal(roleLabel(undefined), 'Unmanaged window');
+  assert.deepEqual(TRACKED_EXTENSION_IDS, ['anthropic.claude-code', 'openai.chatgpt', 'google.google-antigravity', 'mark42.mark42']);
+  const t = (f: string) => roleOfWorkspaceFile(f, [HOME], W);
+  const file = `${HOME}\\roles\\${FID}\\agent-antigravity.s7.code-workspace`;
+  assert.deepEqual(t(file), { role: 'agent-antigravity', home: HOME, file });
+  assert.equal(t(`${HOME}\\roles\\${FID}\\Agent-Antigravity.s7.code-workspace`)?.role, 'agent-antigravity', 'file name case-insensitive like before');
+  assert.equal(t(`${HOME}\\roles\\${FID}\\agent-antigravity.code-workspace`), undefined, 'agent roles need a slot');
+  assert.equal(t(`C:\\repo\\roles\\${FID}\\agent-antigravity.s7.code-workspace`), undefined, 'outside the trusted home');
+});
+
+test('ROLE_WS_FILE is anchored and built only from the known roles', () => {
+  for (const ok of ['hub.code-workspace', 'editor.code-workspace', 'agent-claude.s1.code-workspace', 'agent-codex.a_b-1.code-workspace', 'agent-antigravity.x.code-workspace']) {
+    assert.ok(ROLE_WS_FILE.test(ok), ok);
+  }
+  for (const bad of [
+    'agent-gemini.s1.code-workspace',
+    'agent-.s1.code-workspace',
+    'xagent-claude.s1.code-workspace',
+    'agent-claude.s1.code-workspace.bak',
+    'agent-claude.s 1.code-workspace',
+    'agent-claude.s1.s2.code-workspace',
+    `agent-claude.${'a'.repeat(65)}.code-workspace`,
+    'hub|editor.code-workspace',
+  ]) {
+    assert.equal(ROLE_WS_FILE.test(bad), false, bad);
+  }
 });

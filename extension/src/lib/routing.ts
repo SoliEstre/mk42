@@ -30,6 +30,8 @@ export type KeepReason =
 export const AGENT_VIEW_TYPES: ReadonlySet<string> = new Set([
   'claudeVSCodePanel',
   'chatgpt.conversationEditor',
+  // Antigravity의 계획·보고서(brain/**/*.md) 사용자 지정 편집기 — 파일이지만 에이전트 창에 둬요
+  'antigravity.artifactEditor',
 ]);
 
 export interface RouteContext {

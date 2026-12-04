@@ -4,8 +4,13 @@ import { promises as fsp } from 'node:fs';
 import { createServer, type Server, type Socket } from 'node:net';
 import { basename, join } from 'node:path';
 import {
+  AGENT_KINDS,
+  agentOfRole,
   CAPABILITY_QUIT_FOR_UPDATE,
   ErrorCode,
+  isAgentKind,
+  isAgentRole,
+  isWindowRole,
   PROTOCOL_VERSION,
   RpcError,
   RpcPeer,
@@ -59,7 +64,6 @@ import { startResume, type OpenExtra, type OpenOutcome, type ResumeOutcome, type
 import { DAEMON_VERSION } from './version.ts';
 import {
   ensureRoleWorkspace,
-  isAgentRole,
   roleWorkspacePath,
   type EnsureResult,
   type RoleWorkspaceSpec,
@@ -261,11 +265,11 @@ function windowCapabilities(v: unknown): string[] | undefined {
 
 const sleepMs = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-const VALID_ROLES: ReadonlySet<string> = new Set<WindowRole>(['hub', 'agent-claude', 'agent-codex', 'editor']);
+/** 받는 에이전트 이름 — 오류 문구에 쓰는 목록(claude|codex|antigravity) */
+const AGENT_KIND_LIST = AGENT_KINDS.join('|');
 
-function agentOfRole(role: WindowRole): AgentKind | undefined {
-  return role === 'agent-claude' ? 'claude' : role === 'agent-codex' ? 'codex' : undefined;
-}
+/** window.claimSession의 세션 id 모양 — 창이 확장 명령에 그대로 넘기는 값이라 좁게 받아요 */
+const SAFE_SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
 /** extensions.* 요청의 ids — 짧은 확장 ID 목록만 */
 function extensionIds(ids: unknown): string[] | undefined {
@@ -296,7 +300,7 @@ export function parseTasksListParams(raw: unknown): TasksListParams {
   const p = asObject(raw);
   const out: TasksListParams = {};
   if (p.agent !== undefined) {
-    if (p.agent !== 'claude' && p.agent !== 'codex') throw invalid('agent must be claude|codex');
+    if (!isAgentKind(p.agent)) throw invalid(`agent must be ${AGENT_KIND_LIST}`);
     out.agent = p.agent;
   }
   if (p.sessionId !== undefined) {
@@ -483,7 +487,7 @@ export class DaemonCore {
 
   async openWindow(p: WindowOpenParams, extra?: OpenExtra): Promise<OpenOutcome> {
     const role = p.role;
-    if (!VALID_ROLES.has(role)) throw invalid(`unknown role ${String(role)}`);
+    if (!isWindowRole(role)) throw invalid(`unknown role ${String(role)}`);
     if (role === 'hub') {
       const w = this.#findClients((c) => c.window?.role === 'hub')[0];
       if (w?.window) {
@@ -1291,6 +1295,36 @@ export class DaemonCore {
   }
 
   /**
+   * window.claimSession — 목록에서 «새로 생긴 세션»을 찾아 묶는 창(Antigravity)이 묶기 전에 물어요.
+   * 판정과 묶기를 await 없이 한 번에 해요(두 창이 같은 새 세션을 동시에 집어도 먼저 온 쪽만 ok — 핸들러가 차례로 돌아요).
+   * 다른 연결된 창이 같은 에이전트의 그 세션을 쥐고 있으면 ok:false(아무것도 안 바꿔요), 아니면 window.sessionBound와 똑같이 묶어요.
+   */
+  #claimSession(p: { agent: unknown; sessionId: unknown }, client: Client): { ok: boolean } {
+    if (!isAgentKind(p.agent)) throw invalid(`agent must be ${AGENT_KIND_LIST}`);
+    const sessionId = p.sessionId;
+    if (typeof sessionId !== 'string' || !SAFE_SESSION_ID.test(sessionId)) throw invalid('sessionId must match [A-Za-z0-9_-]{1,128}');
+    const w = client.window;
+    const agent = w ? agentOfRole(w.role) : undefined;
+    if (!w || agent !== p.agent) throw invalid(`only an agent-${p.agent} window may claim its sessions`);
+    const taken = [...this.#clients.values()].some(
+      (c) =>
+        c !== client &&
+        c.window !== undefined &&
+        c.window.windowId !== w.windowId &&
+        agentOfRole(c.window.role) === agent &&
+        c.window.sessionId === sessionId,
+    );
+    if (taken) {
+      this.#log.info(`claimSession: ${agent} ${sessionId} is held by another window; ${w.windowId} not bound`);
+      return { ok: false };
+    }
+    w.sessionId = sessionId;
+    if (w.slotId) void this.#bindSlot(w.slotId, agent, w.folderPath, sessionId);
+    this.markChanged('windows');
+    return { ok: true };
+  }
+
+  /**
    * 통합 창(B)이 따를 테마: 테마를 알린 창 중 포커스를 받았다고 가장 최근에 알린 창의 것(같으면 — 포커스를 알린 적 없는 창끼리 —
    * 더 최근에 알린 것). hello는 순위를 바꾸지 않아요(데몬이 다시 뜰 때 마지막에 붙은 창이 이기지 않게). 바뀌면 `state.changed {theme}`.
    */
@@ -1377,7 +1411,7 @@ export class DaemonCore {
     if (rawChallenge !== undefined && !isValidChallenge(rawChallenge)) throw invalid('challenge must be base64url of 32 bytes');
     const challenge = rawChallenge as string | undefined;
     const win = asObject(p.window) as Partial<WindowInfo>;
-    if (typeof win.role !== 'string' || !VALID_ROLES.has(win.role)) throw invalid('window.role invalid');
+    if (!isWindowRole(win.role)) throw invalid('window.role invalid');
     const windowId = client.window?.windowId ?? this.#newId('window');
     const info: WindowInfo & { windowId: string } = {
       ...(win as WindowInfo),
@@ -1470,6 +1504,7 @@ export class DaemonCore {
         const [items, live] = await Promise.all([
           idx.list({ cwd, includeSubagents, limit }).catch((e) => {
             this.#log.warn(`indexer ${idx.agent} list failed: ${errMsg(e)}`);
+            if (p.strict === true) throw new RpcError(ErrorCode.InternalError, `indexer ${idx.agent} list failed`);
             return [] as SessionSummary[];
           }),
           idx.live().catch((e) => {
@@ -1496,7 +1531,7 @@ export class DaemonCore {
     const defaults = this.#defaults();
     const lang = await this.#lang();
     const agent = p.agent;
-    if (agent !== 'claude' && agent !== 'codex') throw invalid('agent must be claude|codex');
+    if (!isAgentKind(agent)) throw invalid(`agent must be ${AGENT_KIND_LIST}`);
     const folderPath = normalizePath(reqString(p.folderPath, 'folderPath'));
     const sessionId = reqString(p.sessionId, 'sessionId');
     return this.registry.update((d) => {
@@ -1632,6 +1667,7 @@ export class DaemonCore {
         return this.#opts.tasks ? this.#opts.tasks.list(q) : [];
       },
       'windows.list': () => this.windows(),
+      'window.claimSession': (p, c) => this.#claimSession(p, c),
       'window.open': async (p) => {
         const r = await this.openWindow(p);
         const out: WindowOpenResult = { status: r.status };

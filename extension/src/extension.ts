@@ -2,11 +2,19 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import * as vscode from 'vscode';
-import { AGENT_ROLES, type AgentKind, type AgentOpenSessionParams, type DaemonNotificationMap, type HubTheme, type LinkKind } from '@mark42/protocol';
+import {
+  AGENT_ROLES,
+  isAgentKind,
+  type AgentKind,
+  type AgentOpenSessionParams,
+  type DaemonNotificationMap,
+  type HubTheme,
+  type LinkKind,
+} from '@mark42/protocol';
 import { defaultMark42Home, defaultPipeName } from '@mark42/protocol/paths';
 import { AgentController } from './agentController.ts';
-import { maximizeAgentPanel, watchAgentLayout } from './agentLayout.ts';
-import { createAdapters } from './agents.ts';
+import { maximizeAgentPanel, moveAntigravityPanelOnce, STARTUP_DELAY_MS, watchAgentLayout } from './agentLayout.ts';
+import { createAdapters, PANEL_FOCUS_COMMANDS } from './agents.ts';
 import { ClaudeSessionBinder } from './claudeSessions.ts';
 import { DaemonClient } from './daemonClient.ts';
 import { AgentUpdateButton } from './agentUpdate.ts';
@@ -15,6 +23,7 @@ import { HubPanel } from './hub.ts';
 import { LinkRouter, openUriLocally } from './linkRouter.ts';
 import {
   agentOfRole,
+  ANTIGRAVITY_EXTENSION_ID,
   buildWindowInfo,
   daemonSpawnSpec,
   isAgentRole,
@@ -97,11 +106,24 @@ export function activate(context: vscode.ExtensionContext): void {
 
   const status = new StatusBar();
   context.subscriptions.push(status);
-  context.subscriptions.push(watchAgentLayout(() => isAgentRole(cfg.role)));
+  // Antigravity 창: 처음 최대화 전에 패널을 Mark42 보조 사이드바 컨테이너로(프로필마다 한 번). 확장이 늦게 깔리면 그때 한 번 더 해 봐요.
+  const moveAntigravityPanel = () => (cfg.role === 'agent-antigravity' ? moveAntigravityPanelOnce(context.globalState, log) : Promise.resolve(false));
+  context.subscriptions.push(watchAgentLayout(() => isAgentRole(cfg.role), STARTUP_DELAY_MS, moveAntigravityPanel));
+  if (cfg.role === 'agent-antigravity' && !vscode.extensions.getExtension(ANTIGRAVITY_EXTENSION_ID)) {
+    const sub = vscode.extensions.onDidChange(() => {
+      if (!vscode.extensions.getExtension(ANTIGRAVITY_EXTENSION_ID)) return;
+      sub.dispose();
+      void moveAntigravityPanel().then((moved) => {
+        if (moved) void maximizeAgentPanel();
+      });
+    });
+    context.subscriptions.push(sub);
+  }
   const refreshStatus = () => status.update(daemon.state, cfg, daemon.state === 'disconnected' ? daemon.lastError : undefined);
   refreshStatus();
 
-  const adapters = createAdapters(log);
+  // Antigravity 새 대화의 작업 영역 = 이 창 폴더
+  const adapters = createAdapters(log, { folder: () => resolveFolderPath(cfg, env()) });
   const sender = new OsKeySender(log, { isFocused: () => vscode.window.state.focused });
   const binder = new ClaudeSessionBinder(log, defaultRunner);
   context.subscriptions.push({ dispose: () => binder.dispose() });
@@ -125,6 +147,7 @@ export function activate(context: vscode.ExtensionContext): void {
       void windowTitle?.refresh();
     },
   });
+  context.subscriptions.push({ dispose: () => controller?.dispose() });
 
   // 에이전트 창: Windows 창 제목에 이 창 세션 이름(${mark42Session}, 데몬의 window.title)
   windowTitle = new WindowTitle({
@@ -314,7 +337,7 @@ export function activate(context: vscode.ExtensionContext): void {
     void vscode.window
       .showWarningMessage(
         vscode.l10n.t(
-          'This Mark42 role window is in Restricted Mode. Trust it to turn on the Claude/Codex extensions and the Mark42 role. To stop being asked in every window, add {0} and your work folder to «Trusted Folders».',
+          'This Mark42 role window is in Restricted Mode. Trust it to turn on the agent extensions (Claude Code, Codex, Antigravity) and the Mark42 role. To stop being asked in every window, add {0} and your work folder to «Trusted Folders».',
           join(roleHome, 'roles'),
         ),
         vscode.l10n.t('Manage trust'),
@@ -457,8 +480,8 @@ function registerCommands(context: vscode.ExtensionContext, d: CommandDeps): voi
   reg('mark42.openAgentSession', async (args?: Partial<AgentOpenSessionParams>) => {
     const cfg = d.config();
     const role = cfg.role;
-    const agent: AgentKind | undefined = args?.agent ?? (role === 'agent-claude' ? 'claude' : role === 'agent-codex' ? 'codex' : undefined);
-    if (!agent || AGENT_ROLES[agent] !== role) {
+    const agent: AgentKind | undefined = args?.agent ?? agentOfRole(role);
+    if (!isAgentKind(agent) || AGENT_ROLES[agent] !== role) {
       void vscode.window.showWarningMessage(vscode.l10n.t('Only available in an agent window.'));
       return;
     }
@@ -515,7 +538,7 @@ function registerCommands(context: vscode.ExtensionContext, d: CommandDeps): voi
   });
   reg('mark42.refreshSessions', () => d.sessionsView.refresh());
   reg('mark42.openSessionItem', async (item?: { agent: AgentKind; sessionId?: string; newSession?: boolean }) => {
-    if (!item) return;
+    if (!item || !isAgentKind(item.agent)) return;
     const cfg = d.config();
     const api = d.daemon.api;
     const folderPath = resolveFolderPath(cfg, hostEnv(context));
@@ -525,9 +548,8 @@ function registerCommands(context: vscode.ExtensionContext, d: CommandDeps): voi
     }
     // 이 창이 든 세션이면 패널만 보여 줘요
     if (item.sessionId && item.sessionId === d.controller.sessionId) {
-      // claude-vscode.sidebar.open은 사용자 설정 preferredLocation을 바꿔서 쓰지 않아요
-      const focus = item.agent === 'claude' ? 'claudeVSCodeSidebarSecondary.focus' : 'chatgpt.openSidebar';
-      await vscode.commands.executeCommand(focus).then(undefined, () => {});
+      // claude-vscode.sidebar.open은 사용자 설정 preferredLocation을 바꿔서 쓰지 않아요(agents.ts PANEL_FOCUS_COMMANDS)
+      await vscode.commands.executeCommand(PANEL_FOCUS_COMMANDS[item.agent]).then(undefined, () => {});
       return;
     }
     try {

@@ -2,12 +2,16 @@
 import { sourceText, type Translate } from './l10n.ts';
 
 export type SenderKind = 'osKeys' | 'none';
+/** 어댑터가 보내는 길(agents.ts SendVia와 같아요) — command는 확장 명령으로 보내서 OS 키·포커스가 필요 없어요 */
+export type SendVia = 'osKeys' | 'command';
+/** 스모크 기록의 보낸 길 — OS 키 sender 설정값 또는 명령(Antigravity) */
+export type SmokeSender = SenderKind | 'command';
 
 export interface SmokeRecord {
   ok: boolean;
   /** ISO-8601 */
   at: string;
-  sender: SenderKind;
+  sender: SmokeSender;
   detail?: string;
 }
 
@@ -25,7 +29,7 @@ export function smokeRequestId(extensionId: string, version: string): string {
 export function isSmokeRecord(v: unknown): v is SmokeRecord {
   if (typeof v !== 'object' || v === null) return false;
   const r = v as Partial<SmokeRecord>;
-  return typeof r.ok === 'boolean' && typeof r.at === 'string' && (r.sender === 'osKeys' || r.sender === 'none');
+  return typeof r.ok === 'boolean' && typeof r.at === 'string' && (r.sender === 'osKeys' || r.sender === 'none' || r.sender === 'command');
 }
 
 export interface SendGateInput {
@@ -39,21 +43,26 @@ export interface SendGateInput {
   smoke: SmokeRecord | undefined;
   /** 창이 포커스돼 있는지 — OS 키 입력은 전경 창으로 가요 */
   windowFocused: boolean;
+  /** 어댑터가 보내는 길(없으면 osKeys — Claude·Codex) */
+  sendVia?: SendVia;
 }
 
 export type SendGate =
-  | { send: true; sender: 'osKeys' }
+  | { send: true; sender: SendVia }
   | { send: false; reason: 'not-requested' | 'disabled' | 'sender-none' | 'smoke-failed' | 'not-focused' };
 
 /**
  * 전송 여부. 스모크를 아직 안 돌린 버전은 보내 봐요(D11: «실패하면 채우기만»).
  * 창이 포커스가 아니면 다른 앱에 Enter가 갈 수 있어서 보내지 않아요.
+ * mark42.sender 'none'은 «자동 전송 끄기»라서 보내는 길과 상관없이 지켜요. 명령으로 보내는 어댑터(sendVia 'command',
+ * Antigravity)는 OS 키를 치지 않아서 창 포커스만 보지 않아요(요청·mark42.autoSend·sender·스모크 실패는 똑같이 봐요).
  */
 export function gateSend(i: SendGateInput): SendGate {
   if (!i.requested) return { send: false, reason: 'not-requested' };
   if (!i.settingEnabled) return { send: false, reason: 'disabled' };
   if (i.sender === 'none') return { send: false, reason: 'sender-none' };
   if (i.smoke && !i.smoke.ok) return { send: false, reason: 'smoke-failed' };
+  if (i.sendVia === 'command') return { send: true, sender: 'command' };
   if (!i.windowFocused) return { send: false, reason: 'not-focused' };
   return { send: true, sender: 'osKeys' };
 }

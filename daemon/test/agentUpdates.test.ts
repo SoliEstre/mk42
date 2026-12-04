@@ -5,8 +5,8 @@ import { test } from 'node:test';
 import { AgentExtensionUpdater, AGENT_EXTENSION_SOURCES, type AgentExtensionSource, type ExtensionVerifier } from '../src/agentUpdates.ts';
 import { compareTrees, hashTree, stageInstallAndHash } from '../src/extVerify.ts';
 import { ExtensionInstaller, newestInstalledVersion, type EnsureRequest, type RunFn } from '../src/extensions.ts';
-import { AppLauncher, CLAUDE_EXTENSION_ID, CODEX_EXTENSION_ID, type DiscoveredInstall } from '../src/launcher.ts';
-import { engineAccepts, latestOpenVsxVersion, type FetchFn } from '../src/gallery.ts';
+import { ANTIGRAVITY_EXTENSION_ID, AppLauncher, CLAUDE_EXTENSION_ID, CODEX_EXTENSION_ID, type DiscoveredInstall } from '../src/launcher.ts';
+import { downloadOpenVsxVsix, engineAccepts, latestOpenVsxVersion, type FetchFn } from '../src/gallery.ts';
 import { emptyRegistry, type DaemonSettings } from '../src/registry.ts';
 import { tempDir } from './helpers.ts';
 
@@ -93,6 +93,110 @@ test('agent updates: Open VSX latest is the platform release, never a pre-releas
   assert.equal(await latestOpenVsxVersion(CLAUDE_EXTENSION_ID, 'win32-x64', reply({ version: '2.2.0', preRelease: true })), undefined, 'a pre-release is no new release');
   await assert.rejects(latestOpenVsxVersion(CLAUDE_EXTENSION_ID, 'win32-x64', reply({}, false)), /HTTP 503/);
   await assert.rejects(latestOpenVsxVersion('bad id', 'win32-x64', reply({})), /bad extension id/);
+});
+
+test('agent updates: Open VSX falls back to the universal release when there is no platform build (Antigravity, D56)', async () => {
+  const urls: string[] = [];
+  // 범용 확장: /win32-x64 → 404, /universal → 200 (2026-12-04 실측)
+  const fetchFn: FetchFn = async (url) => {
+    urls.push(url);
+    const universal = url.includes('/universal');
+    if (!url.includes('/file/')) {
+      const body = url.endsWith('/1.14.0')
+        ? { files: { download: 'https://open-vsx.org/api/Google/google-antigravity/1.14.0/file/Google.google-antigravity-1.14.0.vsix' } }
+        : { version: '1.14.0', preRelease: false, engines: { vscode: '^1.80.0' } };
+      return { ok: universal, status: universal ? 200 : 404, json: async () => body, arrayBuffer: async () => new ArrayBuffer(0) };
+    }
+    const zip = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00]);
+    return { ok: true, status: 200, json: async () => ({}), arrayBuffer: async () => zip.buffer.slice(zip.byteOffset, zip.byteOffset + zip.length) as ArrayBuffer };
+  };
+  assert.equal(await latestOpenVsxVersion(ANTIGRAVITY_EXTENSION_ID, 'win32-x64', fetchFn, '1.143.1'), '1.14.0');
+  assert.deepEqual(urls, ['https://open-vsx.org/api/google/google-antigravity/win32-x64', 'https://open-vsx.org/api/google/google-antigravity/universal']);
+  const { dir, cleanup } = tempDir();
+  try {
+    urls.length = 0;
+    const file = await downloadOpenVsxVsix(ANTIGRAVITY_EXTENSION_ID, '1.14.0', 'win32-x64', dir, fetchFn);
+    assert.equal(file, join(dir, 'openvsx-google.google-antigravity-1.14.0-universal.vsix'), 'the file names the build it is');
+    assert.deepEqual(urls, [
+      'https://open-vsx.org/api/google/google-antigravity/win32-x64/1.14.0',
+      'https://open-vsx.org/api/google/google-antigravity/universal/1.14.0',
+      'https://open-vsx.org/api/Google/google-antigravity/1.14.0/file/Google.google-antigravity-1.14.0.vsix',
+    ]);
+  } finally {
+    cleanup();
+  }
+  // 플랫폼 판이 있으면(Claude·Codex) 범용 판을 묻지 않아요, 범용 판도 없으면 처음 404를 알려요
+  urls.length = 0;
+  const platformOnly: FetchFn = async (url) => {
+    urls.push(url);
+    const ok = url.endsWith('/win32-x64');
+    return { ok, status: ok ? 200 : 404, json: async () => ({ version: '2.1.314' }), arrayBuffer: async () => new ArrayBuffer(0) };
+  };
+  assert.equal(await latestOpenVsxVersion(CLAUDE_EXTENSION_ID, 'win32-x64', platformOnly), '2.1.314');
+  assert.deepEqual(urls, ['https://open-vsx.org/api/anthropic/claude-code/win32-x64']);
+  const none: FetchFn = async () => ({ ok: false, status: 404, json: async () => ({}), arrayBuffer: async () => new ArrayBuffer(0) });
+  await assert.rejects(latestOpenVsxVersion(ANTIGRAVITY_EXTENSION_ID, 'win32-x64', none), /HTTP 404/);
+});
+
+test('agent updates: default sources — Antigravity is on demand from Open VSX with verification, Claude·Codex as before', () => {
+  assert.deepEqual(
+    AGENT_EXTENSION_SOURCES.map((s) => [s.id, s.verify, s.onDemand === true]),
+    [
+      [CLAUDE_EXTENSION_ID, true, false],
+      [CODEX_EXTENSION_ID, true, false],
+      [ANTIGRAVITY_EXTENSION_ID, true, true],
+    ],
+  );
+});
+
+test('agent updates: an on-demand extension that is not installed is only fetched when asked for by id', async () => {
+  const { dir, cleanup } = tempDir();
+  try {
+    const ext = join(dir, 'ext');
+    mkdirSync(ext, { recursive: true });
+    let latestCalls = 0;
+    const installs: string[] = [];
+    const u = new AgentExtensionUpdater({
+      home: dir,
+      target: async () => ({ exe: 'C:\\M\\Mk42.exe', userDataDir: join(dir, 'ud'), extensionsDir: ext, appVersion: '1.143.1' }),
+      sources: [
+        {
+          id: ANTIGRAVITY_EXTENSION_ID,
+          verify: false,
+          verification: 'marketplace',
+          onDemand: true,
+          latest: async () => (latestCalls++, '1.14.0'),
+          download: async (version, cacheDir) => {
+            mkdirSync(cacheDir, { recursive: true });
+            const f = join(cacheDir, `ag-${version}.vsix`);
+            writeFileSync(f, 'PK');
+            return f;
+          },
+        },
+      ],
+      installer: {
+        updateExtension: async (_req, id, latest, installArg) => {
+          await installArg();
+          installs.push(`${id}@${latest}`);
+          mkdirSync(join(ext, `${id}-${latest}`), { recursive: true });
+          return { status: 'updated', installed: latest };
+        },
+      },
+      firstDelayMs: 60_000,
+    });
+    assert.deepEqual(await u.check(), [], 'a scheduled check skips it');
+    assert.deepEqual(await u.check({ manual: true }), [], 'so does «check all»');
+    assert.equal(latestCalls, 0, 'not even asked for its version');
+    const [r] = await u.check({ ids: [ANTIGRAVITY_EXTENSION_ID] });
+    assert.equal(r!.status, 'updated');
+    assert.deepEqual(installs, [`${ANTIGRAVITY_EXTENSION_ID}@1.14.0`]);
+    // 깔린 뒤에는 다른 확장처럼 정해진 확인에 들어가요
+    const [again] = await u.check();
+    assert.deepEqual({ id: again!.id, status: again!.status, installed: again!.installed }, { id: ANTIGRAVITY_EXTENSION_ID, status: 'current', installed: '1.14.0' });
+    u.close();
+  } finally {
+    cleanup();
+  }
 });
 
 test('agent updates: launcher gives the Mk42 extension folder as the target, nothing without Mk42 or with installs off', async () => {
@@ -454,6 +558,16 @@ test('verify: a launch never installs a missing Claude Code from Open VSX direct
     // 공개판: 두 에이전트 확장 모두 검증 경로 — 갤러리 ID로 바로 깔지 않아요(덧층 사이드로드는 mark42App 시험)
     assert.equal(ensured.length, 0, 'no direct gallery install');
     assert.deepEqual(missing, [CLAUDE_EXTENSION_ID, CODEX_EXTENSION_ID]);
+    // D56: Antigravity는 agent-antigravity 창을 띄울 때만 — 다른 역할은 묻지도 않아요
+    missing.length = 0;
+    await launcher.launch({ workspaceFile: 'C:\\w2', role: 'agent-claude', appProduct: 'mark42' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(missing, [CLAUDE_EXTENSION_ID, CODEX_EXTENSION_ID]);
+    missing.length = 0;
+    await launcher.launch({ workspaceFile: 'C:\\w3', role: 'agent-antigravity', appProduct: 'mark42' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(missing, [CLAUDE_EXTENSION_ID, CODEX_EXTENSION_ID, ANTIGRAVITY_EXTENSION_ID]);
+    assert.equal(ensured.length, 0, 'still no direct gallery install');
   } finally {
     cleanup();
   }

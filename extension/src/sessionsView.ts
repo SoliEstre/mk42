@@ -1,6 +1,6 @@
 // Mark42 세션 탭(D17) — 이 창 폴더의 세션 + 고정 상태. 에이전트 창은 그 에이전트 세션만, Codex 서브에이전트는 부모 아래 접힌 트리(D22).
 import * as vscode from 'vscode';
-import type { AgentKind, PinnedSession, SessionSummary, WindowRole } from '@mark42/protocol';
+import { AGENT_KINDS, type AgentKind, type PinnedSession, type SessionSummary, type WindowRole } from '@mark42/protocol';
 import { samePath } from '@mark42/protocol/paths';
 import type { DaemonClient } from './daemonClient.ts';
 import { agentOfRole, resolveFolderPath, type HostEnv, type RoleConfig } from './lib/role.ts';
@@ -25,7 +25,12 @@ export function sessionChildren(n: SessionNode): SessionNode[] {
   return kids.map((c) => ({ type: 'session', s: c, pinned: undefined, byParent: n.byParent, ancestors: anc }));
 }
 
-const AGENT_LABEL: Record<AgentKind, string> = { claude: 'Claude', codex: 'Codex' };
+export const AGENT_LABEL: Record<AgentKind, string> = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity' };
+
+/** 세션 탭 맨 위 «새 세션» 항목 — 에이전트 창은 그 에이전트만, 아니면 모든 에이전트(AGENT_KINDS 순서) */
+export function newSessionAgents(agent: AgentKind | undefined): readonly AgentKind[] {
+  return agent ? [agent] : AGENT_KINDS;
+}
 
 export class SessionsView implements vscode.TreeDataProvider<Node>, vscode.Disposable {
   #daemon: DaemonClient;
@@ -123,7 +128,7 @@ export class SessionsView implements vscode.TreeDataProvider<Node>, vscode.Dispo
     this.#view.message = undefined;
     const top: Node[] = [];
     if (folder && cfg.role !== 'hub') {
-      for (const a of agent ? [agent] : (['claude', 'codex'] as const)) top.push({ type: 'new', agent: a });
+      for (const a of newSessionAgents(agent)) top.push({ type: 'new', agent: a });
     }
     if (!api) {
       this.#view.message = this.#daemon.state === 'connecting' ? vscode.l10n.t('Connecting to the daemon…') : vscode.l10n.t('Not connected to the daemon');

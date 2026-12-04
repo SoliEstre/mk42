@@ -6,6 +6,8 @@
 //   생기면 그때 대조해요(같으면 깔고 다르면 막아요). 다르면 막아요. 시험 폴더에 깔리지도 않는 파일은 실패예요(확인 대상 아님).
 //   Mk42 앱 자체의 확장 자동 업데이트는 꺼요(검증을 건너뛰지 않게 — userData.ts MANAGED_USER_SETTINGS).
 // - 공급원은 판(edition)이 바꿀 수 있어요 — verify가 false인 공급원은 출처 자체를 기준으로 봐요.
+// - Antigravity(범용 VSIX)는 필요할 때 깔기(onDemand, D56): 깔려 있지 않으면 그 ID를 콕 집은 확인(agent-antigravity 창 띄우기)에서만 깔고,
+//   정해진 확인·전체 확인에서는 건너뛰어요(쓰지 않는 사용자에게 깔지 않게). 깔린 뒤에는 다른 확장처럼 올려요.
 // 확장마다 확인은 한 번에 하나(같은 파일을 두 확인이 건드리지 않게). 받은 VSIX(Claude 약 300MB, Codex 약 600MB)는 설치·차단 뒤 지우고,
 // 확인을 기다리는 것만 하나 남겨요. 데몬이 다시 뜨면 남은 받은 파일·시험 폴더를 치워요.
 import { createHash } from 'node:crypto';
@@ -15,7 +17,7 @@ import type { AgentExtensionUpdate, ExtensionVerification } from '@mark42/protoc
 import { galleryTargetPlatform } from './edition.ts';
 import { compareTrees, hashTree, stageInstallAndHash, type TreeHashes } from './extVerify.ts';
 import { compareVersions, newestInstalledVersion, type EnsureRequest, type ExtensionUpdateResult } from './extensions.ts';
-import { CLAUDE_EXTENSION_ID, CODEX_EXTENSION_ID } from './launcher.ts';
+import { ANTIGRAVITY_EXTENSION_ID, CLAUDE_EXTENSION_ID, CODEX_EXTENSION_ID } from './launcher.ts';
 import { errMsg, type Logger } from './log.ts';
 import { downloadOpenVsxVsix, latestOpenVsxVersion } from './gallery.ts';
 
@@ -38,6 +40,11 @@ export interface AgentExtensionSource {
   verify: boolean;
   /** verify가 false일 때 붙이는 표시(기본 'marketplace' — 신뢰하는 출처) */
   verification?: ExtensionVerification;
+  /**
+   * 필요할 때 깔기(R1 목록 밖 — Antigravity, D56). 깔려 있지 않으면 ids로 그 확장을 콕 집은 확인에서만 받아 깔아요 —
+   * 정해진 확인·ids 없는 확인에서는 결과에도 넣지 않아요.
+   */
+  onDemand?: boolean;
   latest(appVersion: string | undefined): Promise<string | undefined>;
   download(version: string, cacheDir: string): Promise<string>;
 }
@@ -47,17 +54,25 @@ export interface ReferenceSource {
   reference(id: string, version: string, platform: string): Promise<TreeHashes>;
 }
 
-function openVsxSource(id: string): AgentExtensionSource {
+function openVsxSource(id: string, onDemand = false): AgentExtensionSource {
   return {
     id,
     verify: true,
+    ...(onDemand ? { onDemand: true } : {}),
     latest: (appVersion) => latestOpenVsxVersion(id, TARGET_PLATFORM, undefined, appVersion),
     download: (version, dir) => downloadOpenVsxVsix(id, version, TARGET_PLATFORM, dir),
   };
 }
 
-/** 기본 공급원: 두 확장 모두 Open VSX + 검증 */
-export const AGENT_EXTENSION_SOURCES: readonly AgentExtensionSource[] = [openVsxSource(CLAUDE_EXTENSION_ID), openVsxSource(CODEX_EXTENSION_ID)];
+/**
+ * 기본 공급원: 모두 Open VSX + 검증. Antigravity는 범용 판(Open VSX에 플랫폼 판이 없어 gallery.ts가 universal로 물러서요)이고
+ * 기준이 없으면 사용자 확인(unverified)으로 끝나요 — 필요할 때 깔기(onDemand)
+ */
+export const AGENT_EXTENSION_SOURCES: readonly AgentExtensionSource[] = [
+  openVsxSource(CLAUDE_EXTENSION_ID),
+  openVsxSource(CODEX_EXTENSION_ID),
+  openVsxSource(ANTIGRAVITY_EXTENSION_ID, true),
+];
 
 /** 검증 — 시험에서 바꿔 끼워요. 기준이 없으면 reference가 throw해요(검증 안 됨) */
 export interface ExtensionVerifier {
@@ -152,10 +167,12 @@ export class AgentExtensionUpdater {
   /** 지금 확인해요. 같은 확인이 이미 돌고 있으면 그 결과를 같이 기다려요 */
   check(req: AgentUpdateCheck = {}): Promise<AgentExtensionUpdate[]> {
     const sources = this.#sources(req.ids);
-    const key = `${req.manual ? 'm' : 'a'}|${sources.map((s) => s.id).join(',')}`;
+    // ids로 콕 집은 확인만 깔려 있지 않은 필요할 때 깔기(onDemand) 확장을 받아요
+    const explicit = req.ids !== undefined;
+    const key = `${req.manual ? 'm' : 'a'}|${explicit ? 'e' : 'all'}|${sources.map((s) => s.id).join(',')}`;
     let p = this.#running.get(key);
     if (!p) {
-      p = this.#check(sources, req.manual === true).finally(() => {
+      p = this.#check(sources, req.manual === true, explicit).finally(() => {
         this.#running.delete(key);
         this.#pullTimerForward();
       });
@@ -255,13 +272,15 @@ export class AgentExtensionUpdater {
     };
   }
 
-  async #check(sources: readonly AgentExtensionSource[], manual: boolean): Promise<AgentExtensionUpdate[]> {
+  async #check(sources: readonly AgentExtensionSource[], manual: boolean, explicit: boolean): Promise<AgentExtensionUpdate[]> {
     const target = await this.#opts.target();
     if (!target) return [];
     const cacheDir = join(this.#opts.home, 'cache', 'vsix');
     const changed: string[] = [];
     const out: AgentExtensionUpdate[] = [];
     for (const src of sources) {
+      // 필요할 때 깔기 확장이 깔려 있지 않으면 콕 집은 확인이 아닌 한 건너뛰어요(쓰지 않는 사용자에게 받아 깔지 않게)
+      if (src.onDemand && !explicit && !this.#state.get(src.id)?.candidate && !(await newestInstalledVersion(target.extensionsDir, src.id))) continue;
       const before = this.#state.get(src.id)?.update;
       const u = await this.#withLock(src.id, () => this.#checkOne(src, target, cacheDir, manual));
       if (

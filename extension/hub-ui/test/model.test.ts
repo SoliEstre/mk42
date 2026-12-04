@@ -1,7 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULT_RESUME_PROMPTS, ErrorCode, RpcError, type PinnedSession, type SessionSummary } from '@mark42/protocol';
+import { AGENT_KINDS, DEFAULT_RESUME_PROMPTS, ErrorCode, RpcError, type PinnedSession, type SessionSummary, type WindowRole } from '@mark42/protocol';
 import {
+  AGENT_LABEL,
+  AGENT_ORDER,
   backoffDelay,
   buildSessionTree,
   chipsFor,
@@ -21,6 +23,7 @@ import {
   type PinnedView,
   matchesQuery,
   movePinned,
+  newSessionButtons,
   parseTokenFromHash,
   parseWindowNumberFromHash,
   pathKeyLite,
@@ -119,6 +122,32 @@ test('groupByAgent: 에이전트별로 나누고 각각 최신순', () => {
   ]);
   assert.deepEqual(g.claude.map((s) => s.id), ['c2', 'c1']);
   assert.deepEqual(g.codex.map((s) => s.id), ['x1']);
+  assert.deepEqual(g.antigravity, [], 'every agent gets a list even when empty');
+});
+
+test('AGENT_ORDER·AGENT_LABEL: protocol의 에이전트 목록 그대로, 이름이 다 있어요', () => {
+  assert.deepEqual([...AGENT_ORDER], [...AGENT_KINDS]);
+  assert.deepEqual(AGENT_ORDER, ['claude', 'codex', 'antigravity']);
+  for (const a of AGENT_ORDER) assert.ok(AGENT_LABEL[a]?.trim(), a);
+  assert.equal(AGENT_LABEL.antigravity, 'Antigravity');
+  const g = groupByAgent([
+    sess({ id: 'g1', agent: 'antigravity', updatedAt: '2026-12-01T00:00:00Z' }),
+    sess({ id: 'g2', agent: 'antigravity', updatedAt: '2026-12-03T00:00:00Z' }),
+  ]);
+  assert.deepEqual(Object.keys(g).sort(), ['antigravity', 'claude', 'codex']);
+  assert.deepEqual(g.antigravity.map((s) => s.id), ['g2', 'g1']);
+});
+
+test('newSessionButtons: 에이전트마다 «새 세션 창» 버튼 하나(클래스·이름·툴팁)', () => {
+  const b = newSessionButtons();
+  assert.deepEqual(
+    b.map((x) => [x.agent, x.cls, x.text, x.title]),
+    [
+      ['claude', 'btn new-session claude', 'Claude', '새 Claude Code 세션 창'],
+      ['codex', 'btn new-session codex', 'Codex', '새 Codex 세션 창'],
+      ['antigravity', 'btn new-session antigravity', 'Antigravity', '새 Antigravity 대화 창'],
+    ],
+  );
 });
 
 test('buildSessionTree: 서브에이전트를 부모 아래로, 고아는 루트, 순환은 끊어요 (D22)', () => {
@@ -205,6 +234,10 @@ test('settingsFromSession: Claude는 effort 검증, Codex는 reasoningEffort', (
     model: 'gpt-5.5',
     reasoningEffort: 'medium',
   });
+  // Antigravity: 모델만 기록하고 effort는 버려요(복원할 설정이 없어요)
+  assert.deepEqual(settingsFromSession({ agent: 'antigravity', model: 'gemini-3-pro', effort: 'high' }), { model: 'gemini-3-pro' });
+  assert.deepEqual(settingsFromSession({ agent: 'antigravity' }), {});
+  assert.deepEqual(makePinnedDraft('C:\\Dev\\g', sess({ id: 'g1', agent: 'antigravity', effort: 'x' }), []).settings, {});
 });
 
 test('makePinnedDraft: 기본값', () => {
@@ -242,6 +275,16 @@ test('고정 세션 검색·묶기·묶음 안에서 옮기기·그룹 이름', 
   assert.deepEqual(g('none'), [['', 'abcd']]);
   assert.deepEqual(g('folder'), [['Orbit', 'bd'], ['Rocket', 'ac']], 'same folder despite case and trailing slash');
   assert.deepEqual(g('agent'), [['Claude', 'acd'], ['Codex', 'b']]);
+  const withAg: PinnedView[] = [
+    { pinned: pin({ id: 'g', order: 4, agent: 'antigravity' }), title: '조사', folderName: 'Rocket' },
+    ...views,
+  ];
+  assert.deepEqual(
+    groupPinned(withAg, 'agent').map((x) => x.label),
+    ['Claude', 'Codex', 'Antigravity'],
+    'agent groups follow AGENT_ORDER',
+  );
+  assert.ok(pinnedMatches(withAg[0]!, 'antigravity'));
   assert.deepEqual(g('group'), [['가끔', 'd'], ['일상', 'ac'], ['그룹 없음', 'b']], '«그룹 없음» last');
   assert.deepEqual(pinnedGroupNames(views.map((v) => v.pinned)), ['가끔', '일상']);
   assert.equal(isPinnedGroupBy('group'), true);
@@ -299,6 +342,12 @@ test('windowsByFolder: 경로 비교로 폴더별 창 수 (hub 제외)', () => {
   assert.equal(m.get('f2')?.total, 0);
   assert.equal(windowCountTooltip(m.get('f1')!), '열린 창: Claude 2, 편집기 1');
   assert.equal(windowCountTooltip(m.get('f2')!), '열린 창 없음');
+});
+
+test('windowCountTooltip: 모든 에이전트 역할을 AGENT_ORDER 순서로, 편집기는 끝', () => {
+  const byRole: Partial<Record<WindowRole, number>> = { editor: 1, 'agent-antigravity': 2, 'agent-codex': 1, 'agent-claude': 3 };
+  assert.equal(windowCountTooltip({ total: 7, byRole }), '열린 창: Claude 3, Codex 1, Antigravity 2, 편집기 1');
+  assert.equal(windowCountTooltip({ total: 1, byRole: { 'agent-antigravity': 1 } }), '열린 창: Antigravity 1');
 });
 
 test('describeError: 오류 코드별 한국어 안내', () => {

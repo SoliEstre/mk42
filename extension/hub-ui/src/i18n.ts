@@ -87,6 +87,8 @@ const en = {
   'settings.modelRestored': 'The model is restored from the conversation history',
   'settings.model': 'Model',
   'settings.reasoningEffort': 'Reasoning effort',
+  'settings.antigravityNote': 'Antigravity keeps model and mode per conversation — nothing to set here',
+  'settings.antigravityModelTitle': 'Model last seen in this conversation (recorded only, not restored)',
 
   // 폴더·세션
   'folders.searchPlaceholder': 'Search sessions — title, last prompt',
@@ -103,6 +105,7 @@ const en = {
   'folders.windowsBadge': 'Windows {0}',
   'folders.newClaude': 'New Claude Code session window',
   'folders.newCodex': 'New Codex session window',
+  'folders.newAntigravity': 'New Antigravity conversation window',
   'folders.editorTitle': 'Editor window for this folder',
   'folders.editor': 'Editor',
   'folders.remove': 'Remove',
@@ -134,7 +137,7 @@ const en = {
   'windows.none': 'No open windows',
 
   // 작업
-  'tasks.hint': 'Workflows, subagents and agent CLI calls (claude, codex, grok, agy) of Claude Code and Codex sessions — last 12 hours, running sessions first.',
+  'tasks.hint': 'Workflows, subagents and agent CLI calls (claude, codex, grok, agy) of Claude Code, Codex and Antigravity sessions — last 12 hours, running sessions first.',
   'tasks.refreshTitle': 'Reload the task list now',
   'tasks.refresh': 'Refresh',
   'tasks.runningCount': '{0} running tasks',
@@ -342,6 +345,8 @@ const ko: Record<MessageKey, string> = {
   'settings.modelRestored': '모델은 대화 기록에서 복원돼요',
   'settings.model': '모델',
   'settings.reasoningEffort': '추론 강도',
+  'settings.antigravityNote': 'Antigravity는 모델·모드를 대화마다 따로 기억해요 — 여기서 고칠 설정이 없어요',
+  'settings.antigravityModelTitle': '이 대화에서 마지막으로 본 모델(기록만 하고 복원하지 않아요)',
 
   'folders.searchPlaceholder': '세션 검색 — 제목·마지막 프롬프트',
   'folders.searchLabel': '세션 검색',
@@ -357,6 +362,7 @@ const ko: Record<MessageKey, string> = {
   'folders.windowsBadge': '창 {0}',
   'folders.newClaude': '새 Claude Code 세션 창',
   'folders.newCodex': '새 Codex 세션 창',
+  'folders.newAntigravity': '새 Antigravity 대화 창',
   'folders.editorTitle': '이 폴더의 편집기 창',
   'folders.editor': '편집기',
   'folders.remove': '삭제',
@@ -385,7 +391,7 @@ const ko: Record<MessageKey, string> = {
   'windows.open': '열린 창: {0}',
   'windows.none': '열린 창 없음',
 
-  'tasks.hint': 'Claude Code·Codex 세션의 워크플로우·서브에이전트와 에이전트 CLI(claude·codex·grok·agy) 호출 — 최근 12시간, 실행 중인 세션이 먼저예요.',
+  'tasks.hint': 'Claude Code·Codex·Antigravity 세션의 워크플로우·서브에이전트와 에이전트 CLI(claude·codex·grok·agy) 호출 — 최근 12시간, 실행 중인 세션이 먼저예요.',
   'tasks.refreshTitle': '작업 목록을 지금 다시 읽어요',
   'tasks.refresh': '새로 고침',
   'tasks.runningCount': '실행 중인 작업 {0}개',
