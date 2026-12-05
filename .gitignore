@@ -7,6 +7,8 @@ out/
 *.tsbuildinfo
 # 로컬 실측 산출물
 .scratch/
+# 사용량 색인(D57) — 실데이터(세션 제목·경로)가 들어 있어요. 실측 스크립트가 소스 폴더에 남겨도 올라가지 않게
+usage-index.db*
 # 자격증명
 *.key
 *.pem

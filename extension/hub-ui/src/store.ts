@@ -12,10 +12,13 @@ import {
   type SessionSummary,
   type SessionTasks,
   type StateTopic,
+  type UsageSummary,
+  type UsageSummaryParams,
   type WindowInfo,
   type WindowOpenParams,
 } from '@mark42/protocol';
 import {
+  AGENT_LABEL,
   describeError,
   findPinned,
   makePinnedDraft,
@@ -29,11 +32,18 @@ import { t } from './i18n.ts';
 import { ALL_TOPICS, TopicDebouncer, type TimerApi } from './refresh.ts';
 import type { HubConnection } from './transport.ts';
 import { isMk42UpdateStatus, type UpdateBusy } from './update.ts';
+import { filterAgents, mergeQuotas, normalizeUsageSummary, usageSinceMs, type UsageAgentFilter, type UsagePeriod, type UsageShownFor } from './usage.ts';
 
 /** folders.clone 요청 한도 — 데몬의 git clone 한도(10분)보다 조금 길게 */
 export const CLONE_REQUEST_TIMEOUT_MS = 11 * 60_000;
 /** update.check·update.download — 서명 확인까지 기다려요(받기는 데몬이 이어서). 창(확장)과 같은 90초 */
 export const UPDATE_REQUEST_TIMEOUT_MS = 90_000;
+/** usage.summary — 데몬은 저장소에서 바로 답하지만, 90일 요약은 조금 걸릴 수 있어요 */
+export const USAGE_SUMMARY_TIMEOUT_MS = 30_000;
+/** usage.refreshQuota — 데몬이 codex app-server(25초)·agy usage(30초)를 물어요 */
+export const USAGE_REFRESH_TIMEOUT_MS = 60_000;
+/** 사용량 표(프로젝트·세션·워크플로우) 상한 */
+export const USAGE_LIST_LIMIT = 30;
 
 export interface HubData {
   folders: Folder[];
@@ -57,6 +67,17 @@ export interface HubData {
   update: Mk42UpdateStatus | undefined;
   /** 통합 창이 보내 놓고 기다리는 업데이트 요청(그 동안 단추를 꺼요) */
   updateBusy: UpdateBusy | undefined;
+  /** 사용량 요약(usage.summary, D57) — 사용량 탭을 열 때·보이는 동안 바뀔 때만 읽어요 */
+  usage: UsageSummary | undefined;
+  /** 지금 usage가 어느 기간·필터로 읽은 것인지 — 고른 것과 다르면 화면이 흐리게(읽는 중·못 읽음) 보여요 */
+  usageFor: UsageShownFor | undefined;
+  /** 사용량을 못 읽은 까닭(사용량 탭에 보여요 — 토스트 없이) */
+  usageError: string | undefined;
+  /** 사용량 기간·에이전트 필터(화면이 prefs에서 넣어요) */
+  usageSince: UsagePeriod;
+  usageAgent: UsageAgentFilter;
+  /** 한도 새로고침(usage.refreshQuota)을 기다리는 중 */
+  refreshing: boolean;
 }
 
 export interface HubStoreOptions {
@@ -83,6 +104,12 @@ export class HubStore {
     loading: new Set(),
     update: undefined,
     updateBusy: undefined,
+    usage: undefined,
+    usageFor: undefined,
+    usageError: undefined,
+    usageSince: '7d',
+    usageAgent: 'all',
+    refreshing: false,
   };
   #conn: HubConnection;
   #opts: HubStoreOptions;
@@ -94,6 +121,13 @@ export class HubStore {
   #toldReady = new Set<string>();
   /** update.changed를 받을 때마다 +1 — 요청을 보낸 뒤 알림이 왔으면 그 응답(더 옛 상태일 수 있어요)으로 덮지 않아요 */
   #updateSeq = 0;
+  /** 사용량 탭이 보이는지 — 안 보이면 'usage' 알림이 와도 읽지 않고 미뤄요(큰 요약을 자주 읽지 않게) */
+  #usageVisible = false;
+  /** 안 보일 때 온 'usage' 알림(탭을 열 때 어차피 다시 읽어서 표시만 해 둬요) */
+  #usageStale = false;
+  /** 읽는 중인 usage.summary — 그 사이 또 오면 끝난 뒤 한 번 더(뒤따르는 읽기) */
+  #usageInflight: Promise<void> | undefined;
+  #usageAgain = false;
 
   constructor(conn: HubConnection, opts: HubStoreOptions = {}) {
     this.#conn = conn;
@@ -152,6 +186,11 @@ export class HubStore {
     if (topics.has('windows')) jobs.push(this.#loadWindows());
     if (topics.has('pinned')) jobs.push(this.#loadPinned());
     if (topics.has('tasks')) jobs.push(this.#loadTasks());
+    if (topics.has('usage')) {
+      // 사용량 탭이 보일 때만. 연결될 때(전부 읽기)는 탭을 연 것처럼 잔여량도 한 번 물어요
+      if (this.#usageVisible) jobs.push(includeAutostart ? this.openUsage() : this.refreshUsage());
+      else this.#usageStale = true;
+    }
     if (includeAutostart) jobs.push(this.#loadAutostart());
     if (includeAutostart) jobs.push(this.#loadUpdate());
     if (includeAutostart && !this.data.pinnedDefaults) jobs.push(this.#loadPinnedDefaults());
@@ -161,6 +200,130 @@ export class HubStore {
   /** 작업 탭을 열 때 — 알림을 놓쳤어도 지금 것으로 */
   refreshTasks(): Promise<void> {
     return this.refresh(new Set(['tasks']));
+  }
+
+  // ---- 사용량(D57) ----
+
+  /** 사용량 탭이 보이는지 알려 줘요. 보이게 되면 요약을 다시 읽고 잔여량을 한 번 물어요 */
+  setUsageVisible(visible: boolean): void {
+    if (this.#usageVisible === visible) return;
+    this.#usageVisible = visible;
+    if (visible) void this.openUsage();
+  }
+
+  /** 안 보일 때 'usage' 알림이 와서 미룬 읽기가 있는지 */
+  get usagePending(): boolean {
+    return this.#usageStale;
+  }
+
+  /** 탭을 열 때 — 요약을 다시 읽고 refreshQuota({force:false}) 한 번(데몬이 10분 간격으로 걸러요) */
+  async openUsage(): Promise<void> {
+    if (!this.#conn.connected) return;
+    await Promise.all([this.refreshUsage(), this.refreshQuota(false)]);
+  }
+
+  /** 기간·에이전트 필터를 바꿔요. reload면(보일 때) 바로 다시 읽어요 */
+  setUsageFilter(f: { period?: UsagePeriod; agent?: UsageAgentFilter }, reload = true): void {
+    let changed = false;
+    if (f.period && f.period !== this.data.usageSince) {
+      this.data.usageSince = f.period;
+      changed = true;
+    }
+    if (f.agent && f.agent !== this.data.usageAgent) {
+      this.data.usageAgent = f.agent;
+      changed = true;
+    }
+    if (!changed || !reload) return;
+    if (this.#usageVisible) void this.refreshUsage();
+    else this.#usageStale = true;
+  }
+
+  /** 요약을 다시 읽어요 — 읽는 중이면 끝난 뒤 한 번 더(여러 번 불러도 겹쳐 보내지 않아요) */
+  refreshUsage(): Promise<void> {
+    if (this.#usageInflight) {
+      this.#usageAgain = true;
+      return this.#usageInflight;
+    }
+    const run = async () => {
+      do {
+        this.#usageAgain = false;
+        await this.#loadUsage();
+      } while (this.#usageAgain && this.#conn.connected);
+    };
+    this.#usageInflight = run().finally(() => {
+      this.#usageInflight = undefined;
+    });
+    return this.#usageInflight;
+  }
+
+  async #loadUsage(): Promise<void> {
+    if (!this.#conn.connected) return;
+    const period = this.data.usageSince;
+    const agent = this.data.usageAgent;
+    const params: UsageSummaryParams = { sinceMs: usageSinceMs(period), limit: USAGE_LIST_LIMIT };
+    if (agent !== 'all') params.agent = agent;
+    this.data.loading.add('usage');
+    try {
+      const raw = await this.#conn.request('usage.summary', params, USAGE_SUMMARY_TIMEOUT_MS);
+      // 기다리는 사이 필터가 바뀌었으면 버려요 — 뒤따르는 읽기가 새 필터로 다시 읽어요
+      if (period !== this.data.usageSince || agent !== this.data.usageAgent) {
+        this.#usageAgain = true;
+        return;
+      }
+      const s = normalizeUsageSummary(raw);
+      if (!s) throw new Error('invalid usage summary');
+      this.data.usage = s;
+      this.data.usageFor = { period, agent };
+      this.data.usageError = undefined;
+      this.#usageStale = false;
+      this.data.loaded.add('usage');
+    } catch (e) {
+      // 옛 데몬은 usage.summary를 몰라요. 실패는 탭 안에 적어요(자주 바뀌어서 토스트 없이)
+      const code = typeof e === 'object' && e !== null ? (e as { code?: unknown }).code : undefined;
+      if (code === ErrorCode.MethodNotFound) this.data.usageError = t('usage.oldDaemon');
+      else {
+        console.error('[hub-ui] usage.summary failed', e);
+        this.data.usageError = describeError(e, t('action.loadUsage'));
+      }
+    } finally {
+      this.data.loading.delete('usage');
+      this.#emit(['usage']);
+    }
+  }
+
+  /**
+   * 한도를 에이전트 자체 로그인으로 다시 물어요(usage.refreshQuota). Claude는 물을 길이 없어 데몬이 마지막 값만 다시 읽어요. force는 단추, 탭 열기는 false(데몬이 간격으로 걸러요).
+   * 결과는 지금 요약에 바로 끼워요. 단추로 누른 것만 결과를 알리고, 탭 열기 때의 실패는 조용히(카드의 error 줄로 보여요).
+   */
+  async refreshQuota(force: boolean): Promise<void> {
+    if (this.data.refreshing || !this.#conn.connected) return;
+    this.data.refreshing = true;
+    this.#emit(['usage']);
+    try {
+      const agent = this.data.usageAgent;
+      const r = await this.#conn.request('usage.refreshQuota', agent === 'all' ? { force } : { force, agent }, USAGE_REFRESH_TIMEOUT_MS);
+      const quotas = Array.isArray(r?.quotas) ? r.quotas : [];
+      if (this.data.usage && quotas.length) this.data.usage = { ...this.data.usage, quotas: mergeQuotas(this.data.usage.quotas, quotas) };
+      if (force) {
+        const refreshed = Array.isArray(r?.refreshed) ? r.refreshed : [];
+        const names = (list: readonly string[]) => list.map((a) => AGENT_LABEL[a as keyof typeof AGENT_LABEL] ?? a).join(', ');
+        const failed = quotas.filter((q) => refreshed.includes(q.agent) && q.error).map((q) => q.agent);
+        // Claude는 서버에 물을 길이 없어요(refreshed에 안 들어요) — «확인했다»고 하지 않고 그대로 알려요
+        const askable = filterAgents(agent).filter((a) => a !== 'claude');
+        if (failed.length) this.#opts.onError?.(t('usage.info.refreshFailed', names(failed)));
+        else if (refreshed.length) this.#opts.onInfo?.(t('usage.info.refreshed', names(refreshed)));
+        else if (askable.length === 0) this.#opts.onInfo?.(t('usage.info.claudeReread'));
+        else this.#opts.onInfo?.(t('usage.info.refreshSkipped', names(askable)));
+      }
+    } catch (e) {
+      const code = typeof e === 'object' && e !== null ? (e as { code?: unknown }).code : undefined;
+      if (!force) console.error('[hub-ui] usage.refreshQuota failed', e);
+      else if (code === ErrorCode.MethodNotFound) this.#opts.onError?.(t('usage.oldDaemon'));
+      else this.#fail(t('action.refreshQuota'), e);
+    } finally {
+      this.data.refreshing = false;
+      this.#emit(['usage']);
+    }
   }
 
   // ---- 조회 ----

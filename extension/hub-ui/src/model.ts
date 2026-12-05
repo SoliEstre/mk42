@@ -483,9 +483,9 @@ export function windowCountTooltip(c: WindowCount): string {
 
 // ---- 탭 ----
 
-/** 통합 창 탭 — 고정 세션 · 폴더 · 작업(백그라운드 워크플로우·서브에이전트) */
-export type HubTab = 'pinned' | 'folders' | 'tasks';
-export const HUB_TABS: readonly HubTab[] = ['pinned', 'folders', 'tasks'];
+/** 통합 창 탭 — 고정 세션 · 폴더 · 작업(백그라운드 워크플로우·서브에이전트) · 사용량(D57) */
+export type HubTab = 'pinned' | 'folders' | 'tasks' | 'usage';
+export const HUB_TABS: readonly HubTab[] = ['pinned', 'folders', 'tasks', 'usage'];
 
 export function isHubTab(v: unknown): v is HubTab {
   return typeof v === 'string' && (HUB_TABS as readonly string[]).includes(v);

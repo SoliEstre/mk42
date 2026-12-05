@@ -80,6 +80,8 @@ import {
 } from './model.ts';
 import type { ChangeKind, HubStore } from './store.ts';
 import { formatBytes, updateView } from './update.ts';
+import { parseUsageAgentFilter, parseUsageMetric, parseUsagePeriod, parseUsageTable, type UsageAgentFilter, type UsageMetric, type UsagePeriod, type UsageTable } from './usage.ts';
+import { UsageView } from './usageView.ts';
 
 export interface UiPrefs {
   query: string;
@@ -97,6 +99,11 @@ export interface UiPrefs {
   /** 작업 탭에서 직접 펼친·접은 세션·워크플로우(고른 적 없으면 실행 중일 때 펼쳐요) */
   openTasks?: string[];
   closedTasks?: string[];
+  /** 사용량 탭(D57): 기간·에이전트 필터·차트 지표·표 종류 */
+  usagePeriod?: UsagePeriod;
+  usageAgent?: UsageAgentFilter;
+  usageMetric?: UsageMetric;
+  usageTable?: UsageTable;
 }
 
 export type { HubTab };
@@ -169,10 +176,13 @@ export class HubApp {
    * 막 누른 B가 새 요소로 바뀌고 초점이 풀렸어요(2026-11-02). 손을 떼면(초점이 B로 옮겨진 뒤) 미룬 것을 그려요.
    */
   #pointerHeldAt = 0;
-  #heldRenders = new Set<'pinned' | 'folders' | 'tasks'>();
+  #heldRenders = new Set<'pinned' | 'folders' | 'tasks' | 'usage'>();
   #clock: ReturnType<typeof setInterval> | undefined;
   /** 작업 탭이 보이고 실행 중인 작업이 있을 때만 도는 1초 시계(걸린 시간만 고쳐 써요) */
   #taskClock: ReturnType<typeof setInterval> | undefined;
+  /** 사용량 탭(usageView.ts) — 그리기는 거기서, 여기서는 탭 연결만 */
+  #usageView!: UsageView;
+  #usagePrefs: { period: UsagePeriod; agent: UsageAgentFilter; metric: UsageMetric; table: UsageTable };
 
   constructor(root: HTMLElement, store: HubStore, prefs: PrefsStore) {
     this.#root = root;
@@ -189,6 +199,13 @@ export class HubApp {
     this.#pinnedGroupBy = isPinnedGroupBy(p.pinnedGroupBy) ? p.pinnedGroupBy : 'none';
     this.#collapsedPinnedGroups = new Set(strArr(p.collapsedPinnedGroups));
     this.#taskOpen = parseOpenState(p.openTasks, p.closedTasks);
+    this.#usagePrefs = {
+      period: parseUsagePeriod(p.usagePeriod),
+      agent: parseUsageAgentFilter(p.usageAgent),
+      metric: parseUsageMetric(p.usageMetric),
+      table: parseUsageTable(p.usageTable),
+    };
+    store.setUsageFilter(this.#usagePrefs, false);
   }
 
   get #webview(): boolean {
@@ -206,10 +223,13 @@ export class HubApp {
     this.#renderPinned();
     this.#renderFolders();
     this.#renderTasks();
-    // 상대 시간 갱신(업데이트의 «마지막 확인»도)
+    this.#usageView.render();
+    this.#store.setUsageVisible(this.#tab === 'usage');
+    // 상대 시간 갱신(업데이트의 «마지막 확인»도, 사용량 탭의 «리셋까지»도)
     this.#clock = setInterval(() => {
       this.#renderFolders();
       this.#renderUpdate();
+      if (this.#tab === 'usage') this.#renderUsage();
     }, 60_000);
   }
 
@@ -288,7 +308,7 @@ export class HubApp {
   }
 
   /** 누르고 있는 중이면 미뤄 두고 true(창 밖에서 떼어 pointerup을 못 받는 경우를 생각해 1.5초 넘게 누르고 있으면 그냥 그려요) */
-  #holdRender(region: 'pinned' | 'folders' | 'tasks'): boolean {
+  #holdRender(region: 'pinned' | 'folders' | 'tasks' | 'usage'): boolean {
     if (!this.#pointerHeldAt || Date.now() - this.#pointerHeldAt > 1500) return false;
     this.#heldRenders.add(region);
     return true;
@@ -302,6 +322,7 @@ export class HubApp {
     for (const r of regions) {
       if (r === 'pinned') this.#renderPinned();
       else if (r === 'folders') this.#renderFolders();
+      else if (r === 'usage') this.#renderUsage();
       else this.#renderTasks();
     }
   }
@@ -320,6 +341,10 @@ export class HubApp {
         collapsedPinnedGroups: [...this.#collapsedPinnedGroups],
         openTasks: [...this.#taskOpen.open],
         closedTasks: [...this.#taskOpen.closed],
+        usagePeriod: this.#usagePrefs.period,
+        usageAgent: this.#usagePrefs.agent,
+        usageMetric: this.#usagePrefs.metric,
+        usageTable: this.#usagePrefs.table,
       });
     } catch {
       // 저장 못 해도 화면은 그대로
@@ -342,6 +367,7 @@ export class HubApp {
     if (kinds.has('folders') || kinds.has('sessions') || kinds.has('windows') || kinds.has('pinned')) this.#heldRenders.add('folders');
     // 폴더 이름이 작업 세션 머리에 쓰여서 folders도 봐요.
     if (kinds.has('tasks') || kinds.has('folders')) this.#heldRenders.add('tasks');
+    if (kinds.has('usage') || kinds.has('connection')) this.#heldRenders.add('usage');
     this.#scheduleFlush();
   }
 
@@ -528,9 +554,18 @@ export class HubApp {
       ),
       this.#tasksList,
     );
+    const usagePanel = el('section', {
+      cls: 'section usage-section-panel',
+      attrs: { role: 'tabpanel', id: 'tab-usage', 'aria-labelledby': 'tabbtn-usage' },
+    });
+    this.#usageView = new UsageView(usagePanel, this.#store, this.#usagePrefs, (p) => {
+      this.#usagePrefs = p;
+      this.#savePrefs();
+    });
     this.#tabPanels.set('pinned', pinnedPanel);
     this.#tabPanels.set('folders', foldersPanel);
     this.#tabPanels.set('tasks', tasksPanel);
+    this.#tabPanels.set('usage', usagePanel);
     const tabButton = (tab: HubTab, label: string, count: HTMLElement) => {
       const b = el(
         'button',
@@ -573,6 +608,7 @@ export class HubApp {
       tabButton('pinned', t('tabs.pinned'), this.#pinnedCount),
       tabButton('folders', t('tabs.folders'), this.#folderTabCount),
       tabButton('tasks', t('tabs.tasks'), this.#tasksTabCount),
+      tabButton('usage', t('tabs.usage'), el('span', { cls: 'count muted' })),
     );
     this.#applyTab();
 
@@ -592,6 +628,7 @@ export class HubApp {
       pinnedPanel,
       foldersPanel,
       tasksPanel,
+      usagePanel,
     );
   }
 
@@ -709,6 +746,8 @@ export class HubApp {
     this.#applyTab();
     // 작업 탭을 열면 알림을 놓쳤어도 지금 것으로 다시 읽어요.
     if (tab === 'tasks') void this.#store.refreshTasks();
+    // 사용량 탭을 열면 요약을 다시 읽고 잔여량을 한 번 물어요(안 보일 때는 읽지 않아요)
+    this.#store.setUsageVisible(tab === 'usage');
     this.#syncTaskClock();
   }
 
@@ -720,6 +759,12 @@ export class HubApp {
       b.classList.toggle('active', on);
     }
     for (const [tab, panel] of this.#tabPanels) panel.hidden = tab !== this.#tab;
+    if (this.#tab === 'usage') this.#usageView?.show();
+  }
+
+  #renderUsage(): void {
+    if (this.#holdRender('usage')) return;
+    this.#usageView.render();
   }
 
   #cmdButton(label: string, command: HubUiCommand): HTMLButtonElement {

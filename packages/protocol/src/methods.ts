@@ -15,6 +15,7 @@ import type {
   WindowRole,
 } from './types.ts';
 import type { HubTheme } from './theme.ts';
+import type { UsageRefreshParams, UsageRefreshResult, UsageSummary, UsageSummaryParams } from './usage.ts';
 
 export const PROTOCOL_VERSION = 1;
 
@@ -139,6 +140,16 @@ export interface RequestMap {
    * 바뀌면 state.changed {topics:['tasks']}.
    */
   'tasks.list': { params: TasksListParams; result: SessionTasks[] };
+  /**
+   * 사용량 탭(D57) — 데몬이 디스크 색인에서 모은 토큰 사용량(에이전트·날짜·시간대·프로젝트·세션·워크플로우·모델별), 마지막으로 확인된 잔여량·리셋권,
+   * 한도에 걸린 기록. 네트워크 없이 답해요. 처음 훑기 중이면 indexing.done false(합계가 아직 모자라요). 바뀌면 state.changed {topics:['usage']}.
+   */
+  'usage.summary': { params: UsageSummaryParams; result: UsageSummary };
+  /**
+   * 잔여량·리셋권을 에이전트 자체 로그인으로 서버에 다시 물어요(Codex app-server account/rateLimits/read, `agy usage --json`) — Mark42는 토큰을
+   * 읽지 않아요. 에이전트마다 최소 간격이 있어 건너뛴 것은 refreshed에서 빠져요. 리셋권을 쓰는(소비하는) 요청은 없어요. 시간이 걸려요(최대 45초)
+   */
+  'usage.refreshQuota': { params: UsageRefreshParams; result: UsageRefreshResult };
   /** Mk42 자체 업데이트(계약 C4) — 마지막 상태(네트워크 없이) */
   'update.status': { params: Empty; result: Mk42UpdateStatus };
   /** 지금 서버를 확인해요. 서명 확인까지 기다리고, 새 판 받기는 이어서 백그라운드로(state downloading → ready, update.changed) */
@@ -215,7 +226,7 @@ export interface AgentOpenSessionParams {
   autoSend: boolean;
 }
 
-export type StateTopic = 'folders' | 'sessions' | 'windows' | 'pinned' | 'theme' | 'tasks';
+export type StateTopic = 'folders' | 'sessions' | 'windows' | 'pinned' | 'theme' | 'tasks' | 'usage';
 
 /** 데몬 → 창 알림 */
 export interface DaemonNotificationMap {

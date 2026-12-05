@@ -76,17 +76,19 @@ test('parseHubTab: 저장된 탭을 되살리고 모르는 값은 고정 세션�
   assert.equal(parseHubTab('tasks'), 'tasks');
   assert.equal(parseHubTab('folders'), 'folders');
   assert.equal(parseHubTab('pinned'), 'pinned');
+  assert.equal(parseHubTab('usage'), 'usage');
   assert.equal(parseHubTab(undefined), 'pinned');
   assert.equal(parseHubTab('bogus'), 'pinned');
   assert.equal(parseHubTab(3), 'pinned');
 });
 
-test('adjacentTab: ←→로 세 탭을 돌아요(끝에서 반대쪽 끝으로)', () => {
-  assert.deepEqual(HUB_TABS, ['pinned', 'folders', 'tasks']);
+test('adjacentTab: ←→로 네 탭을 돌아요(끝에서 반대쪽 끝으로)', () => {
+  assert.deepEqual(HUB_TABS, ['pinned', 'folders', 'tasks', 'usage']);
   assert.equal(adjacentTab('pinned', 1), 'folders');
   assert.equal(adjacentTab('folders', 1), 'tasks');
-  assert.equal(adjacentTab('tasks', 1), 'pinned');
-  assert.equal(adjacentTab('pinned', -1), 'tasks');
+  assert.equal(adjacentTab('tasks', 1), 'usage');
+  assert.equal(adjacentTab('usage', 1), 'pinned');
+  assert.equal(adjacentTab('pinned', -1), 'usage');
   assert.equal(adjacentTab('tasks', -1), 'folders');
 });
 

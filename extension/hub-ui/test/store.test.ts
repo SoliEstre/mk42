@@ -11,6 +11,7 @@ import { CLONE_REQUEST_TIMEOUT_MS, HubStore } from '../src/store.ts';
 import { TopicDebouncer, expandTopics } from '../src/refresh.ts';
 import { FakeConnection, FakeTimers, flush } from './fakes.ts';
 import { setLanguage } from '../src/i18n.ts';
+import { periodStartMs } from '../src/usage.ts';
 
 // 한국어 화면 글을 그대로 확인해요(이 PC의 표시 언어와 무관하게).
 setLanguage('ko');
@@ -365,4 +366,232 @@ test('Antigravity: 새 대화 창은 agent-antigravity 역할, 고정하면 모�
   assert.equal(up.agent, 'antigravity');
   assert.deepEqual(up.settings, { model: 'gemini-3-pro' });
   assert.ok(store.isPinned(s));
+});
+
+// ---- 사용량(D57) ----
+
+function usageStore() {
+  const conn = new FakeConnection();
+  let quotaPlan = 'pro';
+  conn
+    .on('folders.list', () => [])
+    .on('windows.list', () => [])
+    .on('pinned.list', () => [])
+    .on('tasks.list', () => [])
+    .on('autostart.get', () => ({ enabled: false, method: 'taskScheduler', taskName: '' }))
+    .on('usage.summary', (p) => {
+      const agent = (p as { agent?: string }).agent;
+      return {
+        generatedAt: '2026-12-05T00:00:00Z',
+        sinceMs: (p as { sinceMs: number }).sinceMs,
+        indexing: { done: true, filesDone: 1, filesTotal: 1 },
+        agents: [{ key: agent ?? 'claude', agent: agent ?? 'claude', tokens: { input: 1, cacheRead: 0, cacheWrite: 0, output: 1, reasoning: 0, requests: 1 } }],
+        quotas: [{ agent: 'codex', source: 'codexRollout', windows: [], stale: false, plan: 'old' }],
+        daily: [],
+        hourOfDay: [],
+        projects: [],
+        sessions: [],
+        workflows: [],
+        models: [],
+        limitEvents: [],
+        planHistory: [],
+        quotaSeries: [],
+      };
+    })
+    .on('usage.refreshQuota', () => ({
+      quotas: [{ agent: 'codex', source: 'codexAccount', windows: [], stale: false, plan: quotaPlan }],
+      refreshed: ['codex'],
+    }));
+  const timers = new FakeTimers();
+  const errors: string[] = [];
+  const infos: string[] = [];
+  const store = new HubStore(conn, { timers, onError: (m) => errors.push(m), onInfo: (m) => infos.push(m) });
+  return { conn, store, timers, errors, infos, setPlan: (p: string) => (quotaPlan = p) };
+}
+
+test('store 사용량: 탭이 안 보이면 읽지 않고, 열 때 요약 + 잔여량(force:false) 한 번', async () => {
+  const { conn, store, timers, errors } = usageStore();
+  store.start();
+  await flush(20);
+  assert.equal(conn.count('usage.summary'), 0, 'hidden tab: no summary on connect');
+  conn.emitNotification('state.changed', { topics: ['usage'] });
+  timers.advance(150);
+  await flush(20);
+  assert.equal(conn.count('usage.summary'), 0, 'hidden tab: notification deferred');
+  assert.equal(store.usagePending, true);
+
+  store.setUsageVisible(true);
+  await flush(20);
+  assert.equal(conn.count('usage.summary'), 1);
+  assert.equal(conn.count('usage.refreshQuota'), 1);
+  const sreq = conn.requests.find((r) => r.method === 'usage.summary')!;
+  // 7일 = 오늘 + 앞의 6일 — 6일 전 로컬 자정부터
+  const sp = sreq.params as { sinceMs: number; limit: number };
+  assert.equal(sp.limit, 30);
+  assert.ok(Math.abs(Date.now() - sp.sinceMs - periodStartMs('7d')) < 5_000, `${sp.sinceMs}`);
+  assert.deepEqual(Object.keys(sp).sort(), ['limit', 'sinceMs']);
+  assert.equal(sreq.timeoutMs, 30_000);
+  const qreq = conn.requests.find((r) => r.method === 'usage.refreshQuota')!;
+  assert.deepEqual(qreq.params, { force: false });
+  assert.equal(qreq.timeoutMs, 60_000);
+  assert.ok(store.data.usage);
+  assert.deepEqual(store.data.usageFor, { period: '7d', agent: 'all' });
+  assert.equal(store.usagePending, false);
+  assert.ok(store.data.loaded.has('usage'));
+  // 잔여량 결과를 요약에 끼워요
+  await store.refreshQuota(false);
+  assert.equal(store.data.usage!.quotas.find((q) => q.agent === 'codex')?.source, 'codexAccount');
+
+  // 보이는 동안에는 알림마다 다시 읽어요(다른 목록은 그대로)
+  const folders = conn.count('folders.list');
+  conn.emitNotification('state.changed', { topics: ['usage'] });
+  timers.advance(150);
+  await flush(20);
+  assert.equal(conn.count('usage.summary'), 2);
+  assert.equal(conn.count('folders.list'), folders);
+  // 탭을 닫으면 다시 미뤄요
+  store.setUsageVisible(false);
+  conn.emitNotification('state.changed', { topics: ['usage'] });
+  timers.advance(150);
+  await flush(20);
+  assert.equal(conn.count('usage.summary'), 2);
+  assert.deepEqual(errors, []);
+  store.dispose();
+});
+
+test('store 사용량: 필터를 바꾸면 그 기간·에이전트로, 기다리는 사이 바뀐 응답은 버려요', async () => {
+  const { conn, store } = usageStore();
+  store.setUsageFilter({ period: '30d', agent: 'codex' }, false);
+  store.start();
+  store.setUsageVisible(true);
+  await flush(20);
+  const p30 = conn.requests.find((r) => r.method === 'usage.summary')?.params as { sinceMs: number; agent?: string };
+  assert.equal(p30.agent, 'codex');
+  assert.ok(Math.abs(Date.now() - p30.sinceMs - periodStartMs('30d')) < 5_000);
+  assert.deepEqual(store.data.usageFor, { period: '30d', agent: 'codex' });
+  assert.deepEqual(conn.requests.find((r) => r.method === 'usage.refreshQuota')?.params, { force: false, agent: 'codex' });
+
+  // 느린 응답 사이에 필터가 바뀌면 옛 응답을 버리고 새 필터로 한 번 더(겹쳐 보내지 않아요)
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const orig = conn.handlers.get('usage.summary')!;
+  conn.on('usage.summary', async (p) => {
+    await gate;
+    return orig(p);
+  });
+  const before = conn.count('usage.summary');
+  const job = store.refreshUsage();
+  store.setUsageFilter({ agent: 'claude' });
+  assert.equal(conn.count('usage.summary'), before + 1, 'no overlapping request');
+  release();
+  await job;
+  await flush(20);
+  const reqs = conn.requests.filter((r) => r.method === 'usage.summary').slice(before);
+  assert.deepEqual(
+    reqs.map((r) => (r.params as { agent?: string }).agent),
+    ['codex', 'claude'],
+  );
+  assert.equal(store.data.usage?.agents[0]?.agent, 'claude');
+  assert.deepEqual(store.data.usageFor, { period: '30d', agent: 'claude' });
+  store.dispose();
+});
+
+test('store 사용량: 새 기간을 못 읽으면 옛 요약과 그 기간(usageFor)을 그대로 — 화면이 «못 읽었어요»로 흐리게', async () => {
+  const { conn, store } = usageStore();
+  store.start();
+  store.setUsageVisible(true);
+  await flush(20);
+  assert.deepEqual(store.data.usageFor, { period: '7d', agent: 'all' });
+  const old = store.data.usage;
+  conn.on('usage.summary', () => {
+    throw new RpcError(ErrorCode.Timeout, 'timeout');
+  });
+  const restore = silence();
+  try {
+    store.setUsageFilter({ period: '90d' });
+    assert.equal(store.data.loading.has('usage'), true, 'loading while the 90d request runs');
+    await flush(20);
+  } finally {
+    restore();
+  }
+  assert.equal(store.data.loading.has('usage'), false);
+  assert.equal(store.data.usage, old);
+  assert.deepEqual(store.data.usageFor, { period: '7d', agent: 'all' }, 'still labelled with its own period');
+  assert.equal(store.data.usageSince, '90d');
+  assert.ok(store.data.usageError);
+  store.dispose();
+});
+
+test('store 사용량: 옛 데몬(MethodNotFound)이면 데몬 업데이트 안내 — 토스트 없이', async () => {
+  const conn = new FakeConnection();
+  const errors: string[] = [];
+  const store = new HubStore(conn, { timers: new FakeTimers(), onError: (m) => errors.push(m) });
+  const restore = silence();
+  try {
+    await store.refreshUsage();
+    await store.refreshQuota(false);
+  } finally {
+    restore();
+  }
+  assert.match(store.data.usageError ?? '', /데몬을 새 버전으로 업데이트하세요/);
+  assert.equal(store.data.usage, undefined);
+  assert.equal(store.data.loaded.has('usage'), false);
+  assert.equal(store.data.refreshing, false);
+  assert.deepEqual(errors, [], 'opening the tab stays quiet');
+  // 단추(force)로 누르면 알려요
+  await store.refreshQuota(true);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0]!, /데몬/);
+});
+
+test('store 사용량: 잔여량 새로고침 단추 — 기다리는 동안 refreshing, 결과 알림, 실패는 토스트', async () => {
+  const { conn, store, errors, infos } = usageStore();
+  await store.refreshUsage();
+  const seen: boolean[] = [];
+  store.onChange((k) => {
+    if (k.has('usage')) seen.push(store.data.refreshing);
+  });
+  await store.refreshQuota(true);
+  assert.deepEqual(seen, [true, false]);
+  assert.deepEqual(conn.requests.at(-1)?.params, { force: true });
+  assert.equal(store.data.usage!.quotas.find((q) => q.agent === 'codex')?.plan, 'pro');
+  assert.deepEqual(infos, ['한도를 새로 확인했어요: Codex']);
+
+  // 간격 때문에 아무것도 안 물었으면 — 물을 수 있는 에이전트만 이름을 대요(Claude는 빼요)
+  conn.on('usage.refreshQuota', () => ({ quotas: [], refreshed: [] }));
+  await store.refreshQuota(true);
+  assert.equal(infos.at(-1), '조금 전에 확인해서 다시 묻지 않았어요: Codex, Antigravity');
+
+  // Claude 필터: 서버에 물을 길이 없으니 «확인했다»고 하지 않아요
+  store.setUsageFilter({ agent: 'claude' }, false);
+  await store.refreshQuota(true);
+  assert.deepEqual(conn.requests.at(-1)?.params, { force: true, agent: 'claude' });
+  assert.equal(infos.at(-1), 'Claude는 서버에 물을 길이 없어 Claude Code가 남긴 값만 다시 읽었어요');
+  assert.ok(!/확인했어요/.test(infos.at(-1)!));
+  store.setUsageFilter({ agent: 'all' }, false);
+
+  // 에이전트 쪽 실패(quota.error)는 오류로
+  conn.on('usage.refreshQuota', () => ({
+    quotas: [{ agent: 'codex', source: 'codexRollout', windows: [], stale: true, error: 'app-server timed out' }],
+    refreshed: ['codex'],
+  }));
+  await store.refreshQuota(true);
+  assert.equal(errors.at(-1), '한도를 새로 확인하지 못했어요: Codex');
+  assert.equal(store.data.usage!.quotas.find((q) => q.agent === 'codex')?.error, 'app-server timed out');
+
+  // 요청 자체가 실패하면 토스트(force), 겹쳐 누르면 한 번만
+  conn.on('usage.refreshQuota', () => {
+    throw new RpcError(ErrorCode.Timeout, 'timeout');
+  });
+  const restore = silence();
+  try {
+    const n = conn.count('usage.refreshQuota');
+    await Promise.all([store.refreshQuota(true), store.refreshQuota(true)]);
+    assert.equal(conn.count('usage.refreshQuota'), n + 1);
+  } finally {
+    restore();
+  }
+  assert.match(errors.at(-1)!, /^한도 새로고침: /);
+  assert.equal(store.data.refreshing, false);
+  store.dispose();
 });

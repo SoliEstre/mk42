@@ -232,6 +232,12 @@ test('agent-claude window: hello, openSession via editor.open(programmatic), rep
   await until(() => tasksCalls().length > before || undefined, 3000);
   await new Promise((r) => setTimeout(r, 300));
   assert.equal(sessionsTree.changes, treeAfterFolders, 'tasks-only notifications leave the sessions list alone');
+  // 사용량 알림은 통합 창 몫 — 세션 목록·작업 보기를 다시 읽지 않아요
+  const tasksBeforeUsage = tasksCalls().length;
+  d.notifyAll('state.changed', { topics: ['usage'] });
+  await new Promise((r) => setTimeout(r, 1200));
+  assert.equal(sessionsTree.changes, treeAfterFolders, 'usage-only notifications leave the sessions list alone');
+  assert.equal(tasksCalls().length, tasksBeforeUsage, 'usage-only notifications do not refetch tasks');
 });
 
 test('role window in restricted mode: warns with a trust button, then re-hellos with its role once trusted', async () => {

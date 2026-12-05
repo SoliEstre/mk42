@@ -18,6 +18,9 @@ import {
   PINNED_GROUP_MAX,
   redactCloneUrl,
   sanitizeHubTheme,
+  USAGE_DEFAULT_SINCE_MS,
+  USAGE_MAX_LIMIT,
+  USAGE_MAX_SINCE_MS,
   type AgentExtensionUpdate,
   type AgentKind,
   type AgentOpenSessionParams,
@@ -43,6 +46,10 @@ import {
   type SessionTasks,
   type StateTopic,
   type TasksListParams,
+  type UsageRefreshParams,
+  type UsageRefreshResult,
+  type UsageSummary,
+  type UsageSummaryParams,
   type WindowInfo,
   type WindowOpenParams,
   type WindowOpenResult,
@@ -180,6 +187,11 @@ export interface DaemonCoreOptions {
   };
   /** tasks.list — 백그라운드 작업(워크플로우·서브에이전트) 모니터(tasks/taskMonitor.ts). 없으면 빈 목록 */
   tasks?: { list(p: TasksListParams): Promise<SessionTasks[]> };
+  /** usage.summary·usage.refreshQuota — 사용량 탭(D57, usage/service.ts). 없으면 빈 요약·빈 결과 */
+  usage?: {
+    summary(p: UsageSummaryParams): Promise<UsageSummary>;
+    refreshQuota(p: UsageRefreshParams): Promise<UsageRefreshResult>;
+  };
   /** 창이 hello했어요 — C3 준비 진행의 «창 여는 중»을 끝내요(launchProgress.ts) */
   onWindowHello?: (w: WindowInfo & { windowId: string }) => void;
   /** update.* — Mk42 자체 업데이트(updater.ts, 계약 C4). 없으면 state disabled */
@@ -327,6 +339,64 @@ export function parseTasksListParams(raw: unknown): TasksListParams {
     if (include.length) out.include = include;
   }
   return out;
+}
+
+/** usage.summary 인자 확인 — 모르는 키는 버려요 */
+export function parseUsageSummaryParams(raw: unknown): UsageSummaryParams {
+  const p = asObject(raw);
+  const out: UsageSummaryParams = {};
+  if (p.agent !== undefined) {
+    if (!isAgentKind(p.agent)) throw invalid(`agent must be ${AGENT_KIND_LIST}`);
+    out.agent = p.agent;
+  }
+  if (p.sinceMs !== undefined) {
+    if (typeof p.sinceMs !== 'number' || !Number.isFinite(p.sinceMs) || p.sinceMs < 0 || p.sinceMs > USAGE_MAX_SINCE_MS) {
+      throw invalid('sinceMs must be a number in 0..90 days');
+    }
+    out.sinceMs = p.sinceMs;
+  }
+  if (p.limit !== undefined) {
+    if (typeof p.limit !== 'number' || !Number.isInteger(p.limit) || p.limit < 1 || p.limit > USAGE_MAX_LIMIT) {
+      throw invalid(`limit must be an integer in 1..${USAGE_MAX_LIMIT}`);
+    }
+    out.limit = p.limit;
+  }
+  return out;
+}
+
+/** usage.refreshQuota 인자 확인 — 모르는 키는 버려요 */
+export function parseUsageRefreshParams(raw: unknown): UsageRefreshParams {
+  const p = asObject(raw);
+  const out: UsageRefreshParams = {};
+  if (p.agent !== undefined) {
+    if (!isAgentKind(p.agent)) throw invalid(`agent must be ${AGENT_KIND_LIST}`);
+    out.agent = p.agent;
+  }
+  if (p.force !== undefined) {
+    if (typeof p.force !== 'boolean') throw invalid('force must be a boolean');
+    out.force = p.force;
+  }
+  return out;
+}
+
+/** 사용량 서비스가 없을 때(옛 구성·시험)의 빈 요약 — 처음 훑기는 끝난 것으로 */
+export function emptyUsageSummary(sinceMs: number = USAGE_DEFAULT_SINCE_MS, now: number = Date.now()): UsageSummary {
+  return {
+    generatedAt: new Date(now).toISOString(),
+    sinceMs,
+    indexing: { done: true, filesDone: 0, filesTotal: 0 },
+    agents: [],
+    quotas: [],
+    daily: [],
+    hourOfDay: [],
+    projects: [],
+    sessions: [],
+    workflows: [],
+    models: [],
+    limitEvents: [],
+    planHistory: [],
+    quotaSeries: [],
+  };
 }
 
 type Handler<M extends RequestMethod> = (params: ParamsOf<M>, client: Client) => Promise<ResultOf<M>> | ResultOf<M>;
@@ -1222,11 +1292,20 @@ export class DaemonCore {
     this.markChanged('tasks');
   }
 
+  /** 사용량 색인·잔여량이 바뀌었어요 — state.changed {topics:['usage']}(서비스가 2초 이상 간격으로 묶어 불러요). 통합 창에만 가요 */
+  notifyUsageChanged(): void {
+    this.markChanged('usage');
+  }
+
   #broadcastState(topics: StateTopic[]): void {
     if (topics.length === 0) return;
     // hub + 세션 탭이 있는 창 — 세션 탭(mark42.sessions)은 역할 창 모두에 있어요(editor 포함)
+    // 사용량('usage')은 통합 창(hub-ws·hub 역할 창)만 봐요 — 다른 창에 보내면 옛 확장이 알림마다 세션 목록을 다시 읽어요
+    const others = topics.filter((t) => t !== 'usage');
     for (const c of this.#clients.values()) {
-      if (c.kind === 'hub-ws' || c.window !== undefined) c.peer.notify('state.changed', { topics });
+      if (c.kind !== 'hub-ws' && c.window === undefined) continue;
+      const list = c.kind === 'hub-ws' || c.window?.role === 'hub' ? topics : others;
+      if (list.length > 0) c.peer.notify('state.changed', { topics: list });
     }
   }
 
@@ -1665,6 +1744,14 @@ export class DaemonCore {
       'tasks.list': (p) => {
         const q = parseTasksListParams(p);
         return this.#opts.tasks ? this.#opts.tasks.list(q) : [];
+      },
+      'usage.summary': (p) => {
+        const q = parseUsageSummaryParams(p);
+        return this.#opts.usage ? this.#opts.usage.summary(q) : emptyUsageSummary(q.sinceMs, this.#now());
+      },
+      'usage.refreshQuota': (p) => {
+        const q = parseUsageRefreshParams(p);
+        return this.#opts.usage ? this.#opts.usage.refreshQuota(q) : { quotas: [], refreshed: [] };
       },
       'windows.list': () => this.windows(),
       'window.claimSession': (p, c) => this.#claimSession(p, c),

@@ -1,6 +1,7 @@
 // mk42d 진입점 — 인자 → 단일 인스턴스(파이프 선점) → 레지스트리·인덱서·실행기 → 파이프·hub 서버 → (부팅 재개).
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AuthSecretError, loadOrCreateAuthSecret } from '@mark42/protocol/auth';
@@ -35,8 +36,13 @@ import { editionDefaults, type LaunchOverlay, type OverlayContext, type OverlayS
 import { overlay } from './overlay/index.ts';
 import { LaunchProgress, stepEndOfUpdate, type LaunchStepEnd } from './launchProgress.ts';
 import { Mk42Updater } from './updater.ts';
-import type { Mk42UpdateStatus } from '@mark42/protocol';
+import type { AgentKind, Mk42UpdateStatus, SessionSummary } from '@mark42/protocol';
 import { createTaskMonitor } from './tasks/taskMonitor.ts';
+import { createAntigravityQuotaReader, createAntigravityUsageScanner } from './usage/antigravityUsage.ts';
+import { createClaudeQuotaReader, createClaudeUsageScanner } from './usage/claudeUsage.ts';
+import { createCodexQuotaReader, createCodexUsageScanner } from './usage/codexUsage.ts';
+import { createUsageService } from './usage/service.ts';
+import type { QuotaReader, UsageScanner } from './usage/types.ts';
 
 /** --boot: 콘솔 창 없이 자기 자신을 다시 띄워요. 띄웠으면 true(부모는 끝내요). */
 function respawnDetachedForBoot(args: DaemonArgs): boolean {
@@ -272,6 +278,67 @@ async function main(): Promise<number> {
     log: (m) => taskLog.info(m),
   });
 
+  // 사용량 탭(D57) — 에이전트 기록을 읽기 전용으로 훑어 <home>/usage/usage-index.db에 모아요. 잔여량 서버 조회는 에이전트 자체 로그인(codex app-server·agy)
+  const usageLog = log.child('usage');
+  const usageLogFn = (m: string) => usageLog.info(m);
+  // Codex 실행 파일을 찾을 확장 폴더 — 등록된 Mk42 앱의 확장 폴더 + 기본 Mk42(~/.mk42/extensions)·VS Code 확장 폴더
+  const codexExtensionsDirs = [
+    ...new Set([
+      ...registry.settings.apps.filter((a) => a.product === 'mark42' && a.extensionsDir).map((a) => a.extensionsDir!),
+      join(homedir(), '.mk42', 'extensions'),
+      join(homedir(), '.vscode', 'extensions'),
+    ]),
+  ];
+  const usageScanners: UsageScanner[] = [];
+  const quotaReaders: QuotaReader[] = [];
+  const usagePart = (what: string, fn: () => void) => {
+    try {
+      fn();
+    } catch (e) {
+      log.error(`usage ${what} init failed: ${errMsg(e)}`);
+    }
+  };
+  usagePart('claude', () => {
+    usageScanners.push(createClaudeUsageScanner({ claudeDir: claudeConfigDir(), log: usageLogFn }));
+    quotaReaders.push(createClaudeQuotaReader({ claudeDir: claudeConfigDir(), log: usageLogFn }));
+  });
+  usagePart('codex', () => {
+    usageScanners.push(createCodexUsageScanner({ codexHome: codexHome(), extensionsDirs: codexExtensionsDirs, log: usageLogFn }));
+    quotaReaders.push(createCodexQuotaReader({ codexHome: codexHome(), extensionsDirs: codexExtensionsDirs, log: usageLogFn }));
+  });
+  usagePart('antigravity', () => {
+    usageScanners.push(createAntigravityUsageScanner({ log: usageLogFn }));
+    quotaReaders.push(createAntigravityQuotaReader({ agyCwd: join(args.home, 'usage', 'agy-cwd'), log: usageLogFn }));
+  });
+  // 저장소에 제목이 없는 세션은 세션 색인기의 제목으로(목록은 2분 동안 다시 쓰고, 저장하지 않아요)
+  const titleLists = new Map<AgentKind, { at: number; byId: Map<string, string>; pending?: Promise<Map<string, string>> }>();
+  const titleMap = async (agent: AgentKind): Promise<Map<string, string>> => {
+    const c = titleLists.get(agent);
+    // 다시 읽는 동안에는 지난 목록으로 바로 답해요(처음 한 번만 목록을 기다려요 — 사용량 서비스는 1.5초만 기다리고 늦게 온 제목은 따로 받아요)
+    if (c?.pending) return c.byId.size > 0 ? c.byId : c.pending;
+    if (c && Date.now() - c.at < 120_000) return c.byId;
+    const idx = indexers.find((i) => i.agent === agent);
+    if (!idx) return new Map();
+    const pending = idx
+      .list({ includeSubagents: false })
+      .then((list: SessionSummary[]) => new Map(list.filter((x) => x.title).map((x) => [x.id, x.title!] as const)))
+      .catch(() => new Map<string, string>())
+      .then((byId) => {
+        titleLists.set(agent, { at: Date.now(), byId });
+        return byId;
+      });
+    titleLists.set(agent, { at: c?.at ?? 0, byId: c?.byId ?? new Map(), pending });
+    return c && c.byId.size > 0 ? c.byId : pending;
+  };
+  const usage = createUsageService({
+    home: args.home,
+    scanners: usageScanners,
+    quotaReaders,
+    folders: () => registry.data.folders,
+    sessionTitle: async (agent, id) => (await titleMap(agent)).get(id),
+    log: usageLogFn,
+  });
+
   let boot: BootResumeHandle | undefined;
   let shutdown: (signal: string, exitCode?: number) => Promise<void> = async () => undefined;
   const core = new DaemonCore({
@@ -293,6 +360,7 @@ async function main(): Promise<number> {
     auth: { secret: auth.secret, pipeName: args.pipe },
     agentUpdates,
     tasks,
+    usage,
     mk42Update,
     onWindowHello: (w) => launchProgress.windowHello(w.workspaceFile),
     defaults,
@@ -302,6 +370,7 @@ async function main(): Promise<number> {
   pipeServer.attachCore(core);
   await core.start();
   tasks.start(() => core.notifyTasksChanged());
+  usage.start(() => core.notifyUsageChanged());
   notifyUpdated = (ids) => core.notifyExtensionsUpdated(ids);
   // 끝(깔림·실패·사용자 확인 대기)을 준비 진행의 claude-extension 단계로 돌려줘요
   onVerifiedExtensionMissing = (id) =>
@@ -360,6 +429,7 @@ async function main(): Promise<number> {
     agentUpdates.close();
     mk42Update.close();
     tasks.stop();
+    usage.stop();
     overlayServices?.close?.();
     await Promise.allSettled([hub?.close(), pipeServer.close()]);
     await core.close().catch((e) => log.error(`core close failed: ${errMsg(e)}`));

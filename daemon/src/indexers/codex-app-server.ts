@@ -1,5 +1,6 @@
 // codex app-server 클라이언트 (stdio, 줄 단위 JSON). Codex 프로토콜은 JSON-RPC 2.0 모양이지만 "jsonrpc" 필드를 쓰지 않아요.
 // 데몬은 목록용 읽기 전용 메서드만 불러요: initialize · thread/list · thread/loaded/list.
+// 사용량 리더(usage/codexUsage.ts)는 allowMethods로 initialize · account/rateLimits/read만 열어요. 리셋권 소비·계정 쓰기는 늘 거절(isDeniedMethod).
 // thread/start·thread/resume·turn/start 같은 변경 메서드는 여기서 부르지 않아요.
 import { spawn, type ChildProcess } from 'node:child_process';
 import { LineDecoder } from '@mark42/protocol';
@@ -21,6 +22,11 @@ export interface AppServerOptions {
   /** initialize 응답 대기 (기본 5초) */
   handshakeTimeoutMs?: number;
   clientVersion?: string;
+  /**
+   * request()로 부를 수 있는 메서드(기본 = 목록용 읽기 전용 READ_ONLY_METHODS). 사용량 리더는 `['initialize', 'account/rateLimits/read']`만 넘겨요.
+   * 여기 넣어도 DENIED(리셋권 소비·계정 쓰기)는 언제나 거절해요.
+   */
+  allowMethods?: readonly string[];
 }
 
 interface Pending {
@@ -30,7 +36,18 @@ interface Pending {
   timer: ReturnType<typeof setTimeout>;
 }
 
-const READ_ONLY_METHODS = new Set(['initialize', 'thread/list', 'thread/loaded/list', 'thread/read']);
+const READ_ONLY_METHODS: readonly string[] = ['initialize', 'thread/list', 'thread/loaded/list', 'thread/read'];
+
+/** 허용 목록과 상관없이 늘 거절하는 메서드 — 리셋권 소비(D57: 보여 주기만)와 계정 쓰기 */
+const DENIED_METHODS = new Set(['account/rateLimitResetCredit/consume', 'account/logout', 'account/login/start', 'account/login/cancel']);
+
+/** `account/…` 아래는 읽기(`…/read`·`…/list`)만 — 그 밖(소비·로그인·로그아웃·설정 바꾸기)은 허용 목록에 있어도 거절해요 */
+export function isDeniedMethod(method: string): boolean {
+  if (DENIED_METHODS.has(method)) return true;
+  if (/consume/i.test(method)) return true;
+  if (method.startsWith('account/') && !/\/(?:read|list)$/.test(method)) return true;
+  return false;
+}
 
 /** 스크립트 경로(.js/.mjs/.ts)면 현재 node로 실행해요 — 테스트용 가짜 app-server. */
 function command(bin: string): { file: string; args: string[] } {
@@ -46,9 +63,11 @@ export class AppServerClient {
   #ready: Promise<void> | undefined;
   #dead = false;
   #exitListeners: (() => void)[] = [];
+  #allowed: ReadonlySet<string>;
 
   constructor(opts: AppServerOptions) {
     this.#opts = opts;
+    this.#allowed = new Set(opts.allowMethods ?? READ_ONLY_METHODS);
   }
 
   get alive(): boolean {
@@ -126,9 +145,9 @@ export class AppServerClient {
     this.#write({ method: 'initialized' });
   }
 
-  /** 읽기 전용 메서드만 허용해요. */
+  /** 허용 목록(기본은 읽기 전용)에 있고 금지 목록에 없는 메서드만 보내요. */
   async request(method: string, params: unknown, timeoutMs = 10_000): Promise<unknown> {
-    if (!READ_ONLY_METHODS.has(method)) throw new AppServerError(`method not allowed: ${method}`);
+    if (isDeniedMethod(method) || !this.#allowed.has(method)) throw new AppServerError(`method not allowed: ${method}`);
     await this.start();
     return this.#send(method, params, timeoutMs);
   }
