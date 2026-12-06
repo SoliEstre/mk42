@@ -13,7 +13,7 @@ import {
 } from '@mark42/protocol';
 import { defaultMark42Home, defaultPipeName } from '@mark42/protocol/paths';
 import { AgentController } from './agentController.ts';
-import { maximizeAgentPanel, moveAntigravityPanelOnce, STARTUP_DELAY_MS, watchAgentLayout } from './agentLayout.ts';
+import { AntigravityPanelPlacer, LEGACY_ANTIGRAVITY_MOVED_KEY, maximizeAgentPanel, STARTUP_DELAY_MS, watchAgentLayout } from './agentLayout.ts';
 import { createAdapters, PANEL_FOCUS_COMMANDS } from './agents.ts';
 import { ClaudeSessionBinder } from './claudeSessions.ts';
 import { DaemonClient } from './daemonClient.ts';
@@ -23,7 +23,6 @@ import { HubPanel } from './hub.ts';
 import { LinkRouter, openUriLocally } from './linkRouter.ts';
 import {
   agentOfRole,
-  ANTIGRAVITY_EXTENSION_ID,
   buildWindowInfo,
   daemonSpawnSpec,
   isAgentRole,
@@ -106,24 +105,23 @@ export function activate(context: vscode.ExtensionContext): void {
 
   const status = new StatusBar();
   context.subscriptions.push(status);
-  // Antigravity 창: 처음 최대화 전에 패널을 Mark42 보조 사이드바 컨테이너로(프로필마다 한 번). 확장이 늦게 깔리면 그때 한 번 더 해 봐요.
-  const moveAntigravityPanel = () => (cfg.role === 'agent-antigravity' ? moveAntigravityPanelOnce(context.globalState, log) : Promise.resolve(false));
-  context.subscriptions.push(watchAgentLayout(() => isAgentRole(cfg.role), STARTUP_DELAY_MS, moveAntigravityPanel));
-  if (cfg.role === 'agent-antigravity' && !vscode.extensions.getExtension(ANTIGRAVITY_EXTENSION_ID)) {
-    const sub = vscode.extensions.onDidChange(() => {
-      if (!vscode.extensions.getExtension(ANTIGRAVITY_EXTENSION_ID)) return;
-      sub.dispose();
-      void moveAntigravityPanel().then((moved) => {
-        if (moved) void maximizeAgentPanel();
-      });
-    });
-    context.subscriptions.push(sub);
-  }
+  // Antigravity 창: 패널을 Mark42 보조 사이드바 컨테이너로 «다시 맞추기»(표시 없이 매번 — agentLayout.ts). 뜰 때는 처음 최대화 전에,
+  // 확장이 이 창에 새로 생기거나 판이 바뀌면(업데이트 적용·실행 중 설치) 그때, 대화를 열기 직전에, 역할이 나중에 정해지면 그때 해요.
+  const isAntigravityWindow = () => cfg.role === 'agent-antigravity';
+  const panelPlacer = new AntigravityPanelPlacer({ isAntigravityWindow, log });
+  context.subscriptions.push(panelPlacer);
+  // 예전 «프로필마다 한 번» 표시는 더 읽지 않아요 — true로 둬서 같은 user-data의 옛 판이 다시 옮기지 않게 해요
+  if (context.globalState.get(LEGACY_ANTIGRAVITY_MOVED_KEY) !== true) void context.globalState.update(LEGACY_ANTIGRAVITY_MOVED_KEY, true);
+  context.subscriptions.push(watchAgentLayout(() => isAgentRole(cfg.role), STARTUP_DELAY_MS, () => panelPlacer.reassert('layout')));
+  /** 역할이 나중에 Antigravity가 되면(신뢰 허용·역할 설정 변경) 다시 맞추고 편집기가 없으면 최대화 */
+  const roleBecameAntigravity = (prevRole: string | undefined) => {
+    if (prevRole !== cfg.role && isAntigravityWindow()) void panelPlacer.reassert('role', { maximize: true });
+  };
   const refreshStatus = () => status.update(daemon.state, cfg, daemon.state === 'disconnected' ? daemon.lastError : undefined);
   refreshStatus();
 
   // Antigravity 새 대화의 작업 영역 = 이 창 폴더
-  const adapters = createAdapters(log, { folder: () => resolveFolderPath(cfg, env()) });
+  const adapters = createAdapters(log, { folder: () => resolveFolderPath(cfg, env()), beforeAntigravityOpen: () => panelPlacer.reassert('open', { force: true }) });
   const sender = new OsKeySender(log, { isFocused: () => vscode.window.state.focused });
   const binder = new ClaudeSessionBinder(log, defaultRunner);
   context.subscriptions.push({ dispose: () => binder.dispose() });
@@ -318,6 +316,7 @@ export function activate(context: vscode.ExtensionContext): void {
         log.info(`role config changed → re-hello (role=${cfg.role ?? '-'})`);
         daemon.restart();
       }
+      roleBecameAntigravity(prev.role);
       if (prev.pipeName !== cfg.pipeName) {
         void vscode.window.showInformationMessage(vscode.l10n.t('The daemon pipe name changed. Reload the window to apply it.'), vscode.l10n.t('Reload window')).then((a) => {
           if (a) void vscode.commands.executeCommand('workbench.action.reloadWindow');
@@ -358,6 +357,7 @@ export function activate(context: vscode.ExtensionContext): void {
         log.info(`workspace trusted → re-hello (role=${cfg.role ?? '-'})`);
         daemon.restart();
       }
+      roleBecameAntigravity(prev.role);
     }),
   );
 

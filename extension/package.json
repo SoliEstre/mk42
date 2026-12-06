@@ -103,6 +103,12 @@
           "default": "agentWindow",
           "scope": "window",
           "description": "%config.virtualDocPlacement.description%"
+        },
+        "mark42.antigravity.panelInSecondarySidebar": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "markdownDescription": "%config.antigravity.panelInSecondarySidebar.description%"
         }
       }
     },

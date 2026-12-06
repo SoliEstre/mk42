@@ -15,6 +15,7 @@
   "config.virtualDocPlacement.agentWindow": "에이전트 창에 그대로 둬요",
   "config.virtualDocPlacement.auxWindow": "보조 창(팝업)으로 옮겨요(실험)",
   "config.virtualDocPlacement.description": "에이전트 창에서 열린 가상 문서(제안 diff 등)를 둘 곳이에요.",
+  "config.antigravity.panelInSecondarySidebar.description": "Mark42 Antigravity 에이전트 창에서 Antigravity 패널을 Claude Code·Codex 에이전트 창처럼 보조 사이드바(오른쪽)에 두고 창을 꽉 채워요. Antigravity 창이 뜨거나 Antigravity 확장이 설치·업데이트될 때마다 Mark42가 그 자리로 다시 옮겨요. 패널을 직접 두고 싶으면(예: 왼쪽 사이드바) 끄세요. 그러면 Mark42가 패널을 건드리지 않아요.",
   "command.reloadWindow": "창 다시 로드",
   "command.restartExtensionHost": "확장 다시 로드",
   "command.selectTheme": "테마 빠른 전환",

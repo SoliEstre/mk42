@@ -37,6 +37,10 @@ function withAntigravity(without: string[] = []): void {
   vs.state.extensions.set(ID, { id: ID, packageJSON: { version: '1.14.0' }, isActive: true, activate: async () => {} });
   for (const c of Object.values(ANTIGRAVITY_COMMANDS)) if (!without.includes(c)) vs.state.commandImpl.set(c, () => undefined);
 }
+/** reset 없이 Antigravity 확장만(판 지정) 넣어요 */
+function withAntigravityExt(version: string): void {
+  vs.state.extensions.set(ID, { id: ID, packageJSON: { version }, isActive: true, activate: async () => {} });
+}
 const calls = (id: string) => vs.state.executed.filter((e) => e.id === id).map((e) => e.args);
 const ids = () => vs.state.executed.map((e) => e.id);
 
@@ -460,27 +464,162 @@ test('smoke fails when no new session carries the marker in time', async () => {
   c.dispose();
 });
 
-// ---- 패널 옮기기(프로필마다 한 번)
+// ---- 패널 다시 맞추기(표시 없이 매번 — 2026-12-06 왼쪽 패널 보고)
 
-test('layout: the Antigravity panel moves to the Mark42 secondary sidebar container once per profile', async () => {
-  const store = new Map<string, unknown>();
-  const state = { get: <T>(k: string) => store.get(k) as T | undefined, update: async (k: string, v: unknown) => void store.set(k, v) };
-  assert.equal(await layout.moveAntigravityPanelOnce(state), true);
-  assert.deepEqual(calls(layout.MOVE_VIEWS_COMMAND), [[{ viewIds: ['antigravity.panel'], destinationId: 'workbench.view.extension.mark42-antigravity' }]]);
-  assert.equal(await layout.moveAntigravityPanelOnce(state), false, 'already done — the user may have moved it back');
+const MOVE_ARGS = [{ viewIds: ['antigravity.panel'], destinationId: 'workbench.view.extension.mark42-antigravity' }];
+const maximizes = () => calls(layout.MAXIMIZE_AUX_COMMAND).length;
+const tick = (ms = 5) => new Promise((r) => setTimeout(r, ms));
+function placer(o: { antigravity?: () => boolean; warns?: string[] } = {}) {
+  const log = { info() {}, warn: (m: string) => void o.warns?.push(m) };
+  return new layout.AntigravityPanelPlacer({ isAntigravityWindow: o.antigravity ?? (() => true), log, settleMs: 0 });
+}
+
+test('layout: the panel is re-asserted on every start — no once-per-profile flag', async () => {
+  for (let i = 1; i <= 3; i++) {
+    const p = placer(); // 창이 뜰 때마다 새로(확장 다시 시작 = 다시 활성화)
+    assert.equal(await p.reassert('startup'), true);
+    assert.equal(calls(layout.MOVE_VIEWS_COMMAND).length, i);
+    p.dispose();
+  }
+  assert.deepEqual(calls(layout.MOVE_VIEWS_COMMAND), [MOVE_ARGS, MOVE_ARGS, MOVE_ARGS]);
+});
+
+test('layout: concurrent requests are queued, and a not-yet-started one is coalesced', async () => {
+  let release!: () => void;
+  let active = 0;
+  let maxActive = 0;
+  vs.state.commandImpl.set(layout.MOVE_VIEWS_COMMAND, async () => {
+    active++;
+    maxActive = Math.max(maxActive, active);
+    await new Promise<void>((r) => (release = r));
+    active--;
+  });
+  const p = placer();
+  const a = p.reassert('startup');
+  await tick();
+  const b = p.reassert('extension');
+  const c = p.reassert('open');
+  release();
+  await tick();
+  release();
+  assert.deepEqual(await Promise.all([a, b, c]), [true, true, true]);
+  assert.equal(calls(layout.MOVE_VIEWS_COMMAND).length, 2, 'b and c share one run');
+  assert.equal(maxActive, 1, 'never interleaved');
+  p.dispose();
+});
+
+test('layout: the extension (re)appearing in this window re-asserts every time, then maximizes only without tabs', async () => {
+  vs.state.extensions.delete(ID);
+  const p = placer();
+  vs.state.extensionsChanged.fire(); // 다른 확장 변경 — 아직 없어요
+  await tick();
+  assert.equal(calls(layout.MOVE_VIEWS_COMMAND).length, 0);
+
+  withAntigravityExt('1.14.0');
+  vs.state.extensionsChanged.fire();
+  vs.state.extensionsChanged.fire(); // 같은 판이 또 보여도 한 번만
+  await until(() => maximizes() === 1 || undefined);
   assert.equal(calls(layout.MOVE_VIEWS_COMMAND).length, 1);
 
-  // 확장이 없거나 명령이 실패하면 표시를 남기지 않아요
-  const s2 = new Map<string, unknown>();
-  const st2 = { get: <T>(k: string) => s2.get(k) as T | undefined, update: async (k: string, v: unknown) => void s2.set(k, v) };
+  vs.state.extensionsChanged.fire(); // 판이 그대로면 안 해요
+  await tick(20);
+  assert.equal(calls(layout.MOVE_VIEWS_COMMAND).length, 1);
+
+  // 업데이트 적용(새 판) — 편집기가 열려 있으면 건너뛰어요(옮기기 명령이 보조 사이드바를 열고 포커스를 가져가요)
+  vs.state.tabGroups = [{ tabs: [{}] }];
+  withAntigravityExt('1.15.0');
+  vs.state.extensionsChanged.fire();
+  await tick(40);
+  assert.equal(calls(layout.MOVE_VIEWS_COMMAND).length, 1, 'tabs open → not moved');
+  assert.equal(maximizes(), 1, 'tabs open → no maximize');
+  // 대화를 열기 직전(force)에는 탭이 있어도 옮겨요 — 최대화는 안 해요
+  assert.equal(await p.reassert('open', { force: true }), true);
+  assert.equal(calls(layout.MOVE_VIEWS_COMMAND).length, 2);
+  assert.equal(maximizes(), 1);
+  vs.state.tabGroups = [];
+
+  // 빠졌다가 다시 생겨도(사용 안 함 → 사용) 다시 맞춰요
   vs.state.extensions.delete(ID);
-  assert.equal(await layout.moveAntigravityPanelOnce(st2), false);
-  withAntigravity();
+  vs.state.extensionsChanged.fire();
+  withAntigravityExt('1.15.0');
+  vs.state.extensionsChanged.fire();
+  await until(() => calls(layout.MOVE_VIEWS_COMMAND).length === 3 || undefined);
+  p.dispose();
+});
+
+test('layout: setting false → never moved; turning it back on re-asserts at once', async () => {
+  vs.state.globalConfig['mark42.antigravity.panelInSecondarySidebar'] = false;
+  const p = placer();
+  assert.equal(await p.reassert('startup', { maximize: true }), false);
+  withAntigravityExt('1.15.0');
+  vs.state.extensionsChanged.fire();
+  await tick(20);
+  assert.equal(calls(layout.MOVE_VIEWS_COMMAND).length, 0);
+  assert.equal(maximizes(), 0);
+
+  vs.state.globalConfig['mark42.antigravity.panelInSecondarySidebar'] = true;
+  vs.state.configChanged.fire({ affectsConfiguration: (k: string) => 'mark42.antigravity.panelInSecondarySidebar'.startsWith(k) });
+  await until(() => maximizes() === 1 || undefined);
+  assert.deepEqual(calls(layout.MOVE_VIEWS_COMMAND), [MOVE_ARGS]);
+  // 다른 설정이 바뀌면 안 해요
+  vs.state.configChanged.fire({ affectsConfiguration: (k: string) => k === 'workbench.colorTheme' });
+  await tick(20);
+  assert.equal(calls(layout.MOVE_VIEWS_COMMAND).length, 1);
+  p.dispose();
+});
+
+test('layout: only in Antigravity role windows, only with the extension present', async () => {
+  let antigravity = false;
+  const p = placer({ antigravity: () => antigravity });
+  assert.equal(await p.reassert('startup', { maximize: true }), false);
+  withAntigravityExt('1.15.0');
+  vs.state.extensionsChanged.fire();
+  await tick(20);
+  assert.equal(calls(layout.MOVE_VIEWS_COMMAND).length, 0, 'Claude/Codex/editor windows are left alone');
+  assert.equal(maximizes(), 0);
+  antigravity = true; // 신뢰 허용 뒤 역할이 정해졌어요
+  vs.state.extensions.delete(ID);
+  assert.equal(await p.reassert('role'), false, 'no extension → nothing to move');
+  withAntigravityExt('1.15.0');
+  assert.equal(await p.reassert('role'), true);
+  p.dispose();
+});
+
+test('layout: a missing or failing moveViews command is tolerated and warned once', async () => {
   vs.state.commandImpl.set(layout.MOVE_VIEWS_COMMAND, () => {
     throw new Error('command not found');
   });
-  assert.equal(await layout.moveAntigravityPanelOnce(st2), false);
-  assert.equal(s2.has(layout.ANTIGRAVITY_MOVED_KEY), false);
+  const warns: string[] = [];
+  const p = placer({ warns });
+  assert.equal(await p.reassert('startup', { maximize: true }), false);
+  assert.equal(await p.reassert('open'), false);
+  assert.equal(warns.length, 1);
+  assert.match(warns[0]!, /command not found/);
+  assert.equal(maximizes(), 0, 'not moved → this path does not maximize');
+  vs.state.commandImpl.delete(layout.MOVE_VIEWS_COMMAND);
+  assert.equal(await p.reassert('open'), true, 'works again once the command is there');
+  p.dispose();
+  assert.equal(await p.reassert('open'), false, 'disposed');
+});
+
+test('layout: the adapter re-asserts the panel before opening a conversation, and opens anyway if that fails', async () => {
+  const order: string[] = [];
+  const a = new AntigravityAdapter(silent, {
+    folder: () => FOLDER,
+    settleMs: 0,
+    beforeOpen: async () => void order.push('place'),
+  });
+  vs.state.commandImpl.set(ANTIGRAVITY_COMMANDS.newConversation, () => void order.push('new'));
+  await a.open(undefined, undefined);
+  assert.deepEqual(order, ['place', 'new']);
+  const b = new AntigravityAdapter(silent, {
+    settleMs: 0,
+    beforeOpen: async () => {
+      throw new Error('boom');
+    },
+  });
+  assert.deepEqual(await b.open(CONV, undefined), { filled: true });
+  assert.deepEqual(calls(ANTIGRAVITY_COMMANDS.openConversation), [[CONV]]);
 });
 
 test('layout: watchAgentLayout runs prepare before the first maximize', async () => {

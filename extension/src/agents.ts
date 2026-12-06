@@ -237,6 +237,8 @@ export interface AntigravityAdapterOptions {
   folder?: () => string | undefined;
   /** 시험에서 줄여요 */
   settleMs?: number;
+  /** 대화를 열기 직전에 불러요(패널을 보조 사이드바로 다시 맞추기 — 열린 뒤 옮기면 웹뷰가 다시 만들어져요). 실패해도 열어요 */
+  beforeOpen?: () => Promise<unknown>;
 }
 
 /** Antigravity: 명령만으로 열기·채우기·보내기(OS 키·클립보드 없음) */
@@ -247,10 +249,12 @@ export class AntigravityAdapter implements AgentAdapter {
   #log: Logger;
   #folder: () => string | undefined;
   #settleMs: number;
+  #beforeOpen: (() => Promise<unknown>) | undefined;
   constructor(log: Logger, o: AntigravityAdapterOptions = {}) {
     this.#log = log;
     this.#folder = o.folder ?? (() => undefined);
     this.#settleMs = o.settleMs ?? ANTIGRAVITY_OPEN_SETTLE_MS;
+    this.#beforeOpen = o.beforeOpen;
   }
   installed(): boolean {
     return vscode.extensions.getExtension(this.extensionId) !== undefined;
@@ -277,6 +281,11 @@ export class AntigravityAdapter implements AgentAdapter {
   async open(sessionId: string | undefined, fillText: string | undefined): Promise<FillResult> {
     if (sessionId !== undefined && !isSafeSessionId(sessionId)) throw new Error(`invalid session id`);
     await ensureActive(this.extensionId);
+    try {
+      await this.#beforeOpen?.();
+    } catch (e) {
+      this.#log.warn(`antigravity beforeOpen failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
     if (sessionId === undefined) {
       if (!(await this.#has(ANTIGRAVITY_COMMANDS.newConversation))) return { filled: false, opened: false, detail: 'antigravity-no-startNewConversation' };
       const ws = this.#workspaceUri();
@@ -330,10 +339,13 @@ export class AntigravityAdapter implements AgentAdapter {
   }
 }
 
-export function createAdapters(log: Logger, o: { folder?: () => string | undefined } = {}): Record<AgentKind, AgentAdapter> {
+export function createAdapters(
+  log: Logger,
+  o: { folder?: () => string | undefined; beforeAntigravityOpen?: () => Promise<unknown> } = {},
+): Record<AgentKind, AgentAdapter> {
   return {
     claude: new ClaudeAdapter(log),
     codex: new CodexAdapter(log),
-    antigravity: new AntigravityAdapter(log, { folder: o.folder }),
+    antigravity: new AntigravityAdapter(log, { folder: o.folder, beforeOpen: o.beforeAntigravityOpen }),
   };
 }

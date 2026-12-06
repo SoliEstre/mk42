@@ -15,6 +15,7 @@
   "config.virtualDocPlacement.agentWindow": "Keep them in the agent window",
   "config.virtualDocPlacement.auxWindow": "Move them to an auxiliary window (pop-up) (experimental)",
   "config.virtualDocPlacement.description": "Where virtual documents opened in an agent window (proposed diffs, etc.) go.",
+  "config.antigravity.panelInSecondarySidebar.description": "In Mark42 Antigravity agent windows, keep the Antigravity panel in the secondary sidebar (right), like the Claude Code and Codex agent windows, and fill the window with it. Mark42 puts it back there whenever an Antigravity window opens or the Antigravity extension is installed or updated. Turn this off to place the panel yourself (for example in the left sidebar); Mark42 then leaves it where it is.",
   "command.reloadWindow": "Reload Window",
   "command.restartExtensionHost": "Reload Extensions",
   "command.selectTheme": "Quick Theme Switch",

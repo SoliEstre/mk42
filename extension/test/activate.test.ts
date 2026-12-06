@@ -108,8 +108,7 @@ async function until<T>(fn: () => T | undefined, ms = 8000): Promise<T> {
 
 let current: { subs: { dispose(): void }[]; daemon: FakeDaemon } | undefined;
 
-function makeContext() {
-  const store = new Map<string, unknown>();
+function makeContext(store = new Map<string, unknown>()) {
   return {
     subscriptions: [] as { dispose(): void }[],
     extension: { id: 'mark42.mark42', packageJSON: { version: '0.1.0' } },
@@ -141,6 +140,8 @@ async function activateWith(
     workspaceFile?: string;
     global?: Record<string, unknown>;
     untrusted?: boolean;
+    /** context.globalState 저장소(미리 넣어 둔 값 시험용) */
+    globalState?: Map<string, unknown>;
   } = {},
 ): Promise<FakeDaemon> {
   vs.reset();
@@ -157,7 +158,7 @@ async function activateWith(
     isActive: true,
     activate: async () => {},
   });
-  const ctx = makeContext();
+  const ctx = makeContext(opts.globalState);
   ext.activate(ctx as never);
   current = { subs: ctx.subscriptions, daemon };
   return daemon;
@@ -420,23 +421,27 @@ test('a role workspace under a user-trusted custom home authenticates with that 
   await until(() => d.notes.find((n) => n.method === 'window.status'));
 });
 
-test('agent-antigravity window: trusted role, hello, panel moved once, openSession by commands (no OS keys)', async () => {
+test('agent-antigravity window: trusted role, hello, panel re-asserted (legacy once-flag ignored), openSession by commands (no OS keys)', async () => {
+  // 예전 «프로필마다 한 번» 표시가 있어도 다시 맞춰요(패널이 왼쪽으로 돌아가 있을 수 있어요) — 표시는 true로 둬요(옛 판이 다시 옮기지 않게)
+  const store = new Map<string, unknown>([['mark42.layout.antigravityPanelMoved', true]]);
   // ID로 이어 보내려면 이 폴더의 대화 목록에 그 ID가 있어야 해요
   const d = await activateWith(
     { 'mark42.role': 'agent-antigravity', 'mark42.slotId': 'g1', 'mark42.folderPath': 'C:\Dev\proj' },
-    { daemon: { sessions: [{ agent: 'antigravity', id: '6f1d2c3b-aaaa-4bbb-8ccc-0123456789ab', cwd: 'C:\\Dev\\proj', updatedAt: '2026-12-04T00:00:00Z' }] } },
+    { globalState: store, daemon: { sessions: [{ agent: 'antigravity', id: '6f1d2c3b-aaaa-4bbb-8ccc-0123456789ab', cwd: 'C:\\Dev\\proj', updatedAt: '2026-12-04T00:00:00Z' }] } },
   );
   vs.state.extensions.set('google.google-antigravity', { id: 'google.google-antigravity', packageJSON: { version: '1.14.0' }, isActive: true, activate: async () => {} });
   for (const c of ['antigravity.startNewConversation', 'antigravity.openConversation', 'antigravity.addContext', 'antigravity.triggerSend']) vs.state.commandImpl.set(c, () => undefined);
   const hello = await until(() => d.requests.find((r) => r.method === 'hello'));
   assert.equal(hello.params.window.role, 'agent-antigravity');
   assert.equal(hello.params.window.slotId, 'g1');
+  assert.equal(store.get('mark42.layout.antigravityPanelMoved'), true, 'legacy flag kept true for older builds');
   // 처음 최대화 전에 패널을 Mark42 보조 사이드바 컨테이너로 옮겨요
   const move = await until(() => vs.state.executed.find((e) => e.id === 'vscode.moveViews'), 5000);
   assert.deepEqual(move.args, [{ viewIds: ['antigravity.panel'], destinationId: 'workbench.view.extension.mark42-antigravity' }]);
   const at = (id: string) => vs.state.executed.findIndex((e) => e.id === id);
   await until(() => (at('workbench.action.maximizeAuxiliaryBar') >= 0 ? true : undefined));
   assert.ok(at('vscode.moveViews') < at('workbench.action.maximizeAuxiliaryBar'));
+  const movesBeforeOpen = vs.state.executed.filter((e) => e.id === 'vscode.moveViews').length;
 
   vs.state.focused = false; // 명령으로 보내서 포커스가 없어도 돼요
   d.notifyAll('agent.openSession', { requestId: 'ra', agent: 'antigravity', sessionId: '6f1d2c3b-aaaa-4bbb-8ccc-0123456789ab', prompt: '계속', autoSend: true });
@@ -449,4 +454,71 @@ test('agent-antigravity window: trusted role, hello, panel moved once, openSessi
   assert.deepEqual(bound.params, { agent: 'antigravity', sessionId: '6f1d2c3b-aaaa-4bbb-8ccc-0123456789ab' });
   assert.ok(vs.state.webviewViewProviders.has('mark42.tasks.antigravity'));
   assert.ok(vs.state.executed.some((e) => e.id === 'setContext' && e.args[0] === 'mark42.agentKind' && e.args[1] === 'antigravity'));
+  // 대화를 열기 직전에도 다시 맞춰요(이미 거기 있으면 VS Code가 아무것도 안 해요)
+  const ids = vs.state.executed.map((e) => e.id);
+  assert.equal(ids.filter((id) => id === 'vscode.moveViews').length, movesBeforeOpen + 1);
+  assert.ok(ids.lastIndexOf('vscode.moveViews') < ids.indexOf('antigravity.openConversation'));
+});
+
+const AGY = 'google.google-antigravity';
+const agyExt = (version: string) => ({ id: AGY, packageJSON: { version }, isActive: true, activate: async () => {} });
+const moves = () => vs.state.executed.filter((e) => e.id === 'vscode.moveViews').length;
+const maxes = () => vs.state.executed.filter((e) => e.id === 'workbench.action.maximizeAuxiliaryBar').length;
+
+test('agent-antigravity window: the extension installed late, then updated in-window → re-asserted each time (max only without tabs)', async () => {
+  const d = await activateWith({ 'mark42.role': 'agent-antigravity', 'mark42.slotId': 'g2', 'mark42.folderPath': 'C:\\Dev\\proj' });
+  await until(() => d.requests.find((r) => r.method === 'hello'));
+  vs.state.extensions.set(AGY, agyExt('1.14.0')); // 데몬이 창을 띄운 뒤 설치
+  vs.state.extensionsChanged.fire();
+  await until(() => (moves() >= 1 && maxes() >= 1 ? true : undefined), 5000);
+  await new Promise((r) => setTimeout(r, 1700)); // 뜰 때 다시 맞추기(1.5초)도 지나가요
+  const base = moves();
+  // 업데이트 적용(확장 다시 등록) — 편집기가 열려 있으면 옮기지도(포커스를 빼앗지 않게) 최대화하지도 않아요
+  vs.state.tabGroups = [{ tabs: [{}] }];
+  const maxBefore = maxes();
+  vs.state.extensions.set(AGY, agyExt('1.15.0'));
+  vs.state.extensionsChanged.fire();
+  await new Promise((r) => setTimeout(r, 800));
+  assert.equal(moves(), base, 'tabs open → not moved');
+  assert.equal(maxes(), maxBefore);
+  // 마지막 탭이 닫히면 다시 맞추고 최대화
+  vs.state.tabGroups = [{ tabs: [] }];
+  vs.state.tabsChanged.fire({ opened: [], changed: [], closed: [{}] });
+  await until(() => (moves() === base + 1 && maxes() === maxBefore + 1 ? true : undefined), 5000);
+  const ids = vs.state.executed.map((e) => e.id);
+  assert.ok(ids.lastIndexOf('vscode.moveViews') < ids.lastIndexOf('workbench.action.maximizeAuxiliaryBar'));
+});
+
+test('agent-antigravity window: setting off → the panel is never moved', async () => {
+  const d = await activateWith(
+    { 'mark42.role': 'agent-antigravity', 'mark42.slotId': 'g3', 'mark42.folderPath': 'C:\\Dev\\proj' },
+    { global: { 'mark42.antigravity.panelInSecondarySidebar': false } },
+  );
+  vs.state.extensions.set(AGY, agyExt('1.14.0'));
+  await until(() => d.requests.find((r) => r.method === 'hello'));
+  await until(() => (maxes() >= 1 ? true : undefined), 5000); // 최대화(역할 창 규칙)는 그대로
+  vs.state.extensions.set(AGY, agyExt('1.15.0'));
+  vs.state.extensionsChanged.fire();
+  await new Promise((r) => setTimeout(r, 700));
+  assert.equal(moves(), 0);
+});
+
+test('restricted Antigravity role window: once trusted, the panel is placed and the agent panel maximized', async () => {
+  const role = { 'mark42.role': 'agent-antigravity', 'mark42.slotId': 'g4', 'mark42.folderPath': 'C:\\Dev\\proj' };
+  await activateWith({}, { untrusted: true, workspaceFile: roleWorkspace(role, HOME) });
+  vs.state.trusted = true;
+  vs.state.config = { ...role };
+  vs.state.extensions.set(AGY, agyExt('1.14.0')); // 신뢰 뒤 켜졌어요
+  vs.state.trustGranted.fire();
+  await until(() => (moves() >= 1 && maxes() >= 1 ? true : undefined), 1000); // 뜰 때 1.5초 타이머보다 먼저(역할 경로)
+});
+
+test('Claude agent window: the Antigravity panel is never moved', async () => {
+  const d = await activateWith({ 'mark42.role': 'agent-claude', 'mark42.slotId': 's9', 'mark42.folderPath': 'C:\\Dev\\proj' });
+  await until(() => d.requests.find((r) => r.method === 'hello'));
+  vs.state.extensions.set(AGY, agyExt('1.14.0'));
+  vs.state.extensionsChanged.fire();
+  await until(() => (maxes() >= 1 ? true : undefined), 5000);
+  await new Promise((r) => setTimeout(r, 700));
+  assert.equal(moves(), 0);
 });
