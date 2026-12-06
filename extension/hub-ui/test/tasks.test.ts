@@ -18,6 +18,8 @@ import {
   runningTotal,
   sessionRunning,
   cliBadges,
+  runCommand,
+  runTooltip,
   sessionProgress,
   sortByActivity,
   sortSessionTasks,
@@ -402,4 +404,14 @@ test('에이전트 CLI 블록: 실행 중 수·정렬·진행에 들어가고, �
       { cli: 'grok', count: 1, details: [] },
     ],
   );
+});
+
+test('에이전트 CLI 블록 명령 첫 줄: 제목과 다를 때만 툴팁 둘째 줄·흐린 한 줄로(확장 «작업» 보기와 같은 규칙)', () => {
+  assert.equal(runCommand({ label: 'Ask Claude to review', command: 'claude -p •••' }), 'claude -p •••');
+  assert.equal(runTooltip({ label: 'Ask Claude to review', command: 'claude -p •••' }), 'Ask Claude to review\nclaude -p •••');
+  // Codex(제목 = 명령 첫 줄)·Claude·옛 데몬(command 없음)은 제목만
+  assert.equal(runCommand({ label: 'codex exec hi', command: ' codex exec hi ' }), undefined);
+  assert.equal(runCommand({ label: 'x', command: '  ' }), undefined);
+  assert.equal(runCommand({ label: 'x' }), undefined);
+  assert.equal(runTooltip({ label: 'x' }), 'x');
 });

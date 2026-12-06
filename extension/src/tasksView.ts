@@ -3,10 +3,11 @@
 // 웹뷰는 확장이 만든(모두 이스케이프한) HTML만 그려요. 문서는 보일 때 한 번 쓰고, 그다음엔 본문만 메시지로 바꿔 끼워요 — 통째로
 // 다시 쓰면 실행 중 몇 초마다 스크롤이 처음으로 가요. 스크립트는 nonce 하나(본문 바꾸기·펼침 기억·포커스 유지)뿐이고 명령 URI·로컬 파일은 막아요.
 // 데이터: 데몬 tasks.list(이 창이 든 세션만) — state.changed {topics:['tasks']}와 세션이 바뀔 때 다시 읽어요.
-// Claude 창에는 «실행» 보기도 있어요 — 같은 데이터의 터미널 명령(설명·실행 시간)을 보여 줘요. 두 보기 모두 높이를 내용에 맞춰요.
+// 에이전트 창마다 «실행» 보기도 있어요 — 같은 데이터의 터미널 명령(제목·실행 시간, Codex·Antigravity는 명령 첫 줄도)을 보여 줘요.
+// 두 보기 모두 높이를 내용에 맞춰요.
 import { randomBytes } from 'node:crypto';
 import * as vscode from 'vscode';
-import type { AgentKind, BackgroundAgent, BackgroundRun, BackgroundTaskStatus, BackgroundWorkflow, SessionTasks } from '@mark42/protocol';
+import { assertNever, type AgentKind, type BackgroundAgent, type BackgroundRun, type BackgroundTaskStatus, type BackgroundWorkflow, type SessionTasks } from '@mark42/protocol';
 import type { DaemonClient } from './daemonClient.ts';
 import {
   cliBadges,
@@ -18,6 +19,7 @@ import {
   modelText,
   plainRuns,
   progressRatio,
+  runCommand,
   runningRuns,
   sortAgents,
   statusLabel,
@@ -37,8 +39,15 @@ export const TASKS_VIEW_IDS: Record<AgentKind, string> = {
   // Antigravity는 보조 사이드바 컨테이너가 없어 Mark42가 만든 컨테이너(mark42-antigravity)에 넣고 패널을 그리로 옮겨요(agentLayout.ts)
   antigravity: 'mark42.tasks.antigravity',
 };
-/** «실행»(터미널 명령) 보기 — Claude만(Codex 기록에는 명령 설명이 없어요) */
-export const RUNS_VIEW_IDS: Partial<Record<AgentKind, string>> = { claude: 'mark42.runs.claude' };
+/**
+ * «실행»(터미널 명령) 보기 — 각 에이전트 컨테이너의 «작업» 바로 아래. 제목: Claude는 명령 설명, Antigravity는 도구 요약(+ 명령 첫 줄),
+ * Codex는 설명이 없어 명령 첫 줄(2026-12-06부터 Codex·Antigravity도)
+ */
+export const RUNS_VIEW_IDS: Record<AgentKind, string> = {
+  claude: 'mark42.runs.claude',
+  codex: 'mark42.runs.codex',
+  antigravity: 'mark42.runs.antigravity',
+};
 const RUNS_VIEW_SET = new Set(Object.values(RUNS_VIEW_IDS));
 /** 보기 종류 — 작업(워크플로우·서브에이전트) / 실행(터미널 명령) */
 export type TasksPane = 'tasks' | 'runs';
@@ -257,7 +266,7 @@ export class TasksMonitor implements vscode.WebviewViewProvider, vscode.Disposab
       if (runs.length === 0) {
         const hint = cliBlocks(t).length > 0 ? `\n${vscode.l10n.t('Agent CLI calls (claude, codex, grok, agy) are listed under Tasks.')}` : '';
         return {
-          message: `${vscode.l10n.t('No terminal commands in this session yet.')}\n${vscode.l10n.t('Commands Claude runs in the terminal appear here with their description and run time.')}${hint}`,
+          message: `${vscode.l10n.t('No terminal commands in this session yet.')}\n${runsEmptyHint(agent)}${hint}`,
         };
       }
       return { runs, now: this.#now() };
@@ -390,6 +399,20 @@ export class TasksMonitor implements vscode.WebviewViewProvider, vscode.Disposab
   }
 }
 
+/** «실행» 보기가 빌 때 둘째 줄 — 에이전트마다 제목이 어디서 오는지가 달라요 */
+function runsEmptyHint(agent: AgentKind): string {
+  switch (agent) {
+    case 'claude':
+      return vscode.l10n.t('Commands Claude runs in the terminal appear here with their description and run time.');
+    case 'antigravity':
+      return vscode.l10n.t('Commands Antigravity runs in the terminal appear here with its summary, the command and run time.');
+    case 'codex':
+      return vscode.l10n.t('Commands Codex runs in the terminal appear here with the first line of the command and run time.');
+    default:
+      return assertNever(agent, 'agent kind');
+  }
+}
+
 // ---- HTML (모든 데이터는 esc로 — 라벨·활동·요약은 세션 기록에서 온 값이에요)
 
 const ESC: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
@@ -430,8 +453,9 @@ ul.agents { list-style: none; margin: 2px 0 0; padding: 0; }
 .l1 { display: flex; gap: 6px; align-items: baseline; min-width: 0; }
 .label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .kind { font-size: 11px; color: var(--vscode-descriptionForeground); white-space: nowrap; }
-.l2, .act { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.act { font-family: var(--vscode-editor-font-family, monospace); opacity: .85; }
+.l2, .act, .cmd { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.act, .cmd { font-family: var(--vscode-editor-font-family, monospace); opacity: .85; }
+.cmd { color: var(--vscode-descriptionForeground); }
 .mdl { color: var(--vscode-descriptionForeground); }
 .cli { font-size: 10px; line-height: 14px; padding: 0 4px; border-radius: 3px; border: 1px solid currentColor; white-space: nowrap; flex: none; }
 .cli-claude { color: var(--vscode-charts-orange, #d18616); }
@@ -686,8 +710,9 @@ function renderCliBlock(r: BackgroundRun, now: number): string {
   return (
     `<li class="ag st-${st}">` +
     `<span class="ic" title="${esc(label)}"></span><div class="main">` +
-    `<div class="l1"><span class="label" title="${esc(r.label)}">${esc(r.label || r.tool)}</span><span class="badges">${badges}</span>${elapsed ? `<span class="el">${esc(elapsed)}</span>` : ''}</div>` +
+    `<div class="l1"><span class="label" title="${esc(runTitle(r))}">${esc(r.label || r.tool)}</span><span class="badges">${badges}</span>${elapsed ? `<span class="el">${esc(elapsed)}</span>` : ''}</div>` +
     (l2.length ? `<div class="l2">${l2.join(' · ')}</div>` : '') +
+    commandLine(r) +
     `</div></li>`
   );
 }
@@ -753,6 +778,18 @@ function renderAgent(a: BackgroundAgent, now: number): string {
   );
 }
 
+/** 명령 제목 툴팁 — 제목, 명령 첫 줄이 따로 있으면(Codex·Antigravity) 그 아래 줄에. Claude·옛 데몬은 제목만(예전과 같아요) */
+function runTitle(r: BackgroundRun): string {
+  const cmd = runCommand(r);
+  return cmd ? `${r.label}\n${cmd}` : r.label;
+}
+
+/** 명령 첫 줄(흐린 고정폭 한 줄, 넘치면 말줄임) — 없으면 아무것도 그리지 않아요 */
+function commandLine(r: BackgroundRun): string {
+  const cmd = runCommand(r);
+  return cmd ? `<div class="cmd" title="${esc(cmd)}">${esc(cmd)}</div>` : '';
+}
+
 /** «실행» 보기 — 실행 중인 명령(위), 끝난 명령(접을 수 있게). 데몬이 실행 중 먼저·최근 순으로 줘요 */
 function renderRuns(runs: readonly BackgroundRun[], now: number): string {
   const running = runs.filter((r) => statusOf(r.status) === 'running');
@@ -776,8 +813,9 @@ function renderRun(r: BackgroundRun, now: number): string {
   return (
     `<li class="ag st-${st}">` +
     `<span class="ic" title="${esc(label)}"></span><div class="main">` +
-    `<div class="l1"><span class="label" title="${esc(r.label)}">${esc(r.label || r.tool)}</span>${elapsed ? `<span class="el">${esc(elapsed)}</span>` : ''}</div>` +
+    `<div class="l1"><span class="label" title="${esc(runTitle(r))}">${esc(r.label || r.tool)}</span>${elapsed ? `<span class="el">${esc(elapsed)}</span>` : ''}</div>` +
     `<div class="l2">${l2.join(' · ')}</div>` +
+    commandLine(r) +
     `</div></li>`
   );
 }

@@ -7,6 +7,7 @@ import {
   formatDuration,
   formatTokens,
   progressRatio,
+  runCommand,
   sortAgents,
   statusLabel,
   TASK_STATUSES,
@@ -114,4 +115,13 @@ test('model: Claude ids shorten to family + version (dates, [1m] dropped); other
   assert.equal(modelText({ model: 'claude-opus-5-5', effort: 'xhigh' }), 'Opus 5.5 · xhigh');
   assert.equal(modelText({ effort: 'low' }), 'low');
   assert.equal(modelText({}), '');
+});
+
+test('run command: the command headline (Codex·Antigravity) only when it adds something to the title; Claude·old daemons have none', () => {
+  assert.equal(runCommand({ label: 'Build the app', command: 'npm run build' }), 'npm run build');
+  assert.equal(runCommand({ label: 'npm test', command: 'npm test' }), undefined, 'same as the title (Codex without a description)');
+  assert.equal(runCommand({ label: 'npm test', command: '  npm test ' }), undefined, 'same after trimming');
+  assert.equal(runCommand({ label: 'Run tests' }), undefined, 'Claude / old daemon');
+  assert.equal(runCommand({ label: 'x', command: '   ' }), undefined, 'blank');
+  assert.equal(runCommand({ label: 'x', command: 42 as never }), undefined, 'not a string');
 });

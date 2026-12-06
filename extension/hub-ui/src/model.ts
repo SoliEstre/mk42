@@ -654,6 +654,21 @@ export function runningTotal(list: readonly Pick<SessionTasks, 'running' | 'cliR
   return list.reduce((n, s) => n + sessionRunning(s), 0);
 }
 
+/**
+ * 블록의 명령 첫 줄(Codex·Antigravity — 데몬이 비밀처럼 보이는 값을 가리고 잘라서 줘요). 제목과 같거나 비었으면 없음
+ * (확장 «작업» 보기 tasksFormat.ts runCommand와 같은 규칙 — Claude·옛 데몬은 싣지 않아서 늘 없음)
+ */
+export function runCommand(r: Pick<BackgroundRun, 'label' | 'command'>): string | undefined {
+  const c = typeof r.command === 'string' ? r.command.trim() : '';
+  return c && c !== r.label?.trim() ? c : undefined;
+}
+
+/** 블록 제목 툴팁 — 제목, 명령 첫 줄이 따로 있으면 그 아래 줄에(확장 «작업» 보기와 같아요) */
+export function runTooltip(r: Pick<BackgroundRun, 'label' | 'command'>): string {
+  const cmd = runCommand(r);
+  return cmd ? `${r.label}\n${cmd}` : r.label;
+}
+
 /** 블록의 CLI 뱃지 — 이어진 같은 CLI는 하나로 묶고 수를 붙여요(grok ×3) */
 export function cliBadges(calls: readonly AgentCliCall[] | undefined): { cli: AgentCliCall['cli']; count: number; details: string[] }[] {
   const out: { cli: AgentCliCall['cli']; count: number; details: string[] }[] = [];

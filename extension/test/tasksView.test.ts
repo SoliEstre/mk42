@@ -570,9 +570,8 @@ test('runs: the Claude window gets a «실행» view — running commands with d
   ];
   const { m } = monitor({ agent: 'claude', reply: (p) => [{ ...tasksFor(p.sessionId), runs }] });
   try {
-    assert.ok(vs.state.webviewViewProviders.has(RUNS_VIEW_IDS.claude!), 'runs view provider');
-    assert.equal(RUNS_VIEW_IDS.codex, undefined, 'Codex has no runs view');
-    const view = vs.createWebviewView(RUNS_VIEW_IDS.claude!);
+    for (const id of Object.values(RUNS_VIEW_IDS)) assert.ok(vs.state.webviewViewProviders.has(id), `runs view provider ${id}`);
+    const view = vs.createWebviewView(RUNS_VIEW_IDS.claude);
     m.resolveWebviewView(view as never);
     await settle();
     assert.deepEqual(view.badge, { value: 1, tooltip: '1 실행 중' }, 'running commands, not background agents');
@@ -584,6 +583,9 @@ test('runs: the Claude window gets a «실행» view — running commands with d
     assert.match(html, /42초/);
     assert.match(html, /PowerShell · <span class="stl">실패<\/span>/);
     assert.doesNotMatch(html, /review &lt;script&gt;/, 'no workflows in the runs view');
+    // Claude는 명령 첫 줄을 싣지 않아요 — 줄도 툴팁도 예전 그대로
+    assert.doesNotMatch(html, /class="cmd"/);
+    assert.match(html, /<span class="label" title="Build &lt;app&gt;">Build &lt;app&gt;<\/span>/);
     // 작업 보기에는 명령이 없어요
     const tasks = vs.createWebviewView(TASKS_VIEW_IDS.claude);
     m.resolveWebviewView(tasks as never);
@@ -599,7 +601,7 @@ test('runs: a session without commands shows a message; tasks rows show model ·
   const agents = base.subagents.map((a, i) => (i === 0 ? { ...a, model: 'claude-opus-5-5', effort: 'high' } : a));
   const { m } = monitor({ agent: 'claude', reply: (p) => [{ ...tasksFor(p.sessionId), subagents: agents }] });
   try {
-    const view = vs.createWebviewView(RUNS_VIEW_IDS.claude!);
+    const view = vs.createWebviewView(RUNS_VIEW_IDS.claude);
     m.resolveWebviewView(view as never);
     const tasks = vs.createWebviewView(TASKS_VIEW_IDS.claude);
     m.resolveWebviewView(tasks as never);
@@ -609,6 +611,80 @@ test('runs: a session without commands shows a message; tasks rows show model ·
     assert.match(tasks.webview.html, /<span class="mdl" title="claude-opus-5-5 · effort high">Opus 5.5 · high<\/span>/);
   } finally {
     m.dispose();
+  }
+});
+
+test('runs: Codex and Antigravity windows get a «실행» view too — the command headline is a dim monospace line under the row and in the tooltip, escaped', async () => {
+  const at = '2026-10-30T10:05:00Z';
+  for (const agent of ['codex', 'antigravity'] as const) {
+    const runs = [
+      // Antigravity: 요약이 제목, 명령은 따로 / Codex: 설명이 없어 제목 = 명령 첫 줄(command는 같아서 데몬이 빼요)
+      { id: 'r1', label: 'Run the <unit> tests', tool: agent === 'codex' ? 'exec' : 'run_command', command: 'npm test -- --grep "<a & b>"', background: false, status: 'running' as const, startedAt: at, updatedAt: at },
+      { id: 'r2', label: 'git status --short', tool: agent === 'codex' ? 'exec' : 'run_command', background: false, status: 'done' as const, startedAt: '2026-10-30T10:00:00Z', endedAt: '2026-10-30T10:00:03Z', updatedAt: '2026-10-30T10:00:03Z' },
+      { id: 'r3', label: 'same', tool: 'exec', command: 'same', background: false, status: 'failed' as const, startedAt: '2026-10-30T10:00:00Z', endedAt: '2026-10-30T10:00:01Z', updatedAt: '2026-10-30T10:00:01Z' },
+    ];
+    const { m } = monitor({ agent, reply: (p) => [{ ...tasksFor(p.sessionId), agent, runs }] });
+    try {
+      assert.ok(vs.state.webviewViewProviders.has(RUNS_VIEW_IDS[agent]), `${agent} runs view provider`);
+      const view = vs.createWebviewView(RUNS_VIEW_IDS[agent]);
+      m.resolveWebviewView(view as never);
+      await settle();
+      const html = view.webview.html;
+      assert.deepEqual(view.badge, { value: 1, tooltip: '1 실행 중' }, `${agent}: running commands`);
+      assert.match(
+        html,
+        /<span class="label" title="Run the &lt;unit&gt; tests\nnpm test -- --grep &quot;&lt;a &amp; b&gt;&quot;">Run the &lt;unit&gt; tests<\/span>/,
+        `${agent}: tooltip = title + command`,
+      );
+      assert.match(html, /<div class="cmd" title="npm test -- --grep &quot;&lt;a &amp; b&gt;&quot;">npm test -- --grep &quot;&lt;a &amp; b&gt;&quot;<\/div>/, `${agent}: command line`);
+      assert.doesNotMatch(html, /<a & b>|<unit>/, `${agent}: nothing unescaped`);
+      assert.equal((html.match(/class="cmd"/g) ?? []).length, 1, `${agent}: no command line when it is missing or equals the title`);
+      assert.match(html, /git status --short/);
+      assert.match(html, /3초/);
+    } finally {
+      m.dispose();
+    }
+  }
+});
+
+test('runs: the empty message says where each agent\'s titles come from', async () => {
+  const expected: Record<AgentKind, RegExp> = {
+    claude: /Claude가 터미널에서 실행하는 명령이 설명·실행 시간과 함께/,
+    codex: /Codex가 터미널에서 실행하는 명령이 명령 첫 줄·실행 시간과 함께/,
+    antigravity: /Antigravity가 터미널에서 실행하는 명령이 요약·명령·실행 시간과 함께/,
+  };
+  for (const agent of Object.keys(expected) as AgentKind[]) {
+    const { m } = monitor({ agent, reply: (p) => [{ ...tasksFor(p.sessionId), agent }] });
+    try {
+      const view = vs.createWebviewView(RUNS_VIEW_IDS[agent]);
+      m.resolveWebviewView(view as never);
+      await settle();
+      assert.match(view.webview.html, /이 세션에서 실행한 터미널 명령이 아직 없어요/);
+      assert.match(view.webview.html, expected[agent], agent);
+      for (const other of Object.keys(expected) as AgentKind[]) if (other !== agent) assert.doesNotMatch(view.webview.html, expected[other]);
+    } finally {
+      m.dispose();
+    }
+  }
+});
+
+test('runs: package.json puts each agent\'s «실행» view right after its «작업» view, shown only in that agent\'s window (like Claude)', async () => {
+  const { readFileSync } = await import('node:fs');
+  const pkg = JSON.parse(readFileSync(join(here, '..', 'package.json'), 'utf8'));
+  const views = pkg.contributes.views as Record<string, { id: string; type?: string; name?: string; when?: string; visibility?: string }[]>;
+  for (const agent of Object.keys(TASKS_VIEW_IDS) as AgentKind[]) {
+    const container = Object.entries(views).find(([, list]) => list.some((v) => v.id === TASKS_VIEW_IDS[agent]));
+    assert.ok(container, `${agent}: tasks view declared`);
+    const list = container[1];
+    const i = list.findIndex((v) => v.id === TASKS_VIEW_IDS[agent]);
+    const runs = list[i + 1];
+    assert.equal(runs?.id, RUNS_VIEW_IDS[agent], `${agent}: runs view right after the tasks view in ${container[0]}`);
+    assert.equal(runs.type, 'webview');
+    assert.equal(runs.name, '%view.runs%');
+    assert.equal(runs.when, `mark42.agentWindow && mark42.agentKind == ${agent}`);
+    // Codex 컨테이너는 Codex 확장 것이라 VS Code가 우리 보기에 순서를 안 줘요(맨 아래, 채팅 밑) — 그 자리를 옮기는 앱 패치(0001
+    // AGENT_LAYOUTS)가 없는 옛 빌드에서 채팅을 누르지 않게 접어 둬요. Claude(앱 패치와 함께 나감)·Antigravity(Mark42 컨테이너)는 펼쳐요
+    assert.equal(runs.visibility, agent === 'codex' ? 'collapsed' : undefined, `${agent}: runs view visibility`);
   }
 });
 
@@ -630,7 +706,7 @@ test('agent CLI blocks: a command that starts claude/codex/grok/agy is one block
   try {
     const tasks = vs.createWebviewView(TASKS_VIEW_IDS.claude);
     m.resolveWebviewView(tasks as never);
-    const view = vs.createWebviewView(RUNS_VIEW_IDS.claude!);
+    const view = vs.createWebviewView(RUNS_VIEW_IDS.claude);
     m.resolveWebviewView(view as never);
     await settle();
     const html = tasks.webview.html;
@@ -654,7 +730,7 @@ test('agent CLI blocks: Runs shows a hint when its only commands moved to Tasks'
   const runs = [{ id: 'c1', label: 'x', tool: 'Bash', background: true, status: 'running' as const, startedAt: at, updatedAt: at, calls: [{ cli: 'claude' as const }] }];
   const { m } = monitor({ agent: 'claude', reply: (p) => [{ ...tasksFor(p.sessionId, 0), runs }] });
   try {
-    const view = vs.createWebviewView(RUNS_VIEW_IDS.claude!);
+    const view = vs.createWebviewView(RUNS_VIEW_IDS.claude);
     m.resolveWebviewView(view as never);
     await settle();
     assert.match(view.webview.html, /에이전트 CLI\(claude·codex·grok·agy\)를 띄운 명령은 «작업»에 나와요/);

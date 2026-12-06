@@ -54,6 +54,83 @@ export function clipSummary(s: string): string {
   return clipText(s, SUMMARY_MAX);
 }
 
+/** 가린 자리 */
+export const MASK = '•••';
+// 비밀처럼 보이는 값 — 이름이 말해 주는 플래그·환경 변수·헤더·JSON 키, 로그인 도구의 -p, 그리고 잘 알려진 토큰 모양.
+// 앞쪽 (?<!…)는 낱말 한가운데서 다시 시작하지 않게 해요(긴 '-'·'a.a.' 줄에서 제곱 시간으로 늘어나지 않게)
+const SECRET_KW = '(?:token|secret|password|passwd|pwd|api[-_]?key|apikey|auth|credential|private[-_]?key)';
+const SECRET_FLAG = new RegExp(String.raw`((?<![A-Za-z0-9_-])--?[A-Za-z0-9_-]*${SECRET_KW}[A-Za-z0-9_-]*)(\s*[=:]\s*|\s+)("[^"]*"|'[^']*'|\S+)`, 'gi');
+const SECRET_ENV = /(\b[A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|(?<![A-Za-z])PASS|API_?KEY|APIKEY|AUTH|CREDENTIAL|PRIVATE_?KEY)[A-Za-z0-9_]*\s*=\s*)("[^"]*"|'[^']*'|\S+)/gi;
+/** JSON·객체 키: "password":"…", {\"api_key\": \"…\"}, token: '…' */
+const SECRET_KEY = new RegExp(
+  String.raw`((?<![A-Za-z0-9_\\-])(?:\\?["'])?[A-Za-z0-9_-]*${SECRET_KW}[A-Za-z0-9_-]*(?:\\?["'])?\s*:\s*)(\\"[^"\\]*\\"|"[^"]*"|'[^']*')`,
+  'gi',
+);
+const SECRET_HEADER = /((?:authorization|x-api-key|api-key|cookie)\s*:\s*)("[^"]*"|'[^']*'|[^"'\r\n]+)/gi;
+const SECRET_BEARER = /\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
+const SECRET_SHAPES = /\b(?:sk-[A-Za-z0-9_-]{16,}|sk-ant-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{30,}|hf_[A-Za-z0-9]{30,}|xox[abposr]-[A-Za-z0-9-]{10,}|xapp-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{30,}|AKIA[A-Z0-9]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b/g;
+/** URL 사용자 정보 전체(user:pass@·토큰@) */
+const URL_USERINFO = /((?<![a-z0-9+.-])[a-z][a-z0-9+.-]*:\/\/)[^\s/@?#]+@/gi;
+/** curl -u user:pass, --user=user:pass — 사용자 이름은 남기고 비밀번호만 */
+const USER_PASS = /((?:^|\s)(?:-u|--user)(?:\s+|=))(["']?)([^\s:"']+):([^\s"']+)\2/g;
+/** 로그인하는 도구(docker login·mysql·sshpass·az/oc/cf login …)의 -p값 — 다른 도구의 -p(포트 등)는 건드리지 않아요 */
+const LOGIN_TOOL = /\b(?:login|mysql\w*|mariadb\w*|sshpass)\b/i;
+const LOGIN_P = /((?:^|\s)-p)(\s*)(?!-)("[^"]*"|'[^']*'|\S+)/g;
+/** PowerShell ConvertTo-SecureString "…" -AsPlainText / -String "…" */
+const SECURE_STRING = /(ConvertTo-SecureString\s+(?:-String\s+)?)(?!-)("[^"]*"|'[^']*'|\S+)/gi;
+const PLAIN_TEXT = /(?<=^|[\s(=,])(?!-|ConvertTo-SecureString\b)("[^"]*"|'[^']*'|[^\s"']+)(\s+-AsPlainText\b)/gi;
+const STRING_ARG = /(-String\s+)("[^"]*"|'[^']*'|\S+)/gi;
+/** npm·yarn·pnpm 설정: …:_authToken 값, config set npmAuthToken 값 */
+const CONFIG_SET = new RegExp(String.raw`((?:[\s:]_(?:authToken|password|auth)|\bconfig\s+set\s+\S*${SECRET_KW}\S*)\s+)("[^"]*"|'[^']*'|\S+)`, 'gi');
+/** 가리기 전에 이만큼만 봐요 — 화면에는 LABEL_MAX자만 나가니 잃는 게 없고, 긴 한 줄(base64 덩어리 등)이 이벤트 루프를 붙잡지 않아요 */
+const HEADLINE_SCAN = 1024;
+
+/**
+ * 명령 전문 → 화면에 실을 첫 줄(«실행» 보기 Codex·Antigravity). 빈 줄은 건너뛰고, 비밀처럼 보이는 값은 MASK로 가리고, LABEL_MAX자로 잘라요.
+ * 가리는 건 «흔한 모양»까지만이에요(완벽한 비밀 탐지가 아님) — 그래서 전문이 아니라 첫 줄만, 그리고 로그에는 남기지 않아요.
+ */
+export function commandHeadline(command: string): string | undefined {
+  const line = firstLine(command);
+  if (line === undefined) return undefined;
+  // 공백을 줄인 뒤 앞 HEADLINE_SCAN자만 — 잘린 자리에 걸친 낱말은 (남는 게 있으면) 버려요(값 앞부분만 남지 않게)
+  let head = line.replace(/[\x00-\x1f\x7f\s]+/g, ' ').trim();
+  if (head.length > HEADLINE_SCAN) {
+    head = head.slice(0, HEADLINE_SCAN);
+    const whole = head.replace(/\S+$/, '').trimEnd();
+    head = `${whole.length > 0 ? whole : head} …`;
+  }
+  // 자르기 전에 가려요 — 잘린 자리에서 값의 앞부분만 남지 않게
+  let masked = head
+    .replace(URL_USERINFO, `$1${MASK}@`)
+    .replace(SECRET_HEADER, `$1${MASK}`)
+    .replace(SECRET_BEARER, `$1 ${MASK}`)
+    .replace(USER_PASS, `$1$2$3:${MASK}$2`)
+    .replace(SECRET_KEY, `$1${MASK}`)
+    .replace(SECRET_FLAG, `$1$2${MASK}`)
+    .replace(SECRET_ENV, `$1${MASK}`)
+    .replace(CONFIG_SET, `$1${MASK}`)
+    .replace(SECRET_SHAPES, MASK);
+  if (/ConvertTo-SecureString/i.test(masked)) {
+    masked = masked.replace(SECURE_STRING, `$1${MASK}`).replace(STRING_ARG, `$1${MASK}`);
+  }
+  masked = masked.replace(PLAIN_TEXT, `${MASK}$2`);
+  if (LOGIN_TOOL.test(masked)) masked = masked.replace(LOGIN_P, `$1$2${MASK}`);
+  const out = clipLabel(masked);
+  return out.length > 0 ? out : undefined;
+}
+
+/** 빈 줄을 건너뛴 첫 줄의 앞 HEADLINE_SCAN×4자 — 긴 글을 통째로 쪼개지 않아요(앞 4 KB가 모두 공백인 줄은 빈 줄로 봐요) */
+function firstLine(s: string): string | undefined {
+  for (let i = 0; i < s.length; ) {
+    let j = s.indexOf('\n', i);
+    if (j < 0) j = s.length;
+    const l = s.slice(i, Math.min(j, i + HEADLINE_SCAN * 4));
+    if (/\S/.test(l)) return l;
+    i = j + 1;
+  }
+  return undefined;
+}
+
 export function zeroTokens(): TokenUsage {
   return { input: 0, output: 0, cacheRead: 0, cacheCreation: 0, total: 0 };
 }

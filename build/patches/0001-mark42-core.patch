@@ -445,7 +445,7 @@ index 0000000000..dc93af358f
 + *  Mark42 (Mk42) — lightweight build of Code - OSS for AI coding agents.
 + *  Helpers for the Mark42 extension's views that the extension API cannot do for a view it
 + *  contributes into another extension's container (the Claude Code / Codex side bar):
-+ *  - the «작업» (background tasks) view — and in Claude windows the «실행» (running commands) view
++ *  - the «작업» (background tasks) view — and in Claude and Codex windows the «실행» (running commands) view
 + *    right below it — go above the agent view once per profile (a later rearrangement by the user
 + *    is kept). The agent extension is installed after the first window
 + *    opens, so until then the view sits in Explorer (fallback of an unknown container): it is moved
@@ -479,12 +479,12 @@ index 0000000000..dc93af358f
 +import { IViewsService } from '../../../services/views/common/viewsService.js';
 +
 +/**
-+ * Mark42 확장 package.json의 Mark42 보기(위에서부터 이 순서 — «작업», Claude는 그 아래 «실행»)와 그 보기들이 들어갈
++ * Mark42 확장 package.json의 Mark42 보기(위에서부터 이 순서 — «작업», 그 아래 «실행»)와 그 보기들이 들어갈
 + * 에이전트 컨테이너(뷰 컨테이너 id = `workbench.view.extension.<키>`)
 + */
 +const AGENT_LAYOUTS: readonly { kind: string; views: readonly string[]; container: string; agentViews: readonly string[] }[] = [
 +	{ kind: 'claude', views: ['mark42.tasks.claude', 'mark42.runs.claude'], container: 'workbench.view.extension.claude-sidebar-secondary', agentViews: ['claudeVSCodeSidebarSecondary'] },
-+	{ kind: 'codex', views: ['mark42.tasks.codex'], container: 'workbench.view.extension.codexSecondaryViewContainer', agentViews: ['chatgpt.sidebarSecondaryView'] },
++	{ kind: 'codex', views: ['mark42.tasks.codex', 'mark42.runs.codex'], container: 'workbench.view.extension.codexSecondaryViewContainer', agentViews: ['chatgpt.sidebarSecondaryView'] },
 +];
 +
 +/** 프로필마다 한 번 Mark42 보기를 제자리로(«작업» 맨 위, «실행» 그 아래) — v1 키는 탐색기(대체 컨테이너)에서 세워진 경우가 있어 다시 한 번 해요 */

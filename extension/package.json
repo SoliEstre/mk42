@@ -194,6 +194,13 @@
           "name": "%view.tasks%",
           "visibility": "collapsed",
           "when": "mark42.agentWindow && mark42.agentKind == codex"
+        },
+        {
+          "id": "mark42.runs.codex",
+          "type": "webview",
+          "name": "%view.runs%",
+          "visibility": "collapsed",
+          "when": "mark42.agentWindow && mark42.agentKind == codex"
         }
       ],
       "mark42-antigravity": [
@@ -202,6 +209,12 @@
           "type": "webview",
           "name": "%view.tasks%",
           "visibility": "collapsed",
+          "when": "mark42.agentWindow && mark42.agentKind == antigravity"
+        },
+        {
+          "id": "mark42.runs.antigravity",
+          "type": "webview",
+          "name": "%view.runs%",
           "when": "mark42.agentWindow && mark42.agentKind == antigravity"
         }
       ]

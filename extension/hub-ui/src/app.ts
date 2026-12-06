@@ -53,6 +53,8 @@ import {
   sessionRunning,
   cliBlocks,
   cliBadges,
+  runCommand,
+  runTooltip,
   sortByActivity,
   sortWorkflowAgents,
   taskElapsedMs,
@@ -1637,7 +1639,10 @@ export class HubApp {
     return el('section', { cls: ['task-session', !open && 'collapsed', running > 0 && 'running'] }, head, body);
   }
 
-  /** 에이전트 CLI 블록 한 줄 — 명령 하나, 호출한 CLI마다 뱃지(명령 전문은 데몬이 싣지 않아요) */
+  /**
+   * 에이전트 CLI 블록 한 줄 — 명령 하나, 호출한 CLI마다 뱃지. 명령 전문은 데몬이 싣지 않고, 제목과 다른 명령 첫 줄(가린 것,
+   * Antigravity)이 있으면 확장 «작업» 보기처럼 툴팁과 흐린 한 줄로 보여요
+   */
   #cliRow(r: BackgroundRun): HTMLElement {
     const badges = cliBadges(r.calls).map((b) =>
       el('span', {
@@ -1651,17 +1656,19 @@ export class HubApp {
       'div',
       { cls: 'task-agent-line' },
       this.#statusIcon(r.status),
-      el('span', { cls: 'task-agent-label', attrs: { title: r.label }, text: r.label || r.tool }),
+      el('span', { cls: 'task-agent-label', attrs: { title: runTooltip(r) }, text: r.label || r.tool }),
       ...badges,
       models.length ? el('span', { cls: 'chip sub', attrs: { title: t('tasks.model') }, text: models.join(', ') }) : null,
       r.background ? el('span', { cls: 'chip sub', text: t('tasks.background') }) : null,
       // 끝 시각을 모르는 stale은 걸린 시간도 몰라요(«0초»로 보이지 않게 — 작업 보기와 같이)
       el('span', { cls: 'task-agent-meta' }, r.status === 'stale' && !r.endedAt ? null : this.#elapsed(r)),
     );
+    const cmd = runCommand(r);
+    const command = cmd ? el('div', { cls: 'task-activity muted small', attrs: { title: cmd }, text: cmd }) : null;
     const origin = r.origin
       ? el('div', { cls: 'task-activity muted small', text: t('tasks.startedBy', r.origin.label ?? r.origin.agentId) })
       : null;
-    return el('li', { cls: 'task-agent', attrs: { 'data-status': r.status } }, line, origin);
+    return el('li', { cls: 'task-agent', attrs: { 'data-status': r.status } }, line, command, origin);
   }
 
   #taskWorkflow(w: BackgroundWorkflow): HTMLElement {

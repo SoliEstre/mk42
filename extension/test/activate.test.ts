@@ -218,6 +218,7 @@ test('agent-claude window: hello, openSession via editor.open(programmatic), rep
   const first = await until(() => tasksCalls()[0]);
   assert.deepEqual(first.params, { sessionId: '0b6c4f7e-1111-2222-3333-444455556666', agent: 'claude', include: ['cliRuns'] });
   assert.ok(vs.state.webviewViewProviders.has('mark42.tasks.claude'));
+  assert.ok(vs.state.webviewViewProviders.has('mark42.runs.claude'));
   assert.ok(vs.state.executed.some((e) => e.id === 'setContext' && e.args[0] === 'mark42.agentKind' && e.args[1] === 'claude'));
   const before = tasksCalls().length;
   const sessionsTree = vs.state.treeViews.get('mark42.sessions')!;
@@ -453,6 +454,7 @@ test('agent-antigravity window: trusted role, hello, panel re-asserted (legacy o
   const bound = await until(() => d.notes.find((n) => n.method === 'window.sessionBound'));
   assert.deepEqual(bound.params, { agent: 'antigravity', sessionId: '6f1d2c3b-aaaa-4bbb-8ccc-0123456789ab' });
   assert.ok(vs.state.webviewViewProviders.has('mark42.tasks.antigravity'));
+  assert.ok(vs.state.webviewViewProviders.has('mark42.runs.antigravity'));
   assert.ok(vs.state.executed.some((e) => e.id === 'setContext' && e.args[0] === 'mark42.agentKind' && e.args[1] === 'antigravity'));
   // 대화를 열기 직전에도 다시 맞춰요(이미 거기 있으면 VS Code가 아무것도 안 해요)
   const ids = vs.state.executed.map((e) => e.id);

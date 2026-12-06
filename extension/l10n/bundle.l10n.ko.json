@@ -178,6 +178,8 @@
   "{0} is installed. Reload the window to start it?": "{0}을(를) 설치했어요. 창을 다시 불러와 시작할까요?",
   "No terminal commands in this session yet.": "이 세션에서 실행한 터미널 명령이 아직 없어요.",
   "Commands Claude runs in the terminal appear here with their description and run time.": "Claude가 터미널에서 실행하는 명령이 설명·실행 시간과 함께 여기에 나와요.",
+  "Commands Antigravity runs in the terminal appear here with its summary, the command and run time.": "Antigravity가 터미널에서 실행하는 명령이 요약·명령·실행 시간과 함께 여기에 나와요.",
+  "Commands Codex runs in the terminal appear here with the first line of the command and run time.": "Codex가 터미널에서 실행하는 명령이 명령 첫 줄·실행 시간과 함께 여기에 나와요.",
   "background": "백그라운드",
   "effort {0}": "effort {0}",
   "Waiting for the {0} extension to finish installing…": "{0} 확장 설치가 끝나기를 기다리고 있어요…"

@@ -144,6 +144,15 @@ export function runningRuns(t: SessionTasks | undefined): number {
   return plainRuns(t).filter((r) => r.status === 'running').length;
 }
 
+/**
+ * 명령 첫 줄(Codex·Antigravity — 데몬이 비밀처럼 보이는 값을 가리고 잘라서 줘요). 제목과 같거나 비었으면 없음
+ * (Claude·옛 데몬은 싣지 않아서 늘 없음 — 그 줄을 그리지 않아요)
+ */
+export function runCommand(r: Pick<BackgroundRun, 'label' | 'command'>): string | undefined {
+  const c = typeof r.command === 'string' ? r.command.trim() : '';
+  return c && c !== r.label?.trim() ? c : undefined;
+}
+
 export function runningCliBlocks(t: SessionTasks | undefined): number {
   return cliBlocks(t).filter((r) => r.status === 'running').length;
 }

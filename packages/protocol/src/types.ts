@@ -308,14 +308,23 @@ export interface AgentCliCall {
   effort?: string;
 }
 
-/** 세션이 띄운 터미널 명령 하나(Claude Bash·PowerShell 도구) — 명령 전문은 싣지 않고 모델이 붙인 설명만 */
+/**
+ * 세션이 띄운 터미널 명령 하나 — 명령 전문·출력은 싣지 않아요.
+ * Claude: Bash·PowerShell 도구, 모델이 붙인 설명(description)만. Antigravity: run_command, 붙은 설명(toolSummary) + 명령 첫 줄.
+ * Codex: CommandExecution, 설명이 없어 명령 첫 줄이 제목.
+ */
 export interface BackgroundRun {
-  /** 도구 호출 id(toolu_…) */
+  /** 도구 호출 id(Claude toolu_…, Antigravity 호출 id·단계 번호, Codex 실행 id) */
   id: string;
-  /** 명령에 붙은 설명(description). 없으면 도구 이름 */
+  /** 명령에 붙은 설명(Claude description, Antigravity toolSummary). 없으면 명령 첫 줄(Codex), 그것도 없으면 도구 이름 */
   label: string;
-  /** Bash · PowerShell */
+  /** Bash · PowerShell(Claude) · run_command(Antigravity) · exec(Codex) */
   tool: string;
+  /**
+   * 명령 첫 줄 — 비밀처럼 보이는 값은 가리고(daemon commandHeadline) 잘라요. Codex·Antigravity만(Claude는 싣지 않아요).
+   * label과 같으면 싣지 않아요. 옛 데몬은 없음
+   */
+  command?: string;
   /** 백그라운드 실행(run_in_background 또는 도중에 백그라운드로 넘어감) */
   background: boolean;
   /** 백그라운드 작업 id(끝남 알림과 맞춰요) */
@@ -361,7 +370,7 @@ export interface SessionTasks {
   workflows: BackgroundWorkflow[];
   /** 워크플로우 밖 서브에이전트(Claude Task 도구) / Codex 하위 스레드 */
   subagents: BackgroundAgent[];
-  /** 터미널 명령(Claude만, 실행 중 먼저 — 옛 데몬은 없음) */
+  /** 터미널 명령(실행 중 먼저 — Claude, 2026-12-06부터 Codex·Antigravity도. 옛 데몬은 없음) */
   runs?: BackgroundRun[];
   /** 실행 중인 agent 수(워크플로우 포함 — 터미널 명령은 세지 않아요. 에이전트 CLI 블록도 여기엔 없어요 → cliRunning) */
   running: number;
