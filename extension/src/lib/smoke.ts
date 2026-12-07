@@ -67,6 +67,19 @@ export function gateSend(i: SendGateInput): SendGate {
   return { send: true, sender: 'osKeys' };
 }
 
+/**
+ * 프롬프트 전송과 설정 명령(applySettings, 2026-12-07)을 따로 판단해요. 둘 다 같은 키 전송 조건(mark42.autoSend·sender·스모크·포커스)을
+ * 지키고, 요청만 달라요: 프롬프트 = autoSend, 설정 = applySettings(없으면 옛 데몬 — 옛 규칙대로 autoSend를 따라요).
+ */
+export function gateSendAndSettings(
+  i: Omit<SendGateInput, 'requested'> & { autoSend: boolean; applySettings?: boolean | undefined },
+): { prompt: SendGate; settings: SendGate } {
+  const { autoSend, applySettings, ...rest } = i;
+  const prompt = gateSend({ ...rest, requested: autoSend });
+  const settings = applySettings === undefined ? prompt : gateSend({ ...rest, requested: applySettings });
+  return { prompt, settings };
+}
+
 export const SMOKE_MARKER_PREFIX = 'm42-smoke-';
 
 export function smokePrompt(nonce: string, tr: Translate = sourceText): string {

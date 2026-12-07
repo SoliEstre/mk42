@@ -595,3 +595,96 @@ test('store 사용량: 잔여량 새로고침 단추 — 기다리는 동안 ref
   assert.equal(store.data.refreshing, false);
   store.dispose();
 });
+
+test('resumeSessions: resume.sessions로 보내고 결과를 한 줄로(이미 열림 포함)', async () => {
+  const { store, conn, infos, errors } = makeStore();
+  conn.on('resume.sessions', (p) => {
+    const items = (p as { items: { pinnedId: string }[] }).items;
+    return { started: items.slice(1).map((i) => i.pinnedId), skipped: [{ pinnedId: items[0]!.pinnedId, reason: 'open' }] };
+  });
+  store.start();
+  await flush(20);
+  await store.resumeSessions([
+    { pinnedId: 'p1', prompt: 'default' },
+    { pinnedId: 'p2', prompt: { id: 'sp1' } },
+  ]);
+  const req = conn.requests.find((r) => r.method === 'resume.sessions')!;
+  assert.deepEqual(req.params, {
+    items: [
+      { pinnedId: 'p1', prompt: 'default' },
+      { pinnedId: 'p2', prompt: { id: 'sp1' } },
+    ],
+  });
+  assert.equal(req.timeoutMs, 60_000);
+  assert.equal(infos.at(-1), '1개 세션 재개를 시작했어요 · 1개는 이미 열려 있어 창을 앞으로 가져왔어요');
+  assert.equal(errors.length, 0);
+  assert.equal(conn.count('resume.runNow'), 0);
+
+  await store.resumeSessions([]);
+  assert.equal(conn.count('resume.sessions'), 1, 'nothing to send');
+  assert.equal(infos.at(-1), '재개할 세션이 없어요');
+});
+
+test('resumeSessions: 옛 데몬(METHOD_NOT_FOUND)이면 resume.runNow({pinnedIds})로, 옛 판 안내는 한 번만', async () => {
+  const { store, conn, infos } = makeStore();
+  store.start();
+  await flush(20);
+  await store.resumeSessions([{ pinnedId: 'p1', prompt: { id: 'x' } }]);
+  assert.deepEqual(conn.requests.find((r) => r.method === 'resume.runNow')?.params, { pinnedIds: ['p1'] });
+  assert.equal(infos.at(-1), '1개 세션 재개를 시작했어요 — 데몬이 옛 판이라 고른 프롬프트 대신 부팅 재개 프롬프트로 재개했어요');
+  await store.resumeSessions([{ pinnedId: 'p1', prompt: 'default' }]);
+  assert.equal(infos.at(-1), '1개 세션 재개를 시작했어요');
+});
+
+test('resumeSessions: 다른 실패는 오류로(물러나지 않아요)', async () => {
+  const { store, conn, errors } = makeStore();
+  conn.on('resume.sessions', () => {
+    throw new RpcError(ErrorCode.InternalError, 'boom');
+  });
+  store.start();
+  await flush(20);
+  const restore = silence();
+  try {
+    await store.resumeSessions([{ pinnedId: 'p1', prompt: 'none' }]);
+  } finally {
+    restore();
+  }
+  assert.equal(conn.count('resume.runNow'), 0);
+  assert.equal(errors.length, 1);
+});
+
+test('removePinned → 지운 기록, restorePinned로 그대로 되돌려요', async () => {
+  const { store, conn, pinnedOnServer } = makeStore();
+  store.start();
+  await flush(20);
+  await store.togglePin(FOLDERS[0]!, store.data.sessions.get('f1')![0]!);
+  const id = store.data.pinned[0]!.id;
+  await store.updatePinned(id, { sessionPrompts: [{ id: 'sp1', text: '이어서' }], sessionPromptDefault: 'sp1', group: '일상' });
+  const before = { ...store.data.pinned[0]! };
+  const rec = await store.removePinned(id);
+  assert.deepEqual(rec, before);
+  assert.equal(store.data.pinned.length, 0);
+  assert.equal(pinnedOnServer().length, 0);
+  await store.restorePinned(rec!);
+  assert.deepEqual(conn.requests.filter((r) => r.method === 'pinned.upsert').at(-1)?.params, before, 'same id, order, prompts and settings');
+  assert.deepEqual(store.data.pinned, [before]);
+  assert.equal(pinnedOnServer().length, 1);
+  assert.equal(await store.removePinned('nope'), undefined, 'failure (no such pin on the fake) still resolves');
+});
+
+test('updatePinned: 옛 데몬이 세션 재개 프롬프트를 버리면 한 번 알려요', async () => {
+  const { store, conn, errors } = makeStore();
+  store.start();
+  await flush(20);
+  await store.togglePin(FOLDERS[0]!, store.data.sessions.get('f1')![0]!);
+  const id = store.data.pinned[0]!.id;
+  conn.on('pinned.upsert', (p) => {
+    const { sessionPrompts: _a, sessionPromptDefault: _b, ...rest } = p as PinnedSession;
+    return rest;
+  });
+  await store.updatePinned(id, { sessionPrompts: [{ id: 'sp1', text: '이어서' }] });
+  assert.deepEqual(errors, ['데몬이 옛 판이라 세션 재개 프롬프트를 저장하지 못해요']);
+  assert.equal(store.data.pinned[0]!.sessionPrompts, undefined, 'the daemon answer wins');
+  await store.updatePinned(id, { sessionPrompts: [{ id: 'sp2', text: '다시' }] });
+  assert.equal(errors.length, 1, 'told once');
+});

@@ -17,6 +17,12 @@ import {
   type CodexSettings,
   type Folder,
   type PinnedSession,
+  type PinnedSessionPrompt,
+  PINNED_GROUP_MAX,
+  PINNED_PROMPT_MAX,
+  PINNED_SESSION_PROMPTS_MAX,
+  type ResumeSessionsResult,
+  type ResumeSkipReason,
   type SessionStatus,
   type SessionSummary,
   type SessionTasks,
@@ -441,6 +447,169 @@ export function pinnedGroupNames(list: readonly PinnedSession[]): string[] {
     if (g && !seen.has(g.toLowerCase())) seen.set(g.toLowerCase(), g);
   }
   return [...seen.values()].sort((a, b) => a.localeCompare(b, 'ko'));
+}
+
+/**
+ * 그룹 드롭다운의 «그룹 추가…»로 적은 이름 — 다듬어(제어 문자 빼고, 앞뒤 빈칸, 최대 길이) 있던 그룹과 대소문자만 다르면 그 철자를 다시 써요.
+ * 빈 이름이면 ''(그룹을 만들지 않아요).
+ */
+export function resolveGroupName(input: string, existing: readonly string[]): string {
+  const name = input.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, PINNED_GROUP_MAX).trim();
+  if (!name) return '';
+  return existing.find((g) => g.toLowerCase() === name.toLowerCase()) ?? name;
+}
+
+// ---- 고정 세션 고르기(선택 재개) ----
+
+export type SelectAllState = 'all' | 'some' | 'none';
+
+/** 보이는(찾기로 걸러진) 카드 기준 «모두 선택» 상태 */
+export function selectAllState(shownIds: readonly string[], selected: ReadonlySet<string>): SelectAllState {
+  let n = 0;
+  for (const id of shownIds) if (selected.has(id)) n++;
+  if (n === 0) return 'none';
+  return n === shownIds.length ? 'all' : 'some';
+}
+
+/** 없어진 고정 세션을 고른 목록에서 빼요(그 자리에서 고쳐요). 뺀 게 있으면 true */
+export function pruneSelection(selected: Set<string>, existingIds: Iterable<string>): boolean {
+  const keep = new Set(existingIds);
+  let changed = false;
+  for (const id of [...selected]) {
+    if (!keep.has(id)) {
+      selected.delete(id);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+/** 고른 id를 카드 순서(order 열)대로 */
+export function orderedSelection(selected: ReadonlySet<string>, cardOrder: readonly string[]): string[] {
+  return cardOrder.filter((id) => selected.has(id));
+}
+
+// ---- 세션 재개 프롬프트(고정 세션 카드) ----
+
+/** 저장된 세션 재개 프롬프트(기본 제공 «프롬프트 없음»은 빼고) */
+export function sessionPromptsOf(p: Pick<PinnedSession, 'sessionPrompts'>): PinnedSessionPrompt[] {
+  return Array.isArray(p.sessionPrompts) ? p.sessionPrompts.filter((x) => x && typeof x.id === 'string' && typeof x.text === 'string') : [];
+}
+
+/** 여러 세션을 한꺼번에 재개할 때 쓰는 기본 프롬프트 id — 목록에 없는 id·''·없음은 ''(«프롬프트 없음») */
+export function sessionPromptDefaultOf(p: Pick<PinnedSession, 'sessionPrompts' | 'sessionPromptDefault'>): string {
+  const d = p.sessionPromptDefault;
+  return d && sessionPromptsOf(p).some((x) => x.id === d) ? d : '';
+}
+
+/** 새 세션 재개 프롬프트 id(데몬이 받는 모양 영숫자·_- 1~40자, 같은 카드 안에서 겹치지 않게) */
+export function newSessionPromptId(existing: readonly { id: string }[], now: number = Date.now(), rand: () => number = Math.random): string {
+  const used = new Set(existing.map((x) => x.id));
+  for (;;) {
+    const id = `sp${now.toString(36)}${Math.floor(rand() * 36 ** 4).toString(36).padStart(4, '0')}`.slice(0, 40);
+    if (!used.has(id)) return id;
+    now++;
+  }
+}
+
+export type SessionPromptPatch = Pick<PinnedSession, 'sessionPrompts' | 'sessionPromptDefault'>;
+
+/**
+ * 세션 재개 프롬프트 한 개의 글을 바꿔요(없는 id면 끝에 붙여요 — 막 추가한 칸). 빈 글(빈칸만 포함)이면 지워요(데몬도 빈 프롬프트는 버려요).
+ * 글은 PINNED_PROMPT_MAX에서 잘라요. 개수가 꽉 찼으면 새로 붙이지 않아요.
+ */
+export function setSessionPromptText(p: Pick<PinnedSession, 'sessionPrompts' | 'sessionPromptDefault'>, id: string, text: string): SessionPromptPatch {
+  if (!text.trim()) return removeSessionPrompt(p, id);
+  const value = text.slice(0, PINNED_PROMPT_MAX);
+  const list = sessionPromptsOf(p);
+  const i = list.findIndex((x) => x.id === id);
+  const next = [...list];
+  if (i >= 0) next[i] = { id, text: value };
+  else if (next.length < PINNED_SESSION_PROMPTS_MAX) next.push({ id, text: value });
+  return { sessionPrompts: next, sessionPromptDefault: sessionPromptDefaultOf({ sessionPrompts: next, sessionPromptDefault: p.sessionPromptDefault }) };
+}
+
+/** 세션 재개 프롬프트 한 개를 지워요 — 그게 기본값이었으면 «프롬프트 없음»으로 */
+export function removeSessionPrompt(p: Pick<PinnedSession, 'sessionPrompts' | 'sessionPromptDefault'>, id: string): SessionPromptPatch {
+  const next = sessionPromptsOf(p).filter((x) => x.id !== id);
+  return { sessionPrompts: next, sessionPromptDefault: sessionPromptDefaultOf({ sessionPrompts: next, sessionPromptDefault: p.sessionPromptDefault }) };
+}
+
+/** resume.sessions 결과를 한 줄로(토스트) — 띄우지 못한 게 있으면 error */
+export function resumeSessionsMessage(r: Pick<ResumeSessionsResult, 'started' | 'skipped'>): { text: string; kind: 'info' | 'error' } {
+  const started = Array.isArray(r.started) ? r.started.length : 0;
+  const skipped = Array.isArray(r.skipped) ? r.skipped : [];
+  const count = (reason: ResumeSkipReason) => skipped.filter((s) => s.reason === reason).length;
+  const open = count('open');
+  // 앞으로 가져올 Mark42 창이 없는 것(터미널 CLI 등)·지금 다른 재개가 띄우는 중인 것은 «창을 앞으로 가져왔어요»라고 하지 않아요
+  const elsewhere = count('elsewhere');
+  const resuming = count('resuming');
+  const missing = count('missing');
+  const failed = count('failed');
+  const total = started + open + elsewhere + resuming + missing + failed;
+  if (total === 1) {
+    if (open) return { text: t('info.resumeAlreadyOpen'), kind: 'info' };
+    if (elsewhere) return { text: t('info.resumeElsewhere'), kind: 'info' };
+    if (resuming) return { text: t('info.resumeResuming'), kind: 'info' };
+  }
+  const parts: string[] = [];
+  if (started) parts.push(t('info.resumeStarted', started));
+  if (open) parts.push(t('info.resumeSkippedOpen', open));
+  if (elsewhere) parts.push(t('info.resumeSkippedElsewhere', elsewhere));
+  if (resuming) parts.push(t('info.resumeSkippedResuming', resuming));
+  if (missing) parts.push(t('info.resumeSkippedMissing', missing));
+  if (failed) {
+    const detail = skipped.find((s) => s.reason === 'failed' && s.detail)?.detail;
+    parts.push(detail ? `${t('info.resumeSkippedFailed', failed)} (${detail})` : t('info.resumeSkippedFailed', failed));
+  }
+  if (parts.length === 0) return { text: t('info.nothingToResume'), kind: 'info' };
+  return { text: parts.join(' · '), kind: failed ? 'error' : 'info' };
+}
+
+// ---- Codex 모델·추론 강도 고르기 ----
+
+/** Codex 추론 강도 기본 목록(Codex CLI가 받는 값) — 세션·고정 세션에서 본 값이 더해져요 */
+export const CODEX_EFFORTS: readonly string[] = ['minimal', 'low', 'medium', 'high', 'xhigh'];
+
+/**
+ * 재개 때 Codex에 실제로 적용되는 추론 강도(확장 agentPlan의 CODEX_EFFORTS와 같아요 — 'ultra'는 확인 창이 떠서 빼요).
+ * 그 밖의 값은 저장은 되지만 적용되지 않아서 카드에 경고로 보여요(2026-12-07 검토). 모델마다 받는 값은 확장이 Codex 모델 목록으로 한 번 더 걸러요.
+ */
+export const CODEX_APPLIED_EFFORTS: ReadonlySet<string> = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+
+export function codexEffortApplied(v: string): boolean {
+  return CODEX_APPLIED_EFFORTS.has(v.trim().toLowerCase());
+}
+
+export interface CodexChoices {
+  models: string[];
+  efforts: string[];
+}
+
+/** Codex 칸 ▾ 목록: 모델 = 색인된 Codex 세션의 모델 ∪ 고정 세션 값(이름순), 추론 강도 = 기본 목록 ∪ 본 값(기본 목록 순서 먼저) */
+export function codexChoices(sessions: Iterable<Pick<SessionSummary, 'agent' | 'model' | 'effort'>>, pins: readonly Pick<PinnedSession, 'agent' | 'settings'>[]): CodexChoices {
+  const models = new Map<string, string>();
+  const efforts = new Map<string, string>(CODEX_EFFORTS.map((e) => [e, e]));
+  const add = (m: Map<string, string>, v: unknown) => {
+    if (typeof v !== 'string') return;
+    const s = v.trim();
+    if (s && !m.has(s.toLowerCase())) m.set(s.toLowerCase(), s);
+  };
+  for (const s of sessions) {
+    if (s.agent !== 'codex') continue;
+    add(models, s.model);
+    add(efforts, s.effort);
+  }
+  for (const p of pins) {
+    if (p.agent !== 'codex') continue;
+    const st = p.settings as CodexSettings;
+    add(models, st.model);
+    add(efforts, st.reasoningEffort);
+  }
+  const base = new Set(CODEX_EFFORTS);
+  // ▾ 목록에는 적용되는 값만(세션에서 본 'ultra' 같은 값은 골라도 적용되지 않아요)
+  const extra = [...efforts.values()].filter((e) => !base.has(e) && codexEffortApplied(e)).sort((a, b) => a.localeCompare(b));
+  return { models: [...models.values()].sort((a, b) => a.localeCompare(b)), efforts: [...CODEX_EFFORTS, ...extra] };
 }
 
 export interface WindowCount {

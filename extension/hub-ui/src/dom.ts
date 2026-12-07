@@ -77,3 +77,68 @@ export function confirmButton(label: string, confirmLabel: string, onConfirm: ()
   });
   return b;
 }
+
+/**
+ * 목록을 통째로 다시 그려도 그 칸 본문(.pane-body)의 스크롤 자리를 지켜요 — 지우는 순간 내용이 비어 맨 위로 가고, 다시 그린 뒤
+ * focus({preventScroll})로는 돌아오지 않아요(2026-12-07 검토: 카드의 체크·↑↓를 누르면 목록이 맨 위로 튀었어요).
+ */
+export function keepScroll(inner: Element, render: () => void): void {
+  const box = inner.closest('.pane-body');
+  if (!box) {
+    render();
+    return;
+  }
+  const top = box.scrollTop;
+  const left = box.scrollLeft;
+  render();
+  if (box.scrollTop !== top) box.scrollTop = top;
+  if (box.scrollLeft !== left) box.scrollLeft = left;
+}
+
+/** 닫힌 <select>에서 고른 값을 옮기는 키(Windows Chromium은 이 키마다 change를 바로 내요) */
+const SELECT_MOVE_KEYS = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown']);
+
+/**
+ * <select>에서 고르면 하는 일(onPick) — 마우스·펼친 목록에서 고르면 바로, 닫힌 채 화살표·글자 키로 옮길 때는 Enter나 초점이 떠날 때 한 번만
+ * (2026-12-07 검토: 키마다 저장·자리 바꾸기가 일어나 키보드로는 첫 항목만 고를 수 있었어요). Esc는 옮기기 전 값으로 되돌려요.
+ * reset이 있으면 고른 뒤 그 값으로 되돌려요(«▾»·«⇄ 자리 바꾸기»처럼 고르기만 하는 목록).
+ */
+export function wireSelectPick(sel: HTMLSelectElement, onPick: (value: string, option: HTMLOptionElement | undefined) => void, reset?: string): void {
+  let keyed = false;
+  let before = sel.value;
+  const commit = () => {
+    keyed = false;
+    const option = sel.selectedOptions[0];
+    const value = sel.value;
+    if (reset !== undefined) sel.value = reset;
+    onPick(value, option);
+  };
+  sel.addEventListener('keydown', (e) => {
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
+    if (e.key === 'Enter') {
+      if (!keyed) return;
+      e.preventDefault();
+      commit();
+      return;
+    }
+    if (e.key === 'Escape') {
+      if (!keyed) return;
+      e.preventDefault();
+      e.stopPropagation();
+      keyed = false;
+      sel.value = before;
+      return;
+    }
+    if (SELECT_MOVE_KEYS.has(e.key) || (e.key.length === 1 && e.key !== ' ')) {
+      if (!keyed) before = sel.value;
+      keyed = true;
+    }
+  });
+  sel.addEventListener('change', () => {
+    if (!keyed) commit();
+  });
+  sel.addEventListener('blur', () => {
+    if (keyed && sel.value !== before) commit();
+    else keyed = false;
+  });
+}

@@ -155,10 +155,27 @@ export interface PinnedSession {
   order: number;
   /** 통합 창에서 묶어 보는 사용자 그룹 이름(없으면 그룹 없음) */
   group?: string;
+  /**
+   * 세션 재개 프롬프트 목록(2026-12-07) — 통합 창 «이 메시지로 재개»·선택 재개용. resumePrompt·autoSend·enabled는 부팅 재개 세트예요.
+   * 기본 제공 «프롬프트 없음»은 저장하지 않아요. 옛 데몬은 이 필드를 버려요(pinned.upsert 응답에 없음)
+   */
+  sessionPrompts?: PinnedSessionPrompt[];
+  /** 여러 세션을 한꺼번에 재개할 때(«지금 재개»·«선택 세션 재개» 등) 쓸 sessionPrompts의 id. 없거나 ''면 «프롬프트 없음» */
+  sessionPromptDefault?: string;
+}
+
+export interface PinnedSessionPrompt {
+  /** 통합 창이 만드는 id(영숫자·_- 1~40자) */
+  id: string;
+  text: string;
 }
 
 /** 고정 세션 그룹 이름 최대 길이 */
 export const PINNED_GROUP_MAX = 60;
+/** 고정 세션 하나의 세션 재개 프롬프트 최대 개수 */
+export const PINNED_SESSION_PROMPTS_MAX = 20;
+/** 재개 프롬프트(부팅·세션) 한 개 최대 길이 */
+export const PINNED_PROMPT_MAX = 8000;
 
 /** 기본 재개 프롬프트(UI 언어별). 판(edition)이 다른 문장을 쓰면 데몬이 pinned.defaults로 알려 줘요 */
 export const DEFAULT_RESUME_PROMPTS: Readonly<Record<'en' | 'ko', string>> = {

@@ -1,28 +1,23 @@
 // hub UI 화면. 상태는 HubStore가 들고, 여기서는 그리기와 입력 연결만 해요.
 import type {
   AgentKind,
-  AntigravitySettings,
   BackgroundAgent,
   BackgroundRun,
   BackgroundWorkflow,
-  ClaudeSettings,
-  CodexSettings,
   Folder,
-  PinnedSession,
   SessionSummary,
   SessionTasks,
   TokenUsage,
 } from '@mark42/protocol';
-import { AGENT_ROLES, assertNever, modelEffortText, parseCloneUrl, PINNED_GROUP_MAX } from '@mark42/protocol';
+import { layoutTabs, modelEffortText, parseCloneUrl, type HubSharedPrefs } from '@mark42/protocol';
 import { ANCHOR_TTL_MS, anchorElement, Bubble, type Anchor } from './bubble.ts';
-import { clear, confirmButton, el } from './dom.ts';
+import { clear, confirmButton, el, keepScroll } from './dom.ts';
 import { canPickFolder, isAbsoluteWinPath, looksLikeRepoAddress, pickFolder, pushRecentFolder } from './host-bridge.ts';
 import type { HubUiCommand } from './host-messages.ts';
 import { t, t as tr } from './i18n.ts';
 import {
   AGENT_LABEL,
   AGENT_ORDER,
-  CLAUDE_EFFORTS,
   HUB_TABS,
   adjacentTab,
   buildSessionTree,
@@ -37,12 +32,9 @@ import {
   formatRelativeTime,
   formatTokens,
   groupByAgent,
-  groupPinned,
   type HubTab,
-  isClaudeEffort,
   isOpen,
   newSessionButtons,
-  isPinnedGroupBy,
   liveStartMs,
   type OpenState,
   parseHubTab,
@@ -66,12 +58,7 @@ import {
   tokenTooltip,
   workflowKey,
   workflowName,
-  PINNED_GROUP_BY,
-  pinnedGroupByLabel,
-  pinnedGroupNames,
-  pinnedMatches,
   type PinnedGroupBy,
-  type PinnedView,
   sessionKey,
   sessionTitle,
   statusView,
@@ -80,6 +67,27 @@ import {
   type SessionNode,
   type WindowCount,
 } from './model.ts';
+import {
+  activeLayout,
+  createPreset,
+  deletePreset,
+  EMPTY_HUB_PREFS,
+  hasPane,
+  newPresetId,
+  pane,
+  paneCount,
+  renamePreset,
+  selectPreset,
+  setActiveLayout,
+  dropPane,
+  layoutStructureKey,
+  movePaneStep,
+  togglePane,
+  type DropZone,
+  type Naming,
+} from './layout.ts';
+import { parsePinnedPrefs, PinnedPanel, type PinnedPrefs, type ToastAction } from './pinnedView.ts';
+import { PresetBar, SplitView } from './splitView.ts';
 import type { ChangeKind, HubStore } from './store.ts';
 import { formatBytes, updateView } from './update.ts';
 import { parseUsageAgentFilter, parseUsageMetric, parseUsagePeriod, parseUsageTable, type UsageAgentFilter, type UsageMetric, type UsagePeriod, type UsageTable } from './usage.ts';
@@ -92,8 +100,12 @@ export interface UiPrefs {
   showAll: string[];
   /** «폴더 등록» 칸 드롭다운: 최근 등록한 폴더·클론 위치(최근 것부터) */
   recentFolders?: string[];
-  /** 보고 있던 탭 */
+  /** 보고 있던 탭(분할 보기면 마지막으로 누른 칸) */
   tab?: HubTab;
+  /** 프리셋을 쓰는 중에 분할에 없는 탭을 눌러 그 탭 하나만 보고 있으면 true — 분할은 기억해 두고, 고정한 탭·프리셋을 누르면 돌아와요 */
+  single?: boolean;
+  /** 분할 보기 프리셋의 이 창 사본(옛 데몬이면 여기가 저장소, 새 데몬이면 시작 화면용 마지막 것) */
+  hubShared?: unknown;
   /** 고정 세션 검색·묶어 보기·접은 묶음 */
   pinnedQuery?: string;
   pinnedGroupBy?: PinnedGroupBy;
@@ -130,9 +142,22 @@ export class HubApp {
   #showAll = new Set<string>();
   #recentFolders: string[] = [];
   #tab: HubTab = 'pinned';
-  #pinnedQuery = '';
-  #pinnedGroupBy: PinnedGroupBy = 'none';
-  #collapsedPinnedGroups = new Set<string>();
+  /** 분할 보기 대신 #tab 하나만 보는 중(UiPrefs.single) */
+  #single = false;
+  /** UiPrefs.hubShared — store가 읽고 써요(setHubPrefsFallback) */
+  #localShared: unknown;
+  #hubEl!: HTMLElement;
+  #splitView!: SplitView;
+  #presetBar!: PresetBar;
+  #tabPins = new Map<HubTab, HTMLButtonElement>();
+  /** 탭 목록(role=tablist) */
+  #tabbar!: HTMLElement;
+  /** 지금 보이는 탭(분할이면 여러 개) — 새로 보이게 된 탭만 다시 읽으려고 */
+  #shown = new Set<HubTab>();
+  #mounted = false;
+  /** 고정 세션 탭(pinnedView.ts) — 그리기는 거기서, 여기서는 탭·저장 연결만 */
+  #pinnedPrefs: PinnedPrefs;
+  #pinnedPanel!: PinnedPanel;
   #taskOpen: OpenState = { open: new Set(), closed: new Set() };
   /** 펼쳐 둔 결과 요약(agent id) — 다시 그려도 열린 채로. 저장하지는 않아요 */
   #openSummaries = new Set<string>();
@@ -142,9 +167,6 @@ export class HubApp {
   #folderTabCount!: HTMLElement;
   #tasksTabCount!: HTMLElement;
   #tasksList!: HTMLElement;
-  #pinnedFilter!: HTMLInputElement;
-  #pinnedFilterCount!: HTMLElement;
-  #pinnedGroupNames!: HTMLDataListElement;
   #connEl!: HTMLElement;
   #connText!: HTMLElement;
   #connDetail!: HTMLElement;
@@ -152,10 +174,6 @@ export class HubApp {
   #toastEl!: HTMLElement;
   #searchInput!: HTMLInputElement;
   #searchCount!: HTMLElement;
-  #pinnedList!: HTMLElement;
-  #pinnedCount!: HTMLElement;
-  #autostartInput!: HTMLInputElement;
-  #autostartLabel!: HTMLElement;
   /** 머리 줄 오른쪽 «Mk42 업데이트»(update.ts) */
   #updateEl!: HTMLElement;
   #updatePill!: HTMLElement;
@@ -168,8 +186,8 @@ export class HubApp {
   #updateAutoDownload!: HTMLInputElement;
   #updateAutoInstall!: HTMLInputElement;
   #folderList!: HTMLElement;
-  #pinnedDirty = false;
   #toastTimer: ReturnType<typeof setTimeout> | undefined;
+  #toastMs = 3500;
   /** 방금 사용자가 누른 곳 — 그 뒤 온 메시지(창 열기 결과 등)를 그 옆 말풍선으로 */
   #anchor: Anchor | undefined;
   #bubble = new Bubble();
@@ -197,9 +215,16 @@ export class HubApp {
     this.#showAll = new Set(strArr(p.showAll));
     this.#recentFolders = strArr(p.recentFolders).slice(0, 10);
     this.#tab = parseHubTab(p.tab);
-    this.#pinnedQuery = typeof p.pinnedQuery === 'string' ? p.pinnedQuery : '';
-    this.#pinnedGroupBy = isPinnedGroupBy(p.pinnedGroupBy) ? p.pinnedGroupBy : 'none';
-    this.#collapsedPinnedGroups = new Set(strArr(p.collapsedPinnedGroups));
+    this.#single = p.single === true;
+    this.#localShared = p.hubShared;
+    store.setHubPrefsFallback({
+      load: () => this.#localShared,
+      save: (prefs) => {
+        this.#localShared = prefs;
+        this.#savePrefs();
+      },
+    });
+    this.#pinnedPrefs = parsePinnedPrefs(p.pinnedQuery, p.pinnedGroupBy, p.collapsedPinnedGroups);
     this.#taskOpen = parseOpenState(p.openTasks, p.closedTasks);
     this.#usagePrefs = {
       period: parseUsagePeriod(p.usagePeriod),
@@ -226,12 +251,13 @@ export class HubApp {
     this.#renderFolders();
     this.#renderTasks();
     this.#usageView.render();
-    this.#store.setUsageVisible(this.#tab === 'usage');
+    this.#mounted = true;
+    this.#applyView();
     // 상대 시간 갱신(업데이트의 «마지막 확인»도, 사용량 탭의 «리셋까지»도)
     this.#clock = setInterval(() => {
       this.#renderFolders();
       this.#renderUpdate();
-      if (this.#tab === 'usage') this.#renderUsage();
+      if (this.#shown.has('usage')) this.#renderUsage();
     }, 60_000);
   }
 
@@ -241,21 +267,50 @@ export class HubApp {
     this.#taskClock = undefined;
   }
 
-  toast(message: string, kind: 'error' | 'info' = 'info'): void {
+  /** action이 있으면(예: 고정 해제 «되돌리기») 말풍선(누를 수 없어요) 대신 위쪽 알림에 단추와 함께, 조금 더 오래 띄워요 */
+  toast(message: string, kind: 'error' | 'info' = 'info', action?: ToastAction): void {
     // 방금 누른 단추가 있으면 그 옆 말풍선으로(스크롤해도 따라가요), 아니면 위쪽 알림(화면에 고정)
     const a = this.#anchor;
-    if (a && Date.now() - a.at <= ANCHOR_TTL_MS) {
+    if (!action && a && Date.now() - a.at <= ANCHOR_TTL_MS) {
       this.#toastEl.hidden = true;
       this.#bubble.show(a, message, kind);
       return;
     }
     if (this.#toastTimer) clearTimeout(this.#toastTimer);
-    this.#toastEl.textContent = message;
+    clear(this.#toastEl);
+    // 단추가 있는 알림(«되돌리기»)·안내는 status, 단추 없는 오류만 alert(alert 안의 단추는 읽어 주기만 하고 누를 거리로 알려 주지 않아요)
+    this.#toastEl.setAttribute('role', kind === 'error' && !action ? 'alert' : 'status');
+    this.#toastEl.append(el('span', { cls: 'toast-text', text: message }));
+    if (action) {
+      this.#toastEl.append(
+        el('button', {
+          cls: 'btn small toast-action',
+          attrs: { type: 'button' },
+          text: action.label,
+          on: {
+            click: () => {
+              if (this.#toastTimer) clearTimeout(this.#toastTimer);
+              this.#toastEl.hidden = true;
+              action.run();
+            },
+          },
+        }),
+      );
+    }
     this.#toastEl.dataset.kind = kind;
     this.#toastEl.hidden = false;
+    this.#toastMs = kind === 'error' || action ? 8000 : 3500;
+    this.#armToast();
+  }
+
+  /** 알림을 숨길 시간을 다시 재요 — 포인터를 올려 두거나 초점이 알림 안에 있으면 멈춰요(«되돌리기»를 누르러 가는 동안 사라지지 않게) */
+  #armToast(): void {
+    if (this.#toastTimer) clearTimeout(this.#toastTimer);
+    this.#toastTimer = undefined;
+    if (this.#toastEl.hidden || this.#toastEl.matches(':hover') || this.#toastEl.contains(document.activeElement)) return;
     this.#toastTimer = setTimeout(() => {
       this.#toastEl.hidden = true;
-    }, kind === 'error' ? 8000 : 3500);
+    }, this.#toastMs);
   }
 
   /** 누른 곳 기록 + 누르고 있는 동안 다시 그리기 미루기 */
@@ -263,6 +318,8 @@ export class HubApp {
     document.addEventListener(
       'pointerdown',
       (e) => {
+        // 칸막이 끌기는 목록 그리기와 상관없어요 — 오래 끌어도 목록이 멈추지 않게 빼요
+        if (e.target instanceof Element && e.target.closest('.splitter')) return;
         const target = anchorElement(e.target);
         // 단추·링크를 누를 때만 말풍선 자리로 — 입력칸·빈 곳을 누른 뒤 온 다른 메시지는 위쪽 알림으로
         if (target) {
@@ -338,9 +395,11 @@ export class HubApp {
         showAll: [...this.#showAll],
         recentFolders: this.#recentFolders,
         tab: this.#tab,
-        pinnedQuery: this.#pinnedQuery,
-        pinnedGroupBy: this.#pinnedGroupBy,
-        collapsedPinnedGroups: [...this.#collapsedPinnedGroups],
+        single: this.#single,
+        hubShared: this.#localShared,
+        pinnedQuery: this.#pinnedPrefs.query,
+        pinnedGroupBy: this.#pinnedPrefs.groupBy,
+        collapsedPinnedGroups: [...this.#pinnedPrefs.collapsed],
         openTasks: [...this.#taskOpen.open],
         closedTasks: [...this.#taskOpen.closed],
         usagePeriod: this.#usagePrefs.period,
@@ -363,6 +422,7 @@ export class HubApp {
       if (!this.#store.data.loaded.has('tasks')) this.#renderTasks();
     }
     if (kinds.has('autostart')) this.#renderAutostart();
+    if (kinds.has('hubPrefs')) this.#applyView();
     // 데이터가 바뀌어 다시 그리는 건 다음 차례에 — 입력칸의 변경 저장(change)은 초점이 옮겨 가는 도중에 와서, 바로 그리면 옮겨 갈
     // 입력칸(클릭·Tab·터치)이 새 요소로 바뀌어 초점이 풀려요(2026-11-02). 다음 차례면 초점이 이미 내려앉아 있어 그 칸을 지켜요.
     if (kinds.has('pinned') || kinds.has('sessions') || kinds.has('folders')) this.#heldRenders.add('pinned');
@@ -408,7 +468,16 @@ export class HubApp {
         )
       : null;
 
-    this.#toastEl = el('div', { cls: 'toast', attrs: { role: 'alert', hidden: true } });
+    this.#toastEl = el('div', {
+      cls: 'toast',
+      attrs: { role: 'status', hidden: true },
+      on: {
+        pointerenter: () => this.#armToast(),
+        pointerleave: () => setTimeout(() => this.#armToast(), 0),
+        focusin: () => this.#armToast(),
+        focusout: () => setTimeout(() => this.#armToast(), 0),
+      },
+    });
 
     this.#searchInput = el('input', {
       cls: 'search',
@@ -436,96 +505,33 @@ export class HubApp {
     });
     this.#searchCount = el('span', { cls: 'search-count muted' });
 
-    this.#autostartInput = el('input', {
-      attrs: { type: 'checkbox', disabled: true },
-      on: { change: () => void this.#store.setAutostart(this.#autostartInput.checked) },
-    });
-    this.#autostartLabel = el('span', { text: t('pinned.autostart') });
-    this.#pinnedCount = el('span', { cls: 'count muted' });
-    this.#pinnedList = el('ol', {
-      cls: 'pinned-list',
-      on: {
-        focusout: (ev) => {
-          // 편집이 끝나면(포커스가 목록 밖으로 나가면) 미뤄 둔 다시 그리기를 해요.
-          const next = ev.relatedTarget;
-          if (next instanceof Node && this.#pinnedList.contains(next)) return;
-          setTimeout(() => {
-            if (this.#pinnedDirty && !this.#pinnedList.contains(document.activeElement)) this.#renderPinned();
-          }, 0);
-        },
-      },
-    });
-
     this.#folderList = el('div', { cls: 'folder-list' });
 
-    // 고정 세션 탭의 검색·묶어 보기
-    this.#pinnedFilter = el('input', {
-      cls: 'search',
-      attrs: {
-        type: 'search',
-        placeholder: t('pinned.searchPlaceholder'),
-        'aria-label': t('pinned.searchLabel'),
-        value: this.#pinnedQuery,
-      },
-      on: {
-        input: () => {
-          this.#pinnedQuery = this.#pinnedFilter.value;
-          this.#savePrefs();
-          this.#renderPinned();
-        },
-        keydown: (ev) => {
-          if (ev.key === 'Escape' && this.#pinnedFilter.value) {
-            this.#pinnedFilter.value = '';
-            this.#pinnedQuery = '';
-            this.#savePrefs();
-            this.#renderPinned();
-          }
-        },
-      },
-    });
-    this.#pinnedFilterCount = el('span', { cls: 'search-count muted' });
-    const groupBy = el(
-      'select',
-      {
-        attrs: { 'aria-label': t('pinned.groupBy'), title: t('pinned.groupBy'), value: this.#pinnedGroupBy },
-        on: {
-          change: () => {
-            if (isPinnedGroupBy(groupBy.value)) this.#pinnedGroupBy = groupBy.value;
-            this.#savePrefs();
-            this.#renderPinned();
-          },
-        },
-      },
-      ...PINNED_GROUP_BY.map((g) => el('option', { attrs: { value: g }, text: pinnedGroupByLabel(g) })),
-    );
-    this.#pinnedGroupNames = el('datalist', { attrs: { id: 'm42-pinned-groups' } });
     this.#folderTabCount = el('span', { cls: 'count muted' });
 
-    const pinnedPanel = el(
-      'section',
-      { cls: 'section pinned-section', attrs: { role: 'tabpanel', id: 'tab-pinned', 'aria-labelledby': 'tabbtn-pinned' } },
-      el(
-        'div',
-        { cls: 'section-head' },
-        el('div', { cls: 'searchbar inline' }, this.#pinnedFilter, this.#pinnedFilterCount),
-        el('label', { cls: 'check' }, `${t('pinned.groupBy')} `, groupBy),
-        el('label', { cls: 'check' }, this.#autostartInput, this.#autostartLabel),
-        el('button', {
-          cls: 'btn',
-          attrs: { type: 'button', title: t('pinned.resumeAllTitle') },
-          text: t('pinned.resumeAll'),
-          on: { click: () => void this.#store.runNow() },
-        }),
-      ),
-      this.#pinnedGroupNames,
-      this.#pinnedList,
-    );
+    this.#pinnedPanel = new PinnedPanel({
+      store: this.#store,
+      prefs: this.#pinnedPrefs,
+      onPrefs: (p) => {
+        this.#pinnedPrefs = p;
+        this.#savePrefs();
+      },
+      toast: (m, kind, action) => this.toast(m, kind, action),
+      holdRender: () => this.#holdRender('pinned'),
+      loadingText: () => this.#loadingText(),
+      statusBadge: (s) => this.#statusBadge(s),
+    });
+    const pinnedPanel = this.#pinnedPanel.element;
     const foldersPanel = el(
       'section',
       { cls: 'section folders-section', attrs: { role: 'tabpanel', id: 'tab-folders', 'aria-labelledby': 'tabbtn-folders' } },
-      el('div', { cls: 'searchbar' }, this.#searchInput, this.#searchCount),
-      el('div', { cls: 'section-head' }, this.#buildAddFolder()),
-      this.#folderList,
+      el(
+        'div',
+        { cls: 'pane-toolbar' },
+        el('div', { cls: 'searchbar' }, this.#searchInput, this.#searchCount),
+        el('div', { cls: 'section-head' }, this.#buildAddFolder()),
+      ),
+      el('div', { cls: 'pane-body' }, this.#folderList),
     );
     this.#tasksTabCount = el('span', { cls: 'count tab-running' });
     this.#tasksList = el('div', { cls: 'task-list' });
@@ -545,16 +551,20 @@ export class HubApp {
       { cls: 'section tasks-section', attrs: { role: 'tabpanel', id: 'tab-tasks', 'aria-labelledby': 'tabbtn-tasks' } },
       el(
         'div',
-        { cls: 'section-head' },
-        el('span', { cls: 'muted small tasks-hint', text: t('tasks.hint') }),
-        el('button', {
-          cls: 'btn small',
-          attrs: { type: 'button', title: t('tasks.refreshTitle') },
-          text: t('tasks.refresh'),
-          on: { click: () => void this.#store.refreshTasks() },
-        }),
+        { cls: 'pane-toolbar' },
+        el(
+          'div',
+          { cls: 'section-head' },
+          el('span', { cls: 'muted small tasks-hint', text: t('tasks.hint') }),
+          el('button', {
+            cls: 'btn small',
+            attrs: { type: 'button', title: t('tasks.refreshTitle') },
+            text: t('tasks.refresh'),
+            on: { click: () => void this.#store.refreshTasks() },
+          }),
+        ),
       ),
-      this.#tasksList,
+      el('div', { cls: 'pane-body' }, this.#tasksList),
     );
     const usagePanel = el('section', {
       cls: 'section usage-section-panel',
@@ -574,13 +584,32 @@ export class HubApp {
         {
           cls: 'tab',
           attrs: { type: 'button', role: 'tab', id: `tabbtn-${tab}`, 'aria-controls': `tab-${tab}` },
-          on: { click: () => this.#selectTab(tab) },
+          on: {
+            click: () => this.#selectTab(tab),
+            // 탭 단추를 아래 영역으로 끌면 그 자리에 분할로 넣어요(조금 움직여야 시작 — 그냥 누르기는 탭 고르기)
+            pointerdown: (e) => this.#splitView.beginDrag(tab, e, b),
+          },
         },
         label,
         ' ',
         count,
       );
+      // 분할 보기에 두기 — 탭 단추 안 오른쪽에 보이는 따로 누르는 단추. 탭 목록(role=tablist)에는 탭만 둘 수 있어서 단추는 목록 밖
+      // 묶음에 두고 CSS 앵커로 그 탭 오른쪽 안에 겹쳐 보여요(단추 안에 단추는 못 넣어요). 앵커 이름은 CSSOM으로(엄격한 CSP에서도 돼요)
+      const anchor = `--m42-tab-${tab}`;
+      b.style.setProperty('anchor-name', anchor);
+      const pin = el(
+        'button',
+        {
+          cls: 'tab-pin',
+          attrs: { type: 'button', 'aria-pressed': 'false', 'aria-label': t('tabs.splitAria', label), title: t('tabs.splitOn'), 'data-tab': tab },
+          on: { click: () => this.#togglePin(tab) },
+        },
+        el('span', { cls: 'split-icon', attrs: { 'aria-hidden': 'true' } }),
+      );
+      pin.style.setProperty('position-anchor', anchor);
       this.#tabButtons.set(tab, b);
+      this.#tabPins.set(tab, pin);
       return b;
     };
     const tabbar = el(
@@ -590,6 +619,7 @@ export class HubApp {
         attrs: { role: 'tablist', 'aria-label': t('tabs.label') },
         on: {
           keydown: (ev) => {
+            if (!(ev.target instanceof HTMLElement) || !ev.target.matches('[role="tab"]')) return;
             const next =
               ev.key === 'ArrowRight'
                 ? adjacentTab(this.#tab, 1)
@@ -607,14 +637,33 @@ export class HubApp {
           },
         },
       },
-      tabButton('pinned', t('tabs.pinned'), this.#pinnedCount),
+      tabButton('pinned', t('tabs.pinned'), this.#pinnedPanel.countEl),
       tabButton('folders', t('tabs.folders'), this.#folderTabCount),
       tabButton('tasks', t('tabs.tasks'), this.#tasksTabCount),
       tabButton('usage', t('tabs.usage'), el('span', { cls: 'count muted' })),
     );
-    this.#applyTab();
+    this.#tabbar = tabbar;
+    const tabPins = el('div', { cls: 'tab-pins', attrs: { role: 'group', 'aria-label': t('tabs.splitGroup') } }, ...this.#tabPins.values());
+    const tabstrip = el('div', { cls: 'tabstrip' }, tabbar, tabPins);
+    this.#splitView = new SplitView({
+      panels: this.#tabPanels,
+      label: (tab) => this.#tabLabel(tab),
+      onPaneFocus: (tab) => this.#focusPane(tab),
+      onClose: (tab) => this.#closePane(tab),
+      onDrop: (dragged, target, zone) => this.#dropPane(dragged, target, zone),
+      onMoveStep: (tab, step) => this.#editLayout((l) => movePaneStep(l, tab, step)),
+      onResize: (layout, delayMs) => this.#editLayout(() => layout, delayMs),
+      onDragging: (d) => this.#store.holdHubPrefs(d),
+    });
+    this.#presetBar = new PresetBar({
+      naming: this.#naming,
+      onSelect: (id) => this.#selectPreset(id),
+      onNew: () => this.#newPreset(),
+      onRename: (id, name) => this.#setShared(renamePreset(this.#shared(), id, name, this.#naming)),
+      onDelete: (id) => this.#setShared(deletePreset(this.#shared(), id)),
+    });
 
-    return el(
+    this.#hubEl = el(
       'div',
       { cls: 'hub' },
       el(
@@ -626,12 +675,11 @@ export class HubApp {
         toolbar,
       ),
       this.#toastEl,
-      tabbar,
-      pinnedPanel,
-      foldersPanel,
-      tasksPanel,
-      usagePanel,
+      el('div', { cls: 'tabrow' }, tabstrip, this.#presetBar.element),
+      this.#splitView.element,
+      this.#splitView.stash,
     );
+    return this.#hubEl;
   }
 
   /** 머리 줄 오른쪽: 판·상태(진행 막대), [확인]·[받기]·[설치(두 번 눌러 확정)], ⚙ 자동 받기·자동 설치 */
@@ -741,27 +789,183 @@ export class HubApp {
     this.#updateAutoInstall.disabled = menuOff;
   }
 
-  #selectTab(tab: HubTab): void {
-    if (this.#tab === tab) return;
-    this.#tab = tab;
-    this.#savePrefs();
-    this.#applyTab();
-    // 작업 탭을 열면 알림을 놓쳤어도 지금 것으로 다시 읽어요.
-    if (tab === 'tasks') void this.#store.refreshTasks();
-    // 사용량 탭을 열면 요약을 다시 읽고 잔여량을 한 번 물어요(안 보일 때는 읽지 않아요)
-    this.#store.setUsageVisible(tab === 'usage');
-    this.#syncTaskClock();
+  // ---- 탭·분할 보기·프리셋 ----
+
+  readonly #naming: Naming = {
+    label: (tab) => this.#tabLabel(tab),
+    get empty() {
+      return t('presets.emptyName');
+    },
+  };
+
+  #tabLabel(tab: HubTab): string {
+    return t(`tabs.${tab}`);
   }
 
-  #applyTab(): void {
+  #shared(): HubSharedPrefs {
+    return this.#store.data.hubPrefs ?? EMPTY_HUB_PREFS;
+  }
+
+  #setShared(prefs: HubSharedPrefs, delayMs = 0): void {
+    this.#store.setHubPrefs(prefs, delayMs);
+  }
+
+  /** 분할을 지금 보여 주는지 — 지금 프리셋에 칸이 둘 이상이고 «이 탭만 보기» 중이 아닐 때 */
+  #showingSplit(): boolean {
+    return !this.#single && paneCount(activeLayout(this.#shared())) >= 2;
+  }
+
+  /** 탭을 누르면: 분할에 있는 탭이면 분할을 보여 주고 그 칸으로, 아니면 그 탭 하나만(분할은 기억해 둬요) */
+  #selectTab(tab: HubTab): void {
+    const layout = activeLayout(this.#shared());
+    const single = !(hasPane(layout, tab) && paneCount(layout) >= 2);
+    if (this.#tab === tab && this.#single === single) return;
+    this.#tab = tab;
+    this.#single = single;
+    this.#savePrefs();
+    this.#applyView();
+  }
+
+  /** 분할 칸을 누르거나 그 안으로 초점이 오면 — 탭 줄의 «지금 탭»만 바꿔요(칸은 그대로) */
+  #focusPane(tab: HubTab): void {
+    if (this.#tab === tab || !this.#showingSplit()) return;
+    this.#tab = tab;
+    this.#savePrefs();
+    this.#applyView();
+  }
+
+  /** 탭을 분할 보기에 두거나 빼요. «단일 뷰»에서 두면 새 프리셋(자동 이름)이 생겨요 */
+  #togglePin(tab: HubTab): void {
+    const prefs = this.#shared();
+    const wasShown = this.#showingSplit();
+    // «단일 뷰»에서 다른 탭을 두면 보고 있던 탭과 함께 둘로 나눠요(하나짜리 프리셋이면 화면이 그대로라 눌러도 아무 일 없어 보여요)
+    const next = togglePane(prefs, tab, this.#naming, () => newPresetId(prefs.presets.map((p) => p.id)), this.#tab);
+    if (!next) {
+      this.toast(t('tabs.splitFull', prefs.presets.length), 'error');
+      return;
+    }
+    const after = activeLayout(next);
+    if (hasPane(after, tab)) {
+      // 새로 둔 칸을 바로 보여 줘요
+      this.#single = false;
+      if (paneCount(after) >= 2) this.#tab = tab;
+    } else if (wasShown && this.#tab === tab) {
+      // 보고 있던 분할에서 뺐으면 남은 칸으로
+      this.#tab = layoutTabs(after)[0] ?? tab;
+    }
+    this.#setShared(next);
+    this.#savePrefs();
+  }
+
+  /** 칸 머리의 ✕ — 분할에서 빼고, 키보드 초점은 남은 지금 칸의 ✕(분할이 끝났으면 탭 줄의 그 탭 분할 단추)로(문서 처음으로 떨어지지 않게) */
+  #closePane(tab: HubTab): void {
+    const hadFocus = this.#splitView.element.contains(document.activeElement);
+    this.#togglePin(tab);
+    if (!hadFocus) return;
+    const next = this.#showingSplit() ? this.#splitView.element.querySelector<HTMLElement>(`[data-focus-key="pclose:${this.#tab}"]`) : null;
+    (next ?? this.#tabPins.get(tab))?.focus({ preventScroll: true });
+  }
+
+  /** 지금 프리셋의 배치를 바꿔요(자리 바꾸기·배치 틀·크기). 칸막이는 delayMs 뒤 저장 */
+  #editLayout(f: (layout: ReturnType<typeof activeLayout>) => ReturnType<typeof activeLayout>, delayMs = 0): void {
+    const prefs = this.#shared();
+    const layout = activeLayout(prefs);
+    if (!layout) return;
+    this.#setShared(setActiveLayout(prefs, f(layout), this.#naming), delayMs);
+  }
+
+  /**
+   * 끌어 놓기 — 분할을 보고 있으면 지금 프리셋의 배치를, 아니면(단일 뷰·이 탭만 보기) 지금 보이는 탭 하나에서 시작해 새 프리셋(자동 이름)으로.
+   * 놓은 칸을 «지금 탭»으로 해요.
+   */
+  #dropPane(dragged: HubTab, target: HubTab | 'root', zone: DropZone): void {
+    const prefs = this.#shared();
+    const showing = this.#showingSplit();
+    const base = showing ? activeLayout(prefs) : pane(this.#tab);
+    const next = dropPane(base, dragged, target, zone);
+    if (!next || layoutStructureKey(next) === layoutStructureKey(base)) return;
+    let out: HubSharedPrefs | undefined;
+    if (showing) out = setActiveLayout(prefs, next, this.#naming);
+    else {
+      out = createPreset(prefs, next, this.#naming, newPresetId(prefs.presets.map((p) => p.id)));
+      if (!out) {
+        this.toast(t('tabs.splitFull', prefs.presets.length), 'error');
+        return;
+      }
+    }
+    this.#single = false;
+    this.#tab = dragged;
+    this.#savePrefs();
+    this.#setShared(out);
+  }
+
+  #selectPreset(id: string | undefined): void {
+    const prefs = this.#shared();
+    const next = selectPreset(prefs, id);
+    this.#single = false;
+    const layout = activeLayout(next);
+    if (layout && !hasPane(layout, this.#tab)) this.#tab = layoutTabs(layout)[0] ?? this.#tab;
+    if (next.activePresetId === prefs.activePresetId) {
+      // 같은 프리셋을 다시 누르면 기억해 둔 분할로 돌아와요
+      this.#savePrefs();
+      this.#applyView();
+      return;
+    }
+    this.#savePrefs();
+    this.#setShared(next);
+  }
+
+  /** «+» — 지금 보이는 것(분할이면 그 배치, 아니면 지금 탭 하나)에서 시작하는 새 프리셋 */
+  #newPreset(): void {
+    const prefs = this.#shared();
+    const layout = this.#showingSplit() ? activeLayout(prefs) : pane(this.#tab);
+    const next = createPreset(prefs, layout, this.#naming, newPresetId(prefs.presets.map((p) => p.id)));
+    if (!next) {
+      this.toast(t('tabs.splitFull', prefs.presets.length), 'error');
+      return;
+    }
+    this.#single = false;
+    this.#savePrefs();
+    this.#setShared(next);
+  }
+
+  /** 지금 상태(프리셋·#tab·#single)대로 탭 줄·아래 영역·프리셋 칩을 맞춰요 */
+  #applyView(): void {
+    if (!this.#splitView) return;
+    const prefs = this.#shared();
+    const layout = activeLayout(prefs);
+    const split = this.#showingSplit();
+    if (split && layout && !hasPane(layout, this.#tab)) this.#tab = layoutTabs(layout)[0] ?? this.#tab;
+    const shown: HubTab[] = split && layout ? layoutTabs(layout) : [this.#tab];
+    // 분할로 여러 패널이 보이면 그 탭들이 모두 «고른» 탭이에요(보이는 패널의 탭이 «안 고름»으로 읽히지 않게) — 지금 칸은 roving tabindex로
+    this.#tabbar.setAttribute('aria-multiselectable', String(split));
     for (const [tab, b] of this.#tabButtons) {
       const on = tab === this.#tab;
-      b.setAttribute('aria-selected', String(on));
+      b.setAttribute('aria-selected', String(on || (split && shown.includes(tab))));
       b.tabIndex = on ? 0 : -1;
       b.classList.toggle('active', on);
+      const pinned = hasPane(layout, tab);
+      b.classList.toggle('in-view', !on && shown.includes(tab));
+      b.classList.toggle('in-split', pinned);
+      const pin = this.#tabPins.get(tab);
+      if (pin) {
+        pin.setAttribute('aria-pressed', String(pinned));
+        pin.title = pinned ? t('tabs.splitOff') : t('tabs.splitOn');
+        pin.tabIndex = on ? 0 : -1;
+      }
     }
-    for (const [tab, panel] of this.#tabPanels) panel.hidden = tab !== this.#tab;
-    if (this.#tab === 'usage') this.#usageView?.show();
+    this.#splitView.render(split && layout ? { kind: 'split', layout, current: this.#tab } : { kind: 'single', tab: this.#tab });
+    this.#presetBar.render(prefs, split);
+    this.#hubEl.classList.toggle('split-on', split);
+    const prev = this.#shown;
+    this.#shown = new Set(shown);
+    if (!this.#mounted) return;
+    if (this.#shown.has('usage')) this.#usageView.show();
+    // 작업 탭이 새로 보이면 알림을 놓쳤어도 지금 것으로 다시 읽어요.
+    if (this.#shown.has('tasks') && !prev.has('tasks')) void this.#store.refreshTasks();
+    // 사용량 탭이 보이면 요약을 다시 읽고 잔여량을 한 번 물어요(안 보일 때는 읽지 않아요)
+    this.#store.setUsageVisible(this.#shown.has('usage'));
+    this.#syncTaskClock();
   }
 
   #renderUsage(): void {
@@ -935,306 +1139,25 @@ export class HubApp {
   }
 
   #renderAutostart(): void {
-    const a = this.#store.data.autostart;
-    this.#autostartInput.disabled = !a;
-    this.#autostartInput.checked = !!a?.enabled;
-    this.#autostartLabel.title = a?.taskName ? t('pinned.autostartTask', a.taskName) : '';
+    this.#pinnedPanel.renderAutostart();
   }
 
   // ---- 고정 세션 ----
 
+  /** 고정 세션 탭(pinnedView.ts) — 누르고 있으면 미루고, 글 칸을 고치는 중이면 그 탭이 알아서 미뤄요 */
   #renderPinned(): void {
-    if (this.#holdRender('pinned')) return;
-    const active = document.activeElement;
-    // 글을 고치는 중(입력칸·여러 줄·고르기)일 때만 미뤄요 — 단추(접기·↑↓)는 다시 그린 뒤 같은 단추로 초점을 돌려줘요
-    if (active instanceof HTMLElement && this.#pinnedList.contains(active) && active.matches('input, textarea, select')) {
-      this.#pinnedDirty = true;
-      return;
-    }
-    const focusKey = active instanceof HTMLElement && this.#pinnedList.contains(active) ? active.dataset.focusKey : undefined;
-    this.#pinnedDirty = false;
-    this.#renderPinnedNow();
-    if (focusKey) {
-      for (const b of this.#pinnedList.querySelectorAll<HTMLElement>('[data-focus-key]')) {
-        if (b.dataset.focusKey === focusKey) {
-          b.focus();
-          break;
-        }
-      }
-    }
-  }
-
-  #renderPinnedNow(): void {
-    const list = this.#store.data.pinned;
-    this.#pinnedCount.textContent = list.length ? String(list.length) : '';
-    clear(this.#pinnedList);
-    if (list.length === 0) {
-      this.#pinnedFilterCount.textContent = '';
-      const loaded = this.#store.data.loaded.has('pinned');
-      this.#pinnedList.append(
-        el('li', {
-          cls: 'empty muted',
-          text: loaded ? t('pinned.empty') : this.#loadingText(),
-        }),
-      );
-      return;
-    }
-    // 내 그룹 이름 추천(그룹 칸)
-    clear(this.#pinnedGroupNames);
-    for (const g of pinnedGroupNames(list)) this.#pinnedGroupNames.append(el('option', { attrs: { value: g } }));
-
-    const views: PinnedView[] = list.map((p) => {
-      const s = this.#store.findSession(p.agent, p.sessionId);
-      const folder = this.#store.folderForPath(p.folderPath);
-      return { pinned: p, title: s ? sessionTitle(s) : p.label?.trim() || p.sessionId, folderName: folder ? folderLabel(folder) : p.folderPath };
-    });
-    const query = this.#pinnedQuery.trim();
-    const shown = views.filter((v) => pinnedMatches(v, query));
-    this.#pinnedFilterCount.textContent = query ? `${shown.length} / ${views.length}` : '';
-    if (shown.length === 0) {
-      this.#pinnedList.append(el('li', { cls: 'empty muted', text: t('pinned.noMatch') }));
-      return;
-    }
-    const groups = groupPinned(shown, this.#pinnedGroupBy);
-    if (this.#pinnedGroupBy === 'none') {
-      const among = shown.map((v) => v.pinned.id);
-      shown.forEach((v, i) => this.#pinnedList.append(this.#pinnedRow(v, i, among)));
-      return;
-    }
-    for (const g of groups) {
-      const among = g.items.map((v) => v.pinned.id);
-      const collapsed = this.#collapsedPinnedGroups.has(g.key) && !query; // 찾는 중에는 펼쳐요
-      const inner = el('ol', { cls: 'pinned-list nested' });
-      if (!collapsed) g.items.forEach((v, i) => inner.append(this.#pinnedRow(v, i, among)));
-      const head = el(
-        'div',
-        { cls: 'pinned-group-head' },
-        el(
-          'button',
-          {
-            cls: 'link group-toggle',
-            // 찾는 중에는 모두 펼쳐 보여서 접기를 막아요(눌러도 안 보이는데 저장된 접힘만 뒤집히지 않게)
-            attrs: {
-              type: 'button',
-              'aria-expanded': String(!collapsed),
-              disabled: !!query,
-              title: query ? t('pinned.searchExpanded') : undefined,
-              'data-focus-key': `group:${g.key}`,
-            },
-            on: {
-              click: () => {
-                if (query) return;
-                if (this.#collapsedPinnedGroups.has(g.key)) this.#collapsedPinnedGroups.delete(g.key);
-                else this.#collapsedPinnedGroups.add(g.key);
-                this.#savePrefs();
-                this.#renderPinned();
-              },
-            },
-          },
-          collapsed ? '▸ ' : '▾ ',
-          el('strong', { text: g.label }),
-          el('span', { cls: 'count muted', text: ` ${g.items.length}` }),
-        ),
-        // 폴더별로 묶어 볼 때: 그 폴더의 편집기 창(2026-11-02 사용자 요청)
-        this.#pinnedGroupBy === 'folder' && g.items[0]
-          ? el('button', {
-              cls: 'btn small',
-              attrs: { type: 'button', title: t('pinned.openEditorTitle', g.items[0].pinned.folderPath), 'data-focus-key': `editor:${g.key}` },
-              text: t('pinned.openEditor'),
-              on: { click: () => void this.#store.openWindow({ folderPath: g.items[0]!.pinned.folderPath, role: 'editor' }) },
-            })
-          : null,
-        el('button', {
-          cls: 'btn small',
-          attrs: { type: 'button', title: t('pinned.resumeGroupTitle'), 'data-focus-key': `resume:${g.key}` },
-          text: t('pinned.resumeGroup'),
-          on: { click: () => void this.#store.runNow(among) },
-        }),
-      );
-      this.#pinnedList.append(el('li', { cls: 'pinned-group' }, head, collapsed ? null : inner));
-    }
-  }
-
-  #pinnedRow(v: PinnedView, index: number, among: readonly string[]): HTMLElement {
-    const p = v.pinned;
-    const total = among.length;
-    const store = this.#store;
-    const s = store.findSession(p.agent, p.sessionId);
-    const title = v.title;
-    const update = (patch: Partial<Omit<PinnedSession, 'id'>>) => void store.updatePinned(p.id, patch);
-
-    const head = el(
-      'div',
-      { cls: 'pinned-head' },
-      el('span', { cls: ['agent-chip', p.agent], text: AGENT_LABEL[p.agent] }),
-      el(
-        'button',
-        {
-          cls: 'link pinned-title',
-          attrs: { type: 'button', title: t('pinned.openWindowTitle', p.sessionId) },
-          on: {
-            click: () =>
-              void store.openWindow({ folderPath: p.folderPath, role: AGENT_ROLES[p.agent], sessionId: p.sessionId }),
-          },
-        },
-        title,
-      ),
-      this.#pinnedGroupBy === 'folder' ? null : el('span', { cls: 'muted folder-ref', attrs: { title: p.folderPath }, text: v.folderName }),
-      p.group && this.#pinnedGroupBy !== 'group' ? el('span', { cls: 'chip', attrs: { title: t('pinned.myGroup') }, text: p.group }) : null,
-      s ? this.#statusBadge(s) : null,
-      el(
-        'span',
-        { cls: 'row-actions' },
-        el('button', {
-          cls: 'btn icon',
-          attrs: { type: 'button', title: t('pinned.up'), 'aria-label': t('pinned.up'), disabled: index === 0, 'data-focus-key': `up:${p.id}` },
-          text: '↑',
-          on: { click: () => void store.movePinned(p.id, -1, among) },
-        }),
-        el('button', {
-          cls: 'btn icon',
-          attrs: { type: 'button', title: t('pinned.down'), 'aria-label': t('pinned.down'), disabled: index === total - 1, 'data-focus-key': `down:${p.id}` },
-          text: '↓',
-          on: { click: () => void store.movePinned(p.id, 1, among) },
-        }),
-        el('button', {
-          cls: 'btn',
-          attrs: { type: 'button' },
-          text: t('pinned.resumeNow'),
-          on: { click: () => void store.runNow([p.id]) },
-        }),
-        confirmButton(t('pinned.unpin'), t('pinned.unpinConfirm'), () => void store.removePinned(p.id), 'danger'),
-      ),
-    );
-
-    const enabled = el('input', {
-      attrs: { type: 'checkbox', checked: p.enabled },
-      on: { change: () => update({ enabled: enabled.checked }) },
-    });
-    const autoSend = el('input', {
-      attrs: { type: 'checkbox', checked: p.autoSend },
-      on: { change: () => update({ autoSend: autoSend.checked }) },
-    });
-    const groupInput = el('input', {
-      cls: 'group-input',
-      attrs: { type: 'text', list: 'm42-pinned-groups', maxlength: PINNED_GROUP_MAX, placeholder: t('pinned.groupNone'), 'aria-label': t('pinned.myGroup'), value: p.group ?? '' },
-      on: { change: () => update({ group: groupInput.value.trim() }) },
-    });
-
-    const opts = el(
-      'div',
-      { cls: 'pinned-opts' },
-      el('label', { cls: 'check', attrs: { title: t('pinned.bootResumeTitle') } }, enabled, t('pinned.bootResume')),
-      el('label', { cls: 'check', attrs: { title: t('pinned.autoSendTitle') } }, autoSend, t('pinned.autoSend')),
-      ...this.#agentSettings(p, update),
-      el('label', { cls: 'check', attrs: { title: t('pinned.groupFieldTitle') } }, `${t('pinned.groupField')} `, groupInput),
-    );
-
-    // 데몬이 기본값을 알려 줬을 때만 «기본값으로»를 보여요(옛 데몬이면 무엇이 기본인지 몰라요)
-    const defaults = this.#store.data.pinnedDefaults;
-    const prompt = el('textarea', {
-      cls: 'prompt',
-      attrs: { rows: 2, 'aria-label': t('pinned.resumePrompt'), value: p.resumePrompt },
-      on: {
-        change: () => update({ resumePrompt: prompt.value }),
-      },
-    });
-    const promptRow = el(
-      'div',
-      { cls: 'prompt-row' },
-      el('label', { cls: 'field-label', text: t('pinned.resumePrompt') }),
-      prompt,
-      defaults && !defaults.knownPrompts.includes(p.resumePrompt)
-        ? el('button', {
-            cls: 'btn small',
-            attrs: { type: 'button' },
-            text: t('pinned.resetPrompt'),
-            on: { click: () => update({ resumePrompt: defaults.resumePrompt }) },
-          })
-        : null,
-    );
-
-    return el('li', { cls: ['pinned', !p.enabled && 'disabled'] }, head, opts, promptRow);
-  }
-
-  /** 에이전트별 고정 세션 설정 칸 — 새 에이전트가 다른 에이전트의 편집기로 새지 않게 빠짐없이 나눠요 */
-  #agentSettings(p: PinnedSession, update: (patch: Partial<Omit<PinnedSession, 'id'>>) => void): HTMLElement[] {
-    switch (p.agent) {
-      case 'claude':
-        return this.#claudeSettings(p, update);
-      case 'codex':
-        return this.#codexSettings(p, update);
-      case 'antigravity':
-        return this.#antigravitySettings(p);
-      default:
-        return assertNever(p.agent, 'agent');
-    }
-  }
-
-  /** Antigravity는 모델·모드를 확장이 대화마다 쥐고 있어 고칠 칸이 없어요 — 안내 한 줄과 기록된 모델만 */
-  #antigravitySettings(p: PinnedSession): HTMLElement[] {
-    const st = p.settings as AntigravitySettings;
-    return [
-      el('span', { cls: 'settings-note muted', text: t('settings.antigravityNote') }),
-      st.model ? el('span', { cls: 'chip', attrs: { title: t('settings.antigravityModelTitle') }, text: st.model }) : null,
-    ].filter((x): x is HTMLElement => x !== null);
-  }
-
-  #claudeSettings(p: PinnedSession, update: (patch: Partial<Omit<PinnedSession, 'id'>>) => void): HTMLElement[] {
-    const st = p.settings as ClaudeSettings;
-    const effort = el(
-      'select',
-      {
-        attrs: { 'aria-label': 'effort', value: st.effort ?? '' },
-        on: {
-          change: () => {
-            const v = effort.value;
-            const next: ClaudeSettings = { ...st };
-            if (isClaudeEffort(v)) next.effort = v;
-            else delete next.effort;
-            update({ settings: next });
-          },
-        },
-      },
-      el('option', { attrs: { value: '' }, text: t('settings.unchanged') }),
-      CLAUDE_EFFORTS.map((e) => el('option', { attrs: { value: e }, text: e })),
-    );
-    const ultra = el('input', {
-      attrs: { type: 'checkbox', checked: !!st.ultracode },
-      on: { change: () => update({ settings: { ...st, ultracode: ultra.checked } }) },
-    });
-    return [
-      el('label', { cls: 'field' }, el('span', { cls: 'field-label', text: 'effort' }), effort),
-      el('label', { cls: 'check' }, ultra, 'ultracode'),
-      st.model ? el('span', { cls: 'chip', attrs: { title: t('settings.modelRestored') }, text: st.model }) : null,
-    ].filter((x): x is HTMLElement => x !== null);
-  }
-
-  #codexSettings(p: PinnedSession, update: (patch: Partial<Omit<PinnedSession, 'id'>>) => void): HTMLElement[] {
-    const st = p.settings as CodexSettings;
-    const textField = (label: string, key: 'model' | 'reasoningEffort', placeholder: string) => {
-      const input = el('input', {
-        cls: 'text-small',
-        attrs: { type: 'text', value: st[key] ?? '', placeholder, spellcheck: 'false', 'aria-label': label },
-        on: {
-          change: () => {
-            const v = input.value.trim();
-            const next: CodexSettings = { ...st };
-            if (v) next[key] = v;
-            else delete next[key];
-            update({ settings: next });
-          },
-        },
-      });
-      return el('label', { cls: 'field' }, el('span', { cls: 'field-label', text: label }), input);
-    };
-    return [textField(t('settings.model'), 'model', t('settings.unchanged')), textField(t('settings.reasoningEffort'), 'reasoningEffort', t('settings.unchanged'))];
+    this.#pinnedPanel.render();
   }
 
   // ---- 폴더·세션 ----
 
   #renderFolders(): void {
     if (this.#holdRender('folders')) return;
+    // 통째로 다시 그려도 스크롤 자리는 그대로(다른 창 변경·펼치기 뒤 맨 위로 튀지 않게)
+    keepScroll(this.#folderList, () => this.#renderFoldersNow());
+  }
+
+  #renderFoldersNow(): void {
     const store = this.#store;
     const { folders } = store.data;
     const query = this.#query.trim();
@@ -1512,7 +1435,7 @@ export class HubApp {
     if (focusKey) {
       for (const b of this.#tasksList.querySelectorAll<HTMLElement>('[data-focus-key]')) {
         if (b.dataset.focusKey === focusKey) {
-          b.focus();
+          b.focus({ preventScroll: true });
           break;
         }
       }
@@ -1522,7 +1445,7 @@ export class HubApp {
 
   /** 작업 탭이 보이고 실행 중인 것이 있을 때만 1초마다 걸린 시간을 고쳐 써요(다시 읽지 않아요). */
   #syncTaskClock(): void {
-    const want = this.#tab === 'tasks' && runningTotal(this.#store.data.tasks) > 0;
+    const want = this.#shown.has('tasks') && runningTotal(this.#store.data.tasks) > 0;
     if (want && !this.#taskClock) this.#taskClock = setInterval(() => this.#tickTasks(), 1000);
     else if (!want && this.#taskClock) {
       clearInterval(this.#taskClock);

@@ -14,6 +14,7 @@ import type {
   WindowInfo,
   WindowRole,
 } from './types.ts';
+import type { HubSharedPrefs } from './hubPrefs.ts';
 import type { HubTheme } from './theme.ts';
 import type { UsageRefreshParams, UsageRefreshResult, UsageSummary, UsageSummaryParams } from './usage.ts';
 
@@ -122,7 +123,19 @@ export interface RequestMap {
   'pinned.remove': { params: { pinnedId: string }; result: Empty };
   'autostart.get': { params: Empty; result: AutostartState };
   'autostart.set': { params: { enabled: boolean }; result: AutostartState };
+  /** 부팅 재개를 지금 해 봐요(부팅 대상·부팅 재개 프롬프트·autoSend) — 통합 창은 2026-12-07부터 resume.sessions를 써요(옛 데몬이면 이걸로 물러남) */
   'resume.runNow': { params: { pinnedIds?: string[] }; result: { started: string[] } };
+  /**
+   * 고른 고정 세션들을 세션 재개 프롬프트로 지금 재개(2026-12-07) — 카드 «지금 재개»·«이 메시지로 재개»·«이 묶음 재개»·«선택 세션 재개»·«모두 지금 재개».
+   * 프롬프트는 데몬이 레지스트리에서 풀어요('default' = 그 세션의 sessionPromptDefault, 없으면 프롬프트 없음). 프롬프트가 있으면 보내요(autoSend와 상관없이).
+   * 설정(effort·ultracode·Codex 모델/추론 강도)은 프롬프트를 보내든 안 보내든 적용해요. 이미 창에 열린 세션은 그 창을 앞으로만 — skipped 'open'.
+   * 옛 데몬은 METHOD_NOT_FOUND → 통합 창은 resume.runNow로 물러나요.
+   */
+  'resume.sessions': { params: ResumeSessionsParams; result: ResumeSessionsResult };
+  /** 통합 창 공용 설정(분할 배치·핀 프리셋 — exe 통합 창과 VS Code 안 통합 창이 함께 써요). 아직 없으면 prefs 없음. 옛 데몬은 METHOD_NOT_FOUND → 창마다 저장 */
+  'hub.prefs.get': { params: Empty; result: { prefs?: HubSharedPrefs } };
+  /** 통째로 바꿔요(크기 상한 HUB_PREFS_MAX_BYTES, 모양이 틀리면 InvalidParams). 바뀌면 state.changed {topics:['hubPrefs']} */
+  'hub.prefs.set': { params: { prefs: HubSharedPrefs }; result: { prefs: HubSharedPrefs } };
   'window.reportResult': { params: { requestId: string; ok: boolean; detail?: string }; result: Empty };
   /** 가장 최근에 포커스된 Mark42 창의 테마(별도 통합 창이 화면 색을 맞춰요). 아직 없으면 theme 없음 */
   'theme.get': { params: Empty; result: { theme?: HubTheme } };
@@ -223,10 +236,36 @@ export interface AgentOpenSessionParams {
   newSession?: boolean;
   settings?: AgentSettings;
   prompt?: string;
+  /** 프롬프트를 보낼지(끄면 채우기만) */
   autoSend: boolean;
+  /**
+   * 설정 명령(Claude `/effort`·ultracode, Codex 모델·추론 강도)을 프롬프트 전송과 따로 적용할지(2026-12-07). true면 autoSend가 꺼져도 세션을 연 뒤
+   * 먼저 적용하고 그다음 프롬프트를 채우거나 보내요. 옛 데몬은 안 보내요 — 없으면 옛 규칙(autoSend일 때만 설정 명령)
+   */
+  applySettings?: boolean;
 }
 
-export type StateTopic = 'folders' | 'sessions' | 'windows' | 'pinned' | 'theme' | 'tasks' | 'usage';
+/** resume.sessions 항목의 프롬프트 — 'default' = 그 세션의 기본값(sessionPromptDefault), 'none' = 열기만, {id} = 그 세션 재개 프롬프트 */
+export type ResumePromptChoice = 'default' | 'none' | { id: string };
+
+export interface ResumeSessionsParams {
+  items: { pinnedId: string; prompt: ResumePromptChoice }[];
+}
+
+export type ResumeSkipReason = 'open' | 'elsewhere' | 'resuming' | 'missing' | 'failed';
+
+export interface ResumeSessionsResult {
+  /** 재개를 시작한 pinnedId(순서대로 하나씩 띄워요) */
+  started: string[];
+  /**
+   * open = 이미 Mark42 창에 열려 있어 그 창을 앞으로만, elsewhere = Mark42 창 밖에서 살아 있음(터미널 CLI 등 — 가져올 창이 없어요),
+   * resuming = 지금 다른 재개가 그 세션을 띄우는 중, missing = 없는 pinnedId, failed = 띄우기 실패.
+   * 모르는 이유(새 데몬)는 받는 쪽이 건너뛰어요.
+   */
+  skipped: { pinnedId: string; reason: ResumeSkipReason; detail?: string }[];
+}
+
+export type StateTopic = 'folders' | 'sessions' | 'windows' | 'pinned' | 'theme' | 'tasks' | 'usage' | 'hubPrefs';
 
 /** 데몬 → 창 알림 */
 export interface DaemonNotificationMap {

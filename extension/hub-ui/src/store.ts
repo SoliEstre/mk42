@@ -5,10 +5,12 @@ import {
   type AutostartState,
   ErrorCode,
   type Folder,
+  type HubSharedPrefs,
   type Mk42UpdateAuto,
   type Mk42UpdateStatus,
   type PinnedDefaults,
   type PinnedSession,
+  type ResumeSessionsParams,
   type SessionSummary,
   type SessionTasks,
   type StateTopic,
@@ -16,6 +18,7 @@ import {
   type UsageSummaryParams,
   type WindowInfo,
   type WindowOpenParams,
+  parseHubSharedPrefs,
 } from '@mark42/protocol';
 import {
   AGENT_LABEL,
@@ -23,13 +26,16 @@ import {
   findPinned,
   makePinnedDraft,
   movePinned,
+  resumeSessionsMessage,
   samePathLite,
+  sessionPromptsOf,
   sessionKey,
   sortPinned,
   sortSessionTasks,
 } from './model.ts';
 import { t } from './i18n.ts';
-import { ALL_TOPICS, TopicDebouncer, type TimerApi } from './refresh.ts';
+import { EMPTY_HUB_PREFS, samePrefs } from './layout.ts';
+import { ALL_TOPICS, defaultTimers, TopicDebouncer, type TimerApi } from './refresh.ts';
 import type { HubConnection } from './transport.ts';
 import { isMk42UpdateStatus, type UpdateBusy } from './update.ts';
 import { filterAgents, mergeQuotas, normalizeUsageSummary, usageSinceMs, type UsageAgentFilter, type UsagePeriod, type UsageShownFor } from './usage.ts';
@@ -78,6 +84,16 @@ export interface HubData {
   usageAgent: UsageAgentFilter;
   /** 한도 새로고침(usage.refreshQuota)을 기다리는 중 */
   refreshing: boolean;
+  /** 분할 보기·프리셋(hub.prefs — exe 통합 창과 VS Code 안 통합 창이 같이 써요). 아직 모르면 undefined(«단일 뷰») */
+  hubPrefs: HubSharedPrefs | undefined;
+  /** 어디에 저장하는지 — 'local' = 옛 데몬(hub.prefs 없음)이라 이 창 저장소에만 */
+  hubPrefsMode: 'unknown' | 'daemon' | 'local';
+}
+
+/** 옛 데몬일 때 프리셋을 둘 이 창 저장소(통합 창 UiPrefs). 새 데몬이어도 시작 화면이 바로 뜨게 마지막 것을 여기에 같이 남겨요 */
+export interface HubPrefsFallback {
+  load(): unknown;
+  save(prefs: HubSharedPrefs): void;
 }
 
 export interface HubStoreOptions {
@@ -110,6 +126,8 @@ export class HubStore {
     usageSince: '7d',
     usageAgent: 'all',
     refreshing: false,
+    hubPrefs: undefined,
+    hubPrefsMode: 'unknown',
   };
   #conn: HubConnection;
   #opts: HubStoreOptions;
@@ -128,6 +146,21 @@ export class HubStore {
   /** 읽는 중인 usage.summary — 그 사이 또 오면 끝난 뒤 한 번 더(뒤따르는 읽기) */
   #usageInflight: Promise<void> | undefined;
   #usageAgain = false;
+  /** 옛 데몬(resume.sessions 없음)이라 resume.runNow로 물러났다고 이미 알렸는지 — 한 번만 */
+  #toldOldResume = false;
+  /** 옛 데몬이 세션 재개 프롬프트를 버린다고 이미 알렸는지 — 한 번만 */
+  #toldOldPrompts = false;
+  /** hub.prefs — 이 창 저장소·고친 횟수(읽는 동안 고쳤으면 읽은 것을 버려요)·미룬 저장·보내는 중·다시 읽을 것·멈춤(칸막이 끄는 중) */
+  #hubFallback: HubPrefsFallback | undefined;
+  #hubSeq = 0;
+  #hubSaveTimer: unknown = undefined;
+  #hubSending = false;
+  #hubSendAgain = false;
+  /** 이 창에서 고쳤는데 데몬에 아직 저장되지 않음(끊긴 동안·첫 연결 전) — 다시 연결되면 데몬 것을 받지 않고 이걸 보내요 */
+  #hubUnsent = false;
+  #hubStale = false;
+  #hubHold = false;
+  #toldLocalPrefs = false;
 
   constructor(conn: HubConnection, opts: HubStoreOptions = {}) {
     this.#conn = conn;
@@ -156,9 +189,13 @@ export class HubStore {
         }
         if (method !== 'state.changed') return;
         const topics = (params as { topics?: unknown }).topics;
+        // 다른 통합 창(exe ↔ VS Code)이 프리셋을 바꿨어요 — 목록 주제와 따로 다시 읽어요
+        if (!Array.isArray(topics) || topics.includes('hubPrefs')) this.#onHubPrefsChanged();
         this.#debouncer.push(Array.isArray(topics) ? (topics as StateTopic[]) : ALL_TOPICS);
       }),
       this.#conn.onConnectionChange((connected) => {
+        // 끊기면 «옛 데몬(이 창 저장소)» 판정을 잊어요 — 다시 붙은 데몬이 새 판(hub.prefs 있음)일 수 있어요(업데이트로 데몬만 바뀜)
+        if (!connected && this.data.hubPrefsMode === 'local') this.data.hubPrefsMode = 'unknown';
         this.#emit(['connection']);
         if (connected) void this.refreshAll();
       }),
@@ -194,6 +231,7 @@ export class HubStore {
     if (includeAutostart) jobs.push(this.#loadAutostart());
     if (includeAutostart) jobs.push(this.#loadUpdate());
     if (includeAutostart && !this.data.pinnedDefaults) jobs.push(this.#loadPinnedDefaults());
+    if (includeAutostart) jobs.push(this.#loadHubPrefs());
     await Promise.all(jobs);
   }
 
@@ -607,6 +645,11 @@ export class HubStore {
       const saved = await this.#conn.request('pinned.upsert', next);
       this.data.pinned = sortPinned(this.data.pinned.map((p) => (p.id === pinnedId ? saved : p)));
       this.#emit(['pinned']);
+      // 옛 데몬은 모르는 필드(sessionPrompts)를 버려요 — 적은 게 응답에서 사라지면 한 번 알려요
+      if (!this.#toldOldPrompts && sessionPromptsOf(next).length > 0 && saved && !('sessionPrompts' in saved)) {
+        this.#toldOldPrompts = true;
+        this.#opts.onError?.(t('pinned.oldDaemonPrompts'));
+      }
     } catch (e) {
       this.#fail(t('action.savePinned'), e);
       this.#debouncer.push(['pinned']);
@@ -628,24 +671,218 @@ export class HubStore {
     this.#debouncer.push(['pinned']);
   }
 
-  async removePinned(pinnedId: string): Promise<void> {
+  /** 고정 해제. 지운 기록을 돌려줘요(«되돌리기»로 restorePinned에 다시 넣어요) — 실패하면 undefined */
+  async removePinned(pinnedId: string): Promise<PinnedSession | undefined> {
+    const prev = this.data.pinned.find((p) => p.id === pinnedId);
     try {
       await this.#conn.request('pinned.remove', { pinnedId });
       this.data.pinned = this.data.pinned.filter((p) => p.id !== pinnedId);
       this.#emit(['pinned']);
+      return prev ? { ...prev } : undefined;
     } catch (e) {
       this.#fail(t('action.unpin'), e);
+      return undefined;
     }
   }
 
+  /** 지운 고정 세션을 그대로(같은 id·순서·프롬프트·설정) 다시 넣어요 — 고정 해제 «되돌리기» */
+  async restorePinned(rec: PinnedSession): Promise<void> {
+    try {
+      const saved = await this.#conn.request('pinned.upsert', rec);
+      this.data.pinned = sortPinned([...this.data.pinned.filter((p) => p.id !== saved.id), saved]);
+      this.#emit(['pinned']);
+      this.#debouncer.push(['pinned']);
+    } catch (e) {
+      this.#fail(t('action.pin'), e);
+    }
+  }
+
+  /** 부팅 재개를 지금(resume.runNow — 부팅 대상·부팅 재개 프롬프트). 통합 창 단추는 resumeSessions를 써요(옛 데몬일 때만 이리로) */
   async runNow(pinnedIds?: string[]): Promise<void> {
     try {
-      const r = await this.#conn.request('resume.runNow', pinnedIds ? { pinnedIds } : {}, 60_000);
-      const n = Array.isArray(r.started) ? r.started.length : 0;
+      const n = await this.#runNowRequest(pinnedIds);
       this.#opts.onInfo?.(n > 0 ? t('info.resumeStarted', n) : t('info.nothingToResume'));
     } catch (e) {
       this.#fail(t('action.resumeNow'), e);
     }
+  }
+
+  async #runNowRequest(pinnedIds?: string[]): Promise<number> {
+    const r = await this.#conn.request('resume.runNow', pinnedIds ? { pinnedIds } : {}, 60_000);
+    return Array.isArray(r?.started) ? r.started.length : 0;
+  }
+
+  /**
+   * 고른 고정 세션들을 세션 재개 프롬프트로 지금 재개해요(resume.sessions) — 카드 «지금 재개»·«이 메시지로 재개», «이 묶음 재개», «선택 세션 재개», «모두 지금 재개».
+   * 결과(시작·이미 열림·없음·실패)를 한 줄로 알려요. 옛 데몬(METHOD_NOT_FOUND)이면 resume.runNow({pinnedIds})로 물러나고, 고른 프롬프트가 안 쓰였다고 한 번 알려요.
+   */
+  async resumeSessions(items: ResumeSessionsParams['items']): Promise<void> {
+    if (items.length === 0) {
+      this.#opts.onInfo?.(t('info.nothingToResume'));
+      return;
+    }
+    try {
+      const r = await this.#conn.request('resume.sessions', { items }, 60_000);
+      const m = resumeSessionsMessage({ started: r?.started ?? [], skipped: r?.skipped ?? [] });
+      if (m.kind === 'error') this.#opts.onError?.(m.text);
+      else this.#opts.onInfo?.(m.text);
+    } catch (e) {
+      const code = typeof e === 'object' && e !== null ? (e as { code?: unknown }).code : undefined;
+      if (code !== ErrorCode.MethodNotFound) {
+        this.#fail(t('action.resumeNow'), e);
+        return;
+      }
+      try {
+        const n = await this.#runNowRequest(items.map((i) => i.pinnedId));
+        const text = n > 0 ? t('info.resumeStarted', n) : t('info.nothingToResume');
+        if (this.#toldOldResume) this.#opts.onInfo?.(text);
+        else {
+          this.#toldOldResume = true;
+          this.#opts.onInfo?.(`${text} — ${t('pinned.oldDaemonResume')}`);
+        }
+      } catch (e2) {
+        this.#fail(t('action.resumeNow'), e2);
+      }
+    }
+  }
+
+  // ---- 분할 보기·프리셋(hub.prefs) ----
+
+  /**
+   * 이 창 저장소를 알려 줘요(통합 창이 시작할 때). 마지막으로 본 프리셋을 바로 보여 주고(데몬 것을 읽으면 바꿔요),
+   * 옛 데몬(hub.prefs 없음)이면 여기에만 저장해요.
+   */
+  setHubPrefsFallback(f: HubPrefsFallback): void {
+    this.#hubFallback = f;
+    if (this.data.hubPrefs) return;
+    const cached = parseHubSharedPrefs(f.load());
+    if (cached) this.data.hubPrefs = cached;
+  }
+
+  /** 프리셋을 바꿔요 — 화면은 바로, 데몬에는 delayMs 뒤 한 번에(칸막이를 끄는 동안 여러 번 바뀌어도) */
+  setHubPrefs(prefs: HubSharedPrefs, delayMs = 0): void {
+    this.#hubSeq++;
+    this.data.hubPrefs = prefs;
+    this.#hubFallback?.save(prefs);
+    this.#emit(['hubPrefs']);
+    if (this.data.hubPrefsMode === 'local') {
+      this.#tellLocalPrefs();
+      return;
+    }
+    this.#hubUnsent = true;
+    const timers = this.#opts.timers ?? defaultTimers;
+    if (this.#hubSaveTimer !== undefined) timers.clearTimeout(this.#hubSaveTimer);
+    this.#hubSaveTimer = undefined;
+    if (delayMs > 0) {
+      this.#hubSaveTimer = timers.setTimeout(() => {
+        this.#hubSaveTimer = undefined;
+        void this.#sendHubPrefs();
+      }, delayMs);
+    } else void this.#sendHubPrefs();
+  }
+
+  /** 칸막이를 끄는 동안 true — 다른 통합 창이 바꿨다는 알림이 와도 그동안은 다시 읽지 않아요(놓으면 읽어요) */
+  holdHubPrefs(hold: boolean): void {
+    this.#hubHold = hold;
+    if (!hold) this.#maybeReloadHubPrefs();
+  }
+
+  #onHubPrefsChanged(): void {
+    this.#hubStale = true;
+    this.#maybeReloadHubPrefs();
+  }
+
+  /** 다른 통합 창이 바꾼 것을 다시 읽어요 — 끄는 중·저장을 기다리는 중·보내는 중이면 끝난 뒤에 */
+  #maybeReloadHubPrefs(): void {
+    if (!this.#hubStale || this.#hubHold || this.#hubSaveTimer !== undefined || this.#hubSending) return;
+    this.#hubStale = false;
+    void this.#loadHubPrefs();
+  }
+
+  async #loadHubPrefs(): Promise<void> {
+    if (this.data.hubPrefsMode === 'local' || !this.#conn.connected) return;
+    const seq = this.#hubSeq;
+    try {
+      const r = await this.#conn.request('hub.prefs.get', {});
+      // 읽는 동안 이 창에서 고쳤으면 그쪽이 새것이에요(곧 저장해요)
+      if (seq !== this.#hubSeq) return;
+      this.data.hubPrefsMode = 'daemon';
+      this.data.loaded.add('hubPrefs');
+      // 끊긴 동안(또는 첫 연결 전) 고친 것이 아직 저장되지 않았으면 데몬 것으로 덮지 않고 보내요 — 저장을 기다리는 중이면 그 저장이 보내요
+      if (this.#hubUnsent && this.data.hubPrefs) {
+        if (this.#hubSaveTimer === undefined) void this.#sendHubPrefs();
+        return;
+      }
+      // 데몬에 아직 아무것도 없는데 이 창에 쓰던 프리셋이 있으면(옛 데몬 때 만든 것) 데몬으로 옮겨요
+      if (r?.prefs === undefined && this.data.hubPrefs && this.data.hubPrefs.presets.length > 0) {
+        this.setHubPrefs(this.data.hubPrefs);
+        return;
+      }
+      const next = parseHubSharedPrefs(r?.prefs) ?? EMPTY_HUB_PREFS;
+      if (samePrefs(next, this.data.hubPrefs)) return;
+      this.data.hubPrefs = next;
+      this.#hubFallback?.save(next);
+      this.#emit(['hubPrefs']);
+    } catch (e) {
+      const code = typeof e === 'object' && e !== null ? (e as { code?: unknown }).code : undefined;
+      if (code === ErrorCode.MethodNotFound) this.#useLocalHubPrefs(false);
+      else console.error('[hub-ui] hub.prefs.get failed', e);
+    }
+  }
+
+  async #sendHubPrefs(): Promise<void> {
+    if (this.#hubSending) {
+      this.#hubSendAgain = true;
+      return;
+    }
+    const prefs = this.data.hubPrefs;
+    if (!prefs || this.data.hubPrefsMode === 'local') return;
+    this.#hubSending = true;
+    const seq = this.#hubSeq;
+    try {
+      const r = await this.#conn.request('hub.prefs.set', { prefs });
+      this.data.hubPrefsMode = 'daemon';
+      // 보낸 뒤 또 고치지 않았으면 다 저장됐어요
+      if (seq === this.#hubSeq && !this.#hubSendAgain) this.#hubUnsent = false;
+      const saved = parseHubSharedPrefs(r?.prefs);
+      // 데몬이 다듬은 것(이름 자르기 등)으로 — 그 사이 또 고쳤으면 그쪽이 새것
+      if (saved && seq === this.#hubSeq && !this.#hubSendAgain && !samePrefs(saved, this.data.hubPrefs)) {
+        this.data.hubPrefs = saved;
+        this.#hubFallback?.save(saved);
+        this.#emit(['hubPrefs']);
+      }
+    } catch (e) {
+      const code = typeof e === 'object' && e !== null ? (e as { code?: unknown }).code : undefined;
+      if (code === ErrorCode.MethodNotFound) this.#useLocalHubPrefs(true);
+      else this.#fail(t('action.saveHubPrefs'), e, true);
+    } finally {
+      this.#hubSending = false;
+    }
+    if (this.#hubSendAgain) {
+      this.#hubSendAgain = false;
+      void this.#sendHubPrefs();
+      return;
+    }
+    this.#maybeReloadHubPrefs();
+  }
+
+  /** 옛 데몬 — 이 창 저장소로. 저장하다 알게 됐으면 한 번 알려요(다른 통합 창과 나누지 못해요) */
+  #useLocalHubPrefs(tell: boolean): void {
+    const was = this.data.hubPrefsMode;
+    this.data.hubPrefsMode = 'local';
+    if (was !== 'local') {
+      // 이 창 저장소에 남은 것(마지막으로 쓴 것) — 지금 보이는 것이 있으면 그대로
+      if (!this.data.hubPrefs) this.data.hubPrefs = parseHubSharedPrefs(this.#hubFallback?.load()) ?? EMPTY_HUB_PREFS;
+      this.#emit(['hubPrefs']);
+    }
+    if (tell) this.#tellLocalPrefs();
+  }
+
+  /** 옛 데몬이라 이 창에만 저장한다고 처음 고칠 때 한 번 알려요(읽을 때는 조용히) */
+  #tellLocalPrefs(): void {
+    if (this.#toldLocalPrefs) return;
+    this.#toldLocalPrefs = true;
+    this.#opts.onInfo?.(t('presets.localOnly'));
   }
 
   async setAutostart(enabled: boolean): Promise<void> {

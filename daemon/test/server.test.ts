@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
-import { ErrorCode, PROTOCOL_VERSION, RpcError } from '@mark42/protocol';
+import { ErrorCode, PINNED_PROMPT_MAX, PINNED_SESSION_PROMPTS_MAX, PROTOCOL_VERSION, RpcError } from '@mark42/protocol';
 import { normalizePath } from '@mark42/protocol/paths';
 import { Registry } from '../src/registry.ts';
 import { DaemonCore, HUB_THEME_FILE, PipeServer } from '../src/server.ts';
@@ -488,6 +488,60 @@ test('pinned: upsert generates id and defaults, update keeps fields, remove', as
   await c.request('pinned.remove', { pinnedId: p.id });
   assert.equal((await c.request('pinned.list', {})).length, 0);
   await assert.rejects(c.request('pinned.remove', { pinnedId: p.id }), (e: RpcError) => e.code === ErrorCode.NotFound);
+});
+
+test('pinned: session-resume prompts are sanitized (ids, duplicates, caps, empty text) and the default must exist', async () => {
+  const c = await client(ctx);
+  const long = 'y'.repeat(PINNED_PROMPT_MAX + 50);
+  const many = Array.from({ length: PINNED_SESSION_PROMPTS_MAX + 5 }, (_, i) => ({ id: `m${i}`, text: `t${i}` }));
+  // 옛 기록(필드 없음)도 그대로 유효해요
+  const p = await c.request('pinned.upsert', { folderPath: ctx.project, agent: 'claude', sessionId: 'sp-1', settings: {} } as never);
+  assert.equal(p.sessionPrompts, undefined);
+  assert.equal(p.sessionPromptDefault, undefined);
+
+  const q = await c.request('pinned.upsert', {
+    ...p,
+    sessionPrompts: [
+      { id: 'a', text: ' 첫째 \n', extra: 1 },
+      { id: 'a', text: 'dup id' },
+      { id: 'bad id!', text: 'x' },
+      { id: 'b', text: '   ' },
+      { id: 'c', text: long },
+      { id: 'd', text: 42 },
+      'junk',
+      { id: 'e'.repeat(41), text: 'too long id' },
+    ],
+    sessionPromptDefault: 'c',
+  } as never);
+  assert.deepEqual(q.sessionPrompts, [
+    { id: 'a', text: ' 첫째 \n' },
+    { id: 'c', text: 'y'.repeat(PINNED_PROMPT_MAX) },
+  ]);
+  assert.equal(q.sessionPromptDefault, 'c');
+  // 안 보내면 그대로(옛 통합 창이 보내는 기록에는 없어요)
+  const { sessionPrompts: _sp, sessionPromptDefault: _sd, ...oldHub } = q;
+  const kept = await c.request('pinned.upsert', { ...oldHub, label: 'old hub edit' });
+  assert.deepEqual(kept.sessionPrompts, q.sessionPrompts);
+  assert.equal(kept.sessionPromptDefault, 'c');
+  // 목록에서 기본값이 빠지면 기본값도 빠져요(«프롬프트 없음»)
+  const r = await c.request('pinned.upsert', { ...kept, sessionPrompts: [{ id: 'a', text: 'x' }] } as never);
+  assert.equal(r.sessionPromptDefault, undefined);
+  // 없는 id를 기본값으로 → 빼요, '' → 빼요
+  assert.equal((await c.request('pinned.upsert', { ...r, sessionPromptDefault: 'zz' } as never)).sessionPromptDefault, undefined);
+  const withDef = await c.request('pinned.upsert', { ...r, sessionPromptDefault: 'a' } as never);
+  assert.equal(withDef.sessionPromptDefault, 'a');
+  assert.equal((await c.request('pinned.upsert', { ...withDef, sessionPromptDefault: '' } as never)).sessionPromptDefault, undefined);
+  // 개수 상한, 빈 목록이면 필드를 빼요
+  const capped = await c.request('pinned.upsert', { ...r, sessionPrompts: many } as never);
+  assert.equal(capped.sessionPrompts?.length, PINNED_SESSION_PROMPTS_MAX);
+  const cleared = await c.request('pinned.upsert', { ...capped, sessionPrompts: [] } as never);
+  assert.equal(cleared.sessionPrompts, undefined);
+  // 부팅 재개 프롬프트도 같은 길이 상한
+  assert.equal((await c.request('pinned.upsert', { ...cleared, resumePrompt: long })).resumePrompt.length, PINNED_PROMPT_MAX);
+  // 저장된 기록(pinned.list)에도 같은 모양
+  const listed = (await c.request('pinned.list', {})).find((x) => x.id === p.id)!;
+  assert.equal(listed.sessionPrompts, undefined);
+  await c.request('pinned.remove', { pinnedId: p.id });
 });
 
 test('unknown method → MethodNotFound; autostart without backend → NotFound', async () => {

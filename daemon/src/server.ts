@@ -16,6 +16,8 @@ import {
   RpcPeer,
   parseCloneUrl,
   PINNED_GROUP_MAX,
+  PINNED_PROMPT_MAX,
+  PINNED_SESSION_PROMPTS_MAX,
   redactCloneUrl,
   sanitizeHubTheme,
   USAGE_DEFAULT_SINCE_MS,
@@ -39,7 +41,9 @@ import {
   type Mk42UpdateStatus,
   type ParamsOf,
   type PinnedSession,
+  type PinnedSessionPrompt,
   type RequestMethod,
+  type ResumePromptChoice,
   type ResultOf,
   type SessionsListParams,
   type SessionSummary,
@@ -67,7 +71,18 @@ import { createMemoryLogger, errMsg, type Logger } from './log.ts';
 import type { AppProduct, DaemonSettings, Registry, SlotRecord } from './registry.ts';
 import { pinnedDefaults, PUBLIC_DEFAULTS, type EditionDefaults } from './edition.ts';
 import { osUiLanguage, type UiLanguage } from './i18n.ts';
-import { startResume, type OpenExtra, type OpenOutcome, type ResumeOutcome, type ResumeRun } from './resume.ts';
+import { HubPrefsStore } from './hubPrefsStore.ts';
+import {
+  startResume,
+  startSessionResume,
+  toSessionSkip,
+  type OpenExtra,
+  type OpenOutcome,
+  type ResumeDeps,
+  type ResumeOutcome,
+  type ResumeRun,
+  type SessionResumeItem,
+} from './resume.ts';
 import { DAEMON_VERSION } from './version.ts';
 import {
   ensureRoleWorkspace,
@@ -305,6 +320,47 @@ function asObject(v: unknown): Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
 }
 
+const SESSION_PROMPT_ID_RE = /^[A-Za-z0-9_-]{1,40}$/;
+
+/**
+ * 고정 세션의 세션 재개 프롬프트 목록 다듬기(2026-12-07): id는 영숫자·_- 1~40자에 겹치지 않게(처음 것만), 문장은 그대로 두되
+ * PINNED_PROMPT_MAX자까지, 빈(공백뿐인) 문장은 빼고, 최대 PINNED_SESSION_PROMPTS_MAX개. 모르는 키는 버려요.
+ */
+export function sanitizeSessionPrompts(v: unknown): PinnedSessionPrompt[] {
+  if (!Array.isArray(v)) return [];
+  const out: PinnedSessionPrompt[] = [];
+  const ids = new Set<string>();
+  for (const raw of v) {
+    if (out.length >= PINNED_SESSION_PROMPTS_MAX) break;
+    const it = asObject(raw);
+    if (typeof it.id !== 'string' || !SESSION_PROMPT_ID_RE.test(it.id) || ids.has(it.id)) continue;
+    if (typeof it.text !== 'string') continue;
+    const text = it.text.slice(0, PINNED_PROMPT_MAX);
+    if (text.trim() === '') continue;
+    ids.add(it.id);
+    out.push({ id: it.id, text });
+  }
+  return out;
+}
+
+/** resume.sessions 인자 확인 — items는 배열, 항목마다 pinnedId(문자열)와 prompt('default'|'none'|{id}) */
+export function parseResumeSessionsItems(raw: unknown): SessionResumeItem[] {
+  const items = asObject(raw).items;
+  if (!Array.isArray(items)) throw invalid('items must be an array');
+  if (items.length > 1000) throw invalid('items must be at most 1000');
+  return items.map((x, i) => {
+    const it = asObject(x);
+    const pinnedId = reqString(it.pinnedId, `items[${i}].pinnedId`);
+    const pr = it.prompt;
+    let prompt: ResumePromptChoice;
+    if (pr === 'default' || pr === 'none') prompt = pr;
+    else if (typeof pr === 'object' && pr !== null && !Array.isArray(pr) && typeof (pr as { id?: unknown }).id === 'string') {
+      prompt = { id: (pr as { id: string }).id };
+    } else throw invalid(`items[${i}].prompt must be 'default', 'none' or {id}`);
+    return { pinnedId, prompt };
+  });
+}
+
 const TASKS_MAX_SINCE_MS = 30 * 24 * 60 * 60 * 1000;
 
 /** tasks.list 인자 확인 — 모르는 키는 버려요 */
@@ -426,6 +482,10 @@ export class DaemonCore {
   #closed = false;
   /** 재개 중인 `${agent}:${sessionId}` — 겹친 재개 실행이 같은 세션을 두 번 열지 않게 */
   #resuming = new Set<string>();
+  /** 재개 차례 사슬(#resumeTurn) */
+  #resumeChain: Promise<void> = Promise.resolve();
+  /** 통합 창 공용 설정(hub.prefs.get/set) */
+  #hubPrefs: HubPrefsStore;
   /** Mk42 업데이트 «지금 설치할까요?»를 이미 물은 판(창 하나에만, 데몬 실행마다 판마다 한 번) */
   #announcedUpdate: string | undefined;
   /** 마지막으로 알린 appRestart — update.changed·update.* 결과에 붙여요 */
@@ -447,6 +507,7 @@ export class DaemonCore {
     this.#log = opts.log ?? createMemoryLogger();
     this.#newId = opts.newId ?? defaultIdGenerator();
     this.#now = opts.now ?? Date.now;
+    this.#hubPrefs = new HubPrefsStore(this.home, this.#log.child('hub-prefs'));
     this.#handlers = this.#buildHandlers();
   }
 
@@ -466,6 +527,7 @@ export class DaemonCore {
     if (this.#closed) return;
     this.#closed = true;
     await this.#themeSave;
+    await this.#hubPrefs.flush();
     if (this.#stateTimer) clearTimeout(this.#stateTimer);
     this.#stateTimer = undefined;
     if (this.#appRestartTimer) clearTimeout(this.#appRestartTimer);
@@ -589,6 +651,7 @@ export class DaemonCore {
         ...(extra?.settings ? { settings: extra.settings } : {}),
         ...(extra?.prompt !== undefined ? { prompt: extra.prompt } : {}),
         autoSend: extra?.autoSend ?? false,
+        ...(extra?.applySettings ? { applySettings: true } : {}),
       });
       // 1) 그 세션을 든 창이 있으면 포커스만 — 이미 그 창에서 돌고 있으니 재개 프롬프트를 다시 넣지 않아요
       const bySession = this.#findClients((c) => c.window?.role === role && c.window.sessionId === sessionId)[0];
@@ -633,6 +696,7 @@ export class DaemonCore {
       ...(extra?.settings ? { settings: extra.settings } : {}),
       ...(extra?.prompt !== undefined ? { prompt: extra.prompt } : {}),
       autoSend: extra?.autoSend ?? false,
+      ...(extra?.applySettings ? { applySettings: true } : {}),
     });
     await this.#launchSlot(slot, role);
     return { status: 'launched', slotId: slot.slotId, requestId };
@@ -671,32 +735,80 @@ export class DaemonCore {
     return this.startResume(pinnedIds).done;
   }
 
-  /** 재개 시작 — planned는 사전 확인 직후, done은 창마다 보고를 기다린 뒤 */
+  /** 부팅 재개 시작(resume.runNow·부팅) — planned는 사전 확인 직후, done은 창마다 보고를 기다린 뒤 */
   startResume(pinnedIds?: string[]): ResumeRun {
+    return this.#runResume((deps) => startResume(deps, pinnedIds));
+  }
+
+  /** 세션 재개 시작(resume.sessions) — 받은 차례대로, 세션 재개 프롬프트로. 이미 창에 열린 세션은 그 창만 앞으로 */
+  startSessionResume(items: readonly SessionResumeItem[]): ResumeRun {
+    return this.#runResume((deps) => startSessionResume(deps, items));
+  }
+
+  #runResume(start: (deps: ResumeDeps) => ResumeRun): ResumeRun {
     const keys: string[] = [];
-    const run = startResume(
-      {
-        pinned: () => this.registry.data.pinned,
-        live: (agent) => this.#live(agent),
-        held: (agent, sessionId) => this.heldByWindow(agent, sessionId) || this.#resuming.has(`${agent}:${sessionId}`),
-        open: async (params, extra) => {
-          const key = `${agentOfRole(params.role) ?? params.role}:${params.sessionId ?? ''}`;
-          this.#resuming.add(key);
-          keys.push(key);
-          return this.openWindow(params, extra);
-        },
-        waitResult: (requestId, ms) => this.waitForResult(requestId, ms),
-        resultTimeoutMs: this.#opts.resumeResultTimeoutMs ?? this.registry.settings.resumeResultTimeoutMs ?? 120_000,
-        log: this.#log.child('resume'),
-        gapMs: this.#opts.resumeGapMs ?? this.registry.settings.resumeLaunchGapMs ?? 1000,
+    const run = start({
+      pinned: () => this.registry.data.pinned,
+      live: (agent) => this.#live(agent),
+      held: (agent, sessionId) => this.heldByWindow(agent, sessionId) || this.#resuming.has(`${agent}:${sessionId}`),
+      windowHolds: (agent, sessionId) => this.heldByWindow(agent, sessionId),
+      focus: (agent, sessionId) => this.#focusSession(agent, sessionId),
+      turn: () => this.#resumeTurn(),
+      currentSettings: (pin) => this.#currentSessionSettings(pin),
+      open: async (params, extra) => {
+        const key = `${agentOfRole(params.role) ?? params.role}:${params.sessionId ?? ''}`;
+        this.#resuming.add(key);
+        keys.push(key);
+        return this.openWindow(params, extra);
       },
-      pinnedIds,
-    );
+      waitResult: (requestId, ms) => this.waitForResult(requestId, ms),
+      resultTimeoutMs: this.#opts.resumeResultTimeoutMs ?? this.registry.settings.resumeResultTimeoutMs ?? 120_000,
+      log: this.#log.child('resume'),
+      gapMs: this.#opts.resumeGapMs ?? this.registry.settings.resumeLaunchGapMs ?? 1000,
+    });
     const clear = () => {
       for (const k of keys) this.#resuming.delete(k);
     };
     run.done.then(clear, clear);
     return run;
+  }
+
+  /**
+   * 재개 차례 — 데몬 전체에서 한 번에 한 재개만 창을 띄우거나 앞으로 가져와요(2026-12-07 검토). 받은 함수를 부르면 다음 차례로.
+   * 사전 확인(planned·preSkipped)은 차례와 상관없이 바로라 resume.sessions 응답은 늦어지지 않아요.
+   */
+  #resumeTurn(): Promise<() => void> {
+    let release!: () => void;
+    const mine = new Promise<void>((r) => {
+      release = r;
+    });
+    const prev = this.#resumeChain;
+    this.#resumeChain = prev.then(() => mine);
+    return prev.then(() => {
+      let done = false;
+      return () => {
+        if (done) return;
+        done = true;
+        release();
+      };
+    });
+  }
+
+  /** 인덱서가 본 그 세션의 지금 모델·추론 강도(Codex) — 모르면 undefined */
+  async #currentSessionSettings(pin: PinnedSession): Promise<{ model?: string; effort?: string } | undefined> {
+    const idx = this.#opts.indexers.find((i) => i.agent === pin.agent);
+    if (!idx) return undefined;
+    const items = await idx.list({ cwd: pin.folderPath, includeSubagents: true });
+    const s = items.find((x) => x.id === pin.sessionId);
+    return s ? { ...(s.model ? { model: s.model } : {}), ...(s.effort ? { effort: s.effort } : {}) } : undefined;
+  }
+
+  /** 그 세션을 든 Mark42 에이전트 창을 앞으로 가져와요(있었으면 true) — 프롬프트는 보내지 않아요 */
+  #focusSession(agent: AgentKind, sessionId: string): boolean {
+    const c = this.#findClients((x) => x.window !== undefined && agentOfRole(x.window.role) === agent && x.window.sessionId === sessionId)[0];
+    if (!c) return false;
+    void this.#focus(c);
+    return true;
   }
 
   // ---- 내부
@@ -1300,8 +1412,8 @@ export class DaemonCore {
   #broadcastState(topics: StateTopic[]): void {
     if (topics.length === 0) return;
     // hub + 세션 탭이 있는 창 — 세션 탭(mark42.sessions)은 역할 창 모두에 있어요(editor 포함)
-    // 사용량('usage')은 통합 창(hub-ws·hub 역할 창)만 봐요 — 다른 창에 보내면 옛 확장이 알림마다 세션 목록을 다시 읽어요
-    const others = topics.filter((t) => t !== 'usage');
+    // 사용량('usage')·통합 창 공용 설정('hubPrefs')은 통합 창(hub-ws·hub 역할 창)만 봐요 — 다른 창에 보내면 옛 확장이 알림마다 세션 목록을 다시 읽어요
+    const others = topics.filter((t) => t !== 'usage' && t !== 'hubPrefs');
     for (const c of this.#clients.values()) {
       if (c.kind !== 'hub-ws' && c.window === undefined) continue;
       const list = c.kind === 'hub-ws' || c.window?.role === 'hub' ? topics : others;
@@ -1625,7 +1737,8 @@ export class DaemonCore {
         agent,
         sessionId,
         settings: asObject(p.settings ?? prev?.settings ?? {}),
-        resumePrompt: typeof p.resumePrompt === 'string' ? p.resumePrompt : (prev?.resumePrompt ?? defaults.resumePrompt(lang)),
+        resumePrompt:
+          typeof p.resumePrompt === 'string' ? p.resumePrompt.slice(0, PINNED_PROMPT_MAX) : (prev?.resumePrompt ?? defaults.resumePrompt(lang)),
         autoSend: typeof p.autoSend === 'boolean' ? p.autoSend : (prev?.autoSend ?? defaults.pinnedAutoSend),
         enabled: typeof p.enabled === 'boolean' ? p.enabled : (prev?.enabled ?? false), // 새로 고정하면 부팅 재개는 꺼짐(사용자 결정 2026-10-21)
         order: typeof p.order === 'number' && Number.isFinite(p.order) ? p.order : (prev?.order ?? maxOrder + 1),
@@ -1637,6 +1750,17 @@ export class DaemonCore {
         if (g) rec.group = g;
         else delete rec.group;
       }
+      // 세션 재개 프롬프트(2026-12-07): 배열이면 다듬어 바꾸고(비면 빼요), null이면 빼고, 안 보내면 그대로
+      if (Array.isArray(p.sessionPrompts)) {
+        const list = sanitizeSessionPrompts(p.sessionPrompts);
+        if (list.length > 0) rec.sessionPrompts = list;
+        else delete rec.sessionPrompts;
+      } else if (p.sessionPrompts === null) delete rec.sessionPrompts;
+      if (typeof p.sessionPromptDefault === 'string') rec.sessionPromptDefault = p.sessionPromptDefault;
+      else if (p.sessionPromptDefault === null) delete rec.sessionPromptDefault;
+      // 기본값은 목록에 있는 id만(없거나 ''면 «프롬프트 없음»이라 빼요) — 목록만 바뀌어 사라진 id도 여기서 정리돼요
+      const def = rec.sessionPromptDefault;
+      if (typeof def !== 'string' || !def || !(rec.sessionPrompts ?? []).some((x) => x.id === def)) delete rec.sessionPromptDefault;
       if (idx >= 0) d.pinned[idx] = rec;
       else d.pinned.push(rec);
       this.markChanged('pinned');
@@ -1795,6 +1919,26 @@ export class DaemonCore {
           (e) => this.#log.error(`resume.runNow failed: ${errMsg(e)}`),
         );
         return { started: await run.planned };
+      },
+      'resume.sessions': async (p) => {
+        const items = parseResumeSessionsItems(p);
+        // runNow처럼 사전 확인을 통과한 목록만 바로 — 창마다 보고를 기다리면 RPC 시간 제한을 넘어요
+        const run = this.startSessionResume(items);
+        run.done.then(
+          (r) => this.#log.info(`resume.sessions done: started=${r.started.length} skipped=${r.skipped.length}`),
+          (e) => this.#log.error(`resume.sessions failed: ${errMsg(e)}`),
+        );
+        const [started, pre] = await Promise.all([run.planned, run.preSkipped]);
+        return { started, skipped: pre.map(toSessionSkip) };
+      },
+      'hub.prefs.get': async () => {
+        const prefs = await this.#hubPrefs.get();
+        return prefs ? { prefs } : {};
+      },
+      'hub.prefs.set': async (p) => {
+        const r = await this.#hubPrefs.set(asObject(p).prefs);
+        if (r.changed) this.markChanged('hubPrefs');
+        return { prefs: r.prefs };
       },
       'window.reportResult': (p, c) => {
         const requestId = reqString(p.requestId, 'requestId');

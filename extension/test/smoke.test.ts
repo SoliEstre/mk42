@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { gateSend, isSmokeRecord, smokeKey, smokePrompt, smokeRequestId, type SendGateInput } from '../src/lib/smoke.ts';
+import { gateSend, gateSendAndSettings, isSmokeRecord, smokeKey, smokePrompt, smokeRequestId, type SendGateInput } from '../src/lib/smoke.ts';
 import { koT } from './helpers/l10n.ts';
 
 const base: SendGateInput = { requested: true, settingEnabled: true, sender: 'osKeys', smoke: undefined, windowFocused: true };
@@ -45,4 +45,21 @@ test('command send (Antigravity): needs request, setting, sender not none and no
   assert.deepEqual(gateSend({ ...base, sendVia: 'osKeys', windowFocused: false }), { send: false, reason: 'not-focused' });
   assert.deepEqual(gateSend({ ...base, sendVia: 'osKeys', sender: 'none' }), { send: false, reason: 'sender-none' });
   assert.equal(isSmokeRecord({ ok: true, at: '2026', sender: 'command' }), true);
+});
+
+test('applySettings is gated apart from the prompt but keeps the same key-sending rules', () => {
+  const { requested: _r, ...rest } = base;
+  // 프롬프트는 채우기만, 설정은 보내요
+  assert.deepEqual(gateSendAndSettings({ ...rest, autoSend: false, applySettings: true }), {
+    prompt: { send: false, reason: 'not-requested' },
+    settings: { send: true, sender: 'osKeys' },
+  });
+  // 옛 데몬(applySettings 없음) = 옛 규칙: 설정도 autoSend를 따라요
+  const old = gateSendAndSettings({ ...rest, autoSend: false });
+  assert.equal(old.settings, old.prompt);
+  // 자동 전송 끄기(sender none·mark42.autoSend false)·포커스 없음은 설정도 막아요
+  assert.deepEqual(gateSendAndSettings({ ...rest, sender: 'none', autoSend: false, applySettings: true }).settings, { send: false, reason: 'sender-none' });
+  assert.deepEqual(gateSendAndSettings({ ...rest, settingEnabled: false, autoSend: true, applySettings: true }).settings, { send: false, reason: 'disabled' });
+  assert.deepEqual(gateSendAndSettings({ ...rest, windowFocused: false, autoSend: true, applySettings: true }).settings, { send: false, reason: 'not-focused' });
+  assert.deepEqual(gateSendAndSettings({ ...rest, autoSend: true, applySettings: false }).settings, { send: false, reason: 'not-requested' });
 });

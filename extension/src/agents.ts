@@ -1,7 +1,11 @@
 // 에이전트 어댑터 — Claude Code / Codex / Antigravity 확장을 공개 명령·URI로만 조작해요.
 // 명령 ID·인자 순서는 설치된 번들(Claude 2.1.301, Codex 26.1007.21434, Antigravity 1.14.0)에서 읽은 내부 계약이라 버전마다 스모크로 확인해요.
+import { readFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import * as vscode from 'vscode';
 import type { AgentKind } from '@mark42/protocol';
+import { parseCodexCatalog, parseCodexSettingCommand, vetCodexSettingCommands } from './lib/agentPlan.ts';
 import { claudeOpenUri, codexConversationEditorUri, codexThreadUri, isSafeSessionId } from './lib/agentUris.ts';
 import { ANTIGRAVITY_EXTENSION_ID, CLAUDE_EXTENSION_ID, CODEX_EXTENSION_ID } from './lib/role.ts';
 import { normalizeViewType } from './lib/routing.ts';
@@ -59,6 +63,13 @@ export interface AgentAdapter {
   focusInput(): Promise<void>;
   /** 채운 내용을 보내요(Enter). Codex는 채우기 공식 경로가 없어 붙여 넣기까지 여기서 해요 */
   send(sender: OsKeySender, pendingText: string | undefined): Promise<SendResult>;
+  /**
+   * 설정 명령 하나를 적용해요(2026-12-07) — 입력창에 채워 Enter로 보내는 길이 아닌 에이전트만(Codex: 슬래시 메뉴 고르기).
+   * 없으면 Claude처럼 설정 명령도 프롬프트처럼 채우고 보내요.
+   */
+  applySetting?(sender: OsKeySender, command: string): Promise<SendResult>;
+  /** 적용 전에 설정 명령을 걸러요(Codex: 모델 목록에 없는 모델·그 모델이 안 받는 추론 강도는 빼요). 없으면 그대로 */
+  vetSettings?(commands: readonly string[]): Promise<{ keep: string[]; dropped: string[] }>;
 }
 
 export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -187,20 +198,114 @@ export class CodexAdapter implements AgentAdapter {
     await this.focusInput();
     await sleep(300);
     if (pendingText !== undefined) {
-      const prev = await vscode.env.clipboard.readText();
-      await vscode.env.clipboard.writeText(pendingText);
-      try {
-        const r = await sender.paste(false);
-        if (!r.ok) return r;
-        await sleep(400);
-      } finally {
-        await sleep(200);
-        await vscode.env.clipboard.writeText(prev);
-      }
+      const r = await this.#paste(sender, pendingText);
+      if (!r.ok) return r;
     }
     return sender.enter();
   }
+
+  /** 클립보드로 붙여 넣고 원래 클립보드를 되돌려요(한글 입력기 상태와 상관없이 글자 그대로 들어가요 — SendKeys로 치지 않아요) */
+  async #paste(sender: OsKeySender, text: string): Promise<SendResult> {
+    const prev = await vscode.env.clipboard.readText();
+    await vscode.env.clipboard.writeText(text);
+    try {
+      const r = await sender.paste(false);
+      if (r.ok) await sleep(400);
+      return r;
+    } finally {
+      await sleep(200);
+      await vscode.env.clipboard.writeText(prev);
+    }
+  }
+
+  /** ~/.codex/models_cache.json(CODEX_HOME이 있으면 거기) — Codex 확장·CLI가 받아 둔 모델 목록. 자격증명은 들어 있지 않아요 */
+  async vetSettings(commands: readonly string[]): Promise<{ keep: string[]; dropped: string[] }> {
+    let catalog;
+    try {
+      const home = process.env.CODEX_HOME || join(homedir(), '.codex');
+      catalog = parseCodexCatalog(JSON.parse(await readFile(join(home, 'models_cache.json'), 'utf8')));
+    } catch {
+      catalog = undefined; // 없거나 못 읽으면 거르지 않아요(고른 뒤 입력창 확인이 남아요)
+    }
+    return vetCodexSettingCommands(commands, catalog);
+  }
+
+  /**
+   * 모델·추론 강도 적용(2026-12-07, 대표 결정 4). Codex 확장에는 이걸 바꾸는 명령·URI·설정이 없어서 입력창 슬래시 메뉴를 키로 골라요
+   * (번들 26.1201 실측: 슬래시 제안은 문서 변경마다 다시 계산돼서 붙여 넣기로도 열리고, 맨 처음 항목이 자동으로 골라져 있어요).
+   * 1) « /model» 붙여 넣기 → Enter = 하위 메뉴 열기(입력창의 «model»이 지워지고 «/»만 남아요)
+   * 2) 검색어(모델 슬러그·추론 강도 키 = 항목 id) 붙여 넣기 → Enter = 맨 위 항목 고르기 → 메뉴가 «/검색어»를 지우고 닫혀요.
+   * 앞에 띄어쓰기를 둬요 — 슬래시 제안은 줄 처음이나 공백 뒤의 «/»에서만 열려서, 입력창에 쓰다 만 글이 있어도 열리게요.
+   * 메뉴가 안 열리면 Enter가 글을 보낼 수 있어서 키마다 이 창이 전경인지 sender가 확인해요(다른 앱·창이면 안 보내요).
+   * 3) 고른 뒤 입력창을 다시 읽어 처음과 같은지 봐요(2026-12-07 검토) — 맞는 항목이 없으면(모델이 안 받는 강도·목록을 아직 못 읽음)
+   *    Enter는 메뉴만 닫고 «/검색어»가 남아요. 그러면 처음 글로 되돌리고 실패로 알려요(뒤에 프롬프트를 붙여 보내지 않게).
+   */
+  async applySetting(sender: OsKeySender, command: string): Promise<SendResult> {
+    const pick = parseCodexSettingCommand(command);
+    if (!pick) return { ok: false, detail: `invalid codex setting: ${command}` };
+    await this.focusInput();
+    await sleep(300);
+    const before = await this.#composerText(sender);
+    if (!before.ok) return { ok: false, detail: `${pick.menu}: ${before.detail}` };
+    for (const text of [` /${pick.menu}`, pick.query]) {
+      const p = await this.#paste(sender, text);
+      if (!p.ok) return { ok: false, detail: `${pick.menu}: ${p.detail}` };
+      // 제안 목록이 걸러지고 첫 항목이 강조될 시간
+      await sleep(CODEX_MENU_SETTLE_MS);
+      const e = await sender.enter();
+      if (!e.ok) return { ok: false, detail: `${pick.menu}: ${e.detail}` };
+      await sleep(CODEX_MENU_SETTLE_MS);
+    }
+    const after = await this.#composerText(sender);
+    if (!after.ok) return { ok: false, detail: `${pick.menu}: ${after.detail}` };
+    if (after.text.trimEnd() !== before.text.trimEnd()) {
+      // 메뉴가 아무것도 고르지 않았어요 — 입력창을 처음 글로 되돌려요
+      const restored = await this.#replaceComposer(sender, before.text);
+      this.#log.warn(`codex ${pick.menu} ${pick.query}: no matching menu item; composer ${restored.ok ? 'restored' : `not restored (${restored.detail})`}`);
+      return { ok: false, detail: `${pick.menu} ${pick.query}: no matching item in the Codex menu` };
+    }
+    return { ok: true, detail: `${pick.menu} ${pick.query}` };
+  }
+
+  /**
+   * 입력창 글 읽기 — 전부 고르기·복사(클립보드로) 뒤 커서를 끝으로. 빈 입력창은 복사해도 클립보드가 그대로라 표시 글로 알아봐요.
+   * 사용자 클립보드는 되돌려요.
+   */
+  async #composerText(sender: OsKeySender): Promise<{ ok: true; text: string } | { ok: false; detail: string }> {
+    const prev = await vscode.env.clipboard.readText();
+    const mark = `\u0000mk42-composer-${Date.now()}`;
+    await vscode.env.clipboard.writeText(mark);
+    try {
+      const r = await sender.keys('^a^c^{END}');
+      if (!r.ok) return { ok: false, detail: r.detail ?? 'copy failed' };
+      await sleep(COMPOSER_COPY_SETTLE_MS);
+      const got = await vscode.env.clipboard.readText();
+      return { ok: true, text: got === mark ? '' : got };
+    } finally {
+      await vscode.env.clipboard.writeText(prev);
+    }
+  }
+
+  /** 입력창 글을 통째로 바꿔요(빈 글이면 지우기만) */
+  async #replaceComposer(sender: OsKeySender, text: string): Promise<SendResult> {
+    if (text === '') return sender.keys('^a{DEL}');
+    const prev = await vscode.env.clipboard.readText();
+    await vscode.env.clipboard.writeText(text);
+    try {
+      const r = await sender.keys('^a^v');
+      if (r.ok) await sleep(400);
+      return r;
+    } finally {
+      await sleep(200);
+      await vscode.env.clipboard.writeText(prev);
+    }
+  }
 }
+
+/** Codex 슬래시 메뉴가 걸러지고 하위 메뉴가 열릴 시간(붙여 넣기 → Enter 사이, 고른 뒤) */
+const CODEX_MENU_SETTLE_MS = 700;
+/** 복사(^c) 뒤 클립보드에 내려앉을 시간 */
+const COMPOSER_COPY_SETTLE_MS = 150;
 
 /**
  * Antigravity(Google, Gemini) 확장 명령 — 번들 1.14.0. openConversation·addContext·triggerSend는 package.json에 없는 숨은 명령이라

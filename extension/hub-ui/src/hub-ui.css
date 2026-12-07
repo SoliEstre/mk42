@@ -143,8 +143,11 @@ body.vscode-high-contrast-light {
   box-sizing: border-box;
 }
 
+/* 앱 껍데기: 문서는 스크롤하지 않아요 — 머리 줄·알림·탭 줄은 위에 붙어 있고 칸(패널) 본문만 스크롤돼요 */
 html,
 body {
+  height: 100%;
+  overflow: hidden;
   margin: 0;
   padding: 0;
   background: var(--m42-bg);
@@ -157,11 +160,28 @@ body {
 [hidden] {
   display: none !important;
 }
+/* 통합 창 뿌리(#app)도 창 높이 — .hub가 그 안에서 머리 줄·탭 줄·칸으로 나눠요 */
+#app {
+  height: 100%;
+}
 
 .hub {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
   max-width: 1100px;
   margin: 0 auto;
-  padding: 10px 14px 32px;
+  padding: 10px 14px 0;
+}
+/* 분할 보기는 창 너비를 다 써요 */
+.hub.split-on {
+  max-width: none;
+}
+.hub > .topbar,
+.hub > .toast,
+.hub > .tabrow {
+  flex: none;
 }
 
 .muted {
@@ -173,6 +193,9 @@ body {
 
 /* ---- 상단 ---- */
 .topbar {
+  /* ⚙ 메뉴가 아래 칸 위로 펼쳐지게 */
+  position: relative;
+  z-index: 30;
   display: flex;
   align-items: center;
   gap: 12px;
@@ -480,7 +503,7 @@ input[type='checkbox'] {
   font-size: 0.92em;
 }
 .text-small {
-  width: 11em;
+  width: min(11em, 100%);
 }
 
 /* ---- 알림 ---- */
@@ -513,30 +536,402 @@ input[type='checkbox'] {
   padding: 5px 8px;
 }
 
-/* ---- 탭 ---- */
-.tabbar {
+/* ---- 탭 줄: 왼쪽 탭(+ 분할 보기에 두기), 오른쪽 보기 프리셋·배치 ---- */
+.tabrow {
   display: flex;
-  gap: 2px;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 4px 12px;
   margin-top: 10px;
   border-bottom: 1px solid var(--m42-border);
+  position: relative;
+  z-index: 20;
+}
+.tabstrip {
+  /* 분할 보기 단추(.tab-pin)가 이 안에서 각 탭에 앵커로 붙어요 */
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+}
+.tabbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
 }
 .tab {
   background: none;
   border: none;
   border-bottom: 2px solid transparent;
-  color: var(--m42-muted);
-  padding: 6px 12px;
   margin-bottom: -1px;
+  color: var(--m42-muted);
+  /* 오른쪽은 분할 보기 단추 자리 */
+  padding: 6px 30px 6px 12px;
   cursor: pointer;
   font: inherit;
 }
-.tab:hover {
+.tab.active {
+  border-bottom-color: var(--m42-accent);
+}
+/* 분할로 함께 보이는 다른 탭 */
+.tab.in-view {
+  border-bottom-color: color-mix(in srgb, var(--m42-accent) 40%, transparent);
+}
+.tab:hover,
+.tab.in-view {
   color: inherit;
 }
 .tab.active {
   color: inherit;
-  border-bottom-color: var(--m42-accent);
   font-weight: 600;
+}
+/* 분할 보기에 두기 — 탭 목록 밖 단추를 그 탭 오른쪽 안에 겹쳐 보여요(앵커 이름은 app.ts가 CSSOM으로).
+   평소에도 또렷하게(흐린 글자색 그대로 — 배경과 3:1 넘게), 둔 탭은 강조색·반을 채운 아이콘 */
+.tab-pin {
+  position: absolute;
+  right: anchor(right);
+  top: anchor(top);
+  bottom: anchor(bottom);
+  margin-bottom: 2px;
+  display: inline-flex;
+  align-items: center;
+  background: none;
+  border: none;
+  border-radius: var(--m42-radius);
+  padding: 0 8px 0 4px;
+  color: var(--m42-muted);
+  cursor: pointer;
+}
+.tab-pin:hover {
+  color: var(--m42-fg);
+}
+.tab-pin[aria-pressed='true'] {
+  color: var(--m42-accent);
+}
+/* 앵커를 못 쓰는 엔진이면 탭 줄 뒤에 한 줄로 */
+@supports not (anchor-name: --m42-x) {
+  .tab {
+    padding-right: 6px;
+  }
+  .tab-pins {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding-bottom: 4px;
+  }
+  .tab-pin {
+    position: static;
+    padding: 4px 6px;
+  }
+}
+.split-icon {
+  position: relative;
+  display: inline-block;
+  width: 13px;
+  height: 10px;
+  border: 1.5px solid currentColor;
+  border-radius: 2px;
+}
+.split-icon::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  border-left: 1.5px solid currentColor;
+  transform: translateX(-50%);
+}
+.tab-pin[aria-pressed='true'] .split-icon {
+  background: linear-gradient(to right, currentColor 50%, transparent 50%);
+}
+
+/* 보기 프리셋 칩 */
+.view-presets {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-left: auto;
+  padding-bottom: 4px;
+}
+.preset-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.preset-chip,
+.preset-wrap {
+  border: 1px solid var(--m42-border);
+  border-radius: 999px;
+  color: var(--m42-muted);
+  background: none;
+}
+.preset-chip {
+  font: inherit;
+  font-size: 0.92em;
+  padding: 1px 10px;
+  cursor: pointer;
+  max-width: 18em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.preset-chip:hover:not(:disabled) {
+  color: var(--m42-fg);
+  background: var(--m42-hover);
+}
+.preset-chip:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.preset-chip.active,
+.preset-wrap.active {
+  border-color: var(--m42-accent);
+  color: var(--m42-fg);
+  background: color-mix(in srgb, var(--m42-accent) 14%, transparent);
+}
+.preset-wrap {
+  display: inline-flex;
+  align-items: center;
+}
+.preset-wrap > .preset-chip {
+  border: none;
+  background: none;
+  padding-right: 2px;
+}
+.preset-wrap > .preset-chip.active {
+  font-weight: 600;
+}
+/* 지금 프리셋이지만 탭 하나만 보는 중 — 누르면 분할이 돌아와요 */
+.preset-wrap.active:has(.preset-chip.dim) {
+  border-style: dashed;
+  background: none;
+}
+.preset-new {
+  padding: 1px 9px;
+  font-weight: 600;
+}
+.preset-rename {
+  font: inherit;
+  font-size: 0.92em;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--m42-accent);
+  background: var(--m42-input-bg);
+  color: var(--m42-input-fg, inherit);
+}
+.menu {
+  position: relative;
+}
+.menu > summary {
+  list-style: none;
+  cursor: pointer;
+}
+.menu > summary::-webkit-details-marker {
+  display: none;
+}
+.preset-more {
+  padding: 0 8px 0 3px;
+  color: var(--m42-muted);
+  font-size: 0.85em;
+}
+.preset-more:hover {
+  color: var(--m42-fg);
+}
+.menu-panel {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  min-width: max-content;
+  padding: 6px;
+  border: 1px solid var(--m42-border);
+  border-radius: var(--m42-radius);
+  background: var(--m42-panel);
+  box-shadow: 0 4px 14px rgb(0 0 0 / 25%);
+}
+/* ---- 아래 영역: 단일 뷰(칸 하나) 또는 분할(칸 여럿 + 칸막이) ---- */
+.hub-content {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  padding: 8px 0 0;
+}
+.hub-content.split {
+  padding-bottom: 8px;
+}
+.hub-content.resizing {
+  user-select: none;
+}
+.split-box {
+  display: flex;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+}
+.split-box[data-dir='column'] {
+  flex-direction: column;
+}
+.pane {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  /* 좁은 칸에서는 칸 너비로 줄여 보여요(@container) */
+  container-type: inline-size;
+}
+.pane.in-split {
+  border: 1px solid var(--m42-border);
+  border-radius: var(--m42-radius);
+  overflow: hidden;
+}
+.pane.in-split.current {
+  border-color: color-mix(in srgb, var(--m42-accent) 60%, var(--m42-border));
+}
+.pane-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px 2px 8px;
+  border-bottom: 1px solid var(--m42-border);
+  background: var(--m42-panel);
+  font-size: 0.9em;
+  color: var(--m42-muted);
+}
+.pane.current .pane-head {
+  color: var(--m42-fg);
+}
+.pane-title {
+  font-weight: 600;
+  margin-right: auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 칸 끌기 손잡이(칸 이름) — 끌어서 배치, Alt+방향키 */
+.pane-grip {
+  cursor: grab;
+  border-radius: 3px;
+  padding: 0 2px;
+  touch-action: none;
+  user-select: none;
+}
+.pane-grip:hover {
+  background: var(--m42-hover);
+}
+.pane-grip:focus-visible {
+  outline: 1px solid var(--m42-focus);
+  outline-offset: 1px;
+}
+/* 끄는 동안: 글 고르기·다른 커서 막기 */
+.m42-arranging,
+.m42-arranging * {
+  cursor: grabbing !important;
+  user-select: none !important;
+}
+.drag-source {
+  opacity: 0.55;
+}
+/* 놓일 자리 미리보기(포인터를 막지 않아요) */
+.drop-overlay {
+  position: fixed;
+  z-index: 60;
+  pointer-events: none;
+  box-sizing: border-box;
+  border: 2px solid var(--m42-accent);
+  border-radius: var(--m42-radius);
+  background: color-mix(in srgb, var(--m42-accent) 22%, transparent);
+  transition:
+    left 70ms ease-out,
+    top 70ms ease-out,
+    width 70ms ease-out,
+    height 70ms ease-out;
+}
+.drop-overlay.swap {
+  border-style: dashed;
+}
+@media (prefers-reduced-motion: reduce) {
+  .drop-overlay {
+    transition: none;
+  }
+}.pane-close {
+  flex: none;
+  padding: 0 6px;
+}
+.pane > .section {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  margin-top: 0;
+}
+.pane.in-split > .section {
+  padding: 6px 8px 0;
+}
+.pane-toolbar {
+  /* 좁은 칸에서 한글 낱말이 글자마다 꺾이지 않게 */
+  word-break: keep-all;
+  /* 칸이 낮으면 도구 줄도 줄어들고 그 안에서 스크롤해요(도구 줄이 칸을 다 차지해 카드·단추에 못 가는 일이 없게) — 목록은 최소 높이를 남겨요 */
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.pane-body {
+  flex: 1 1 0;
+  min-height: min(4.5em, 40%);
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding-bottom: 24px;
+}
+.pane.in-split .pane-body {
+  padding-bottom: 12px;
+}
+/* 칸막이 — 끌기·화살표 키 */
+.splitter {
+  flex: none;
+  position: relative;
+  touch-action: none;
+  outline: none;
+}
+.splitter[data-dir='row'] {
+  width: 8px;
+  cursor: col-resize;
+}
+.splitter[data-dir='column'] {
+  height: 8px;
+  cursor: row-resize;
+}
+.splitter::after {
+  content: '';
+  position: absolute;
+  border-radius: 2px;
+  background: transparent;
+}
+.splitter[data-dir='row']::after {
+  top: 20%;
+  bottom: 20%;
+  left: 3px;
+  width: 2px;
+}
+.splitter[data-dir='column']::after {
+  left: 20%;
+  right: 20%;
+  top: 3px;
+  height: 2px;
+}
+.splitter:hover::after,
+.splitter:focus-visible::after,
+.splitter.dragging::after {
+  background: var(--m42-accent);
 }
 .tab .count {
   font-weight: normal;
@@ -716,7 +1111,7 @@ input[type='checkbox'] {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 48ch;
+  max-width: min(48ch, 100%);
 }
 .folder-ref {
   font-size: 0.9em;
@@ -733,6 +1128,20 @@ input[type='checkbox'] {
   gap: 14px;
   flex-wrap: wrap;
 }
+/* 좁은 칸에서도 설정 칸(effort·모델·추론 강도·그룹)이 칸 밖으로 나가지 않게 줄어들어요 */
+.pinned-opts > * {
+  min-width: 0;
+  max-width: 100%;
+}
+.pinned-opts .field select,
+.pinned-opts .group-label select,
+.pinned-opts .combo-box {
+  min-width: 0;
+  max-width: 100%;
+}
+.pinned-opts .combo-box {
+  flex: 0 1 auto;
+}
 /* 고칠 설정이 없는 에이전트(Antigravity)의 안내 한 줄 */
 .pinned-opts .settings-note {
   font-size: 0.9em;
@@ -742,6 +1151,121 @@ input[type='checkbox'] {
   grid-template-columns: auto 1fr auto;
   align-items: start;
   gap: 8px;
+}
+/* 고정 세션 탭 도구 줄 두 줄(검색·묶어 보기 / 자동 실행·모두 선택·선택 세션 재개·모두 지금 재개) */
+.pinned-toolbar-row {
+  margin-bottom: 6px;
+}
+.pinned-toolbar-row + .pinned-toolbar-row {
+  margin-top: 0;
+}
+/* 카드 고르기 체크 — 에이전트 뱃지 앞 */
+.pin-select {
+  flex: none;
+}
+input[type='radio'] {
+  margin: 0;
+  accent-color: var(--m42-accent);
+}
+/* 카드 안 묶음: 부팅 재개 세트·세션 재개 프롬프트 */
+.prompt-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 5px;
+  border-top: 1px dashed var(--m42-border);
+}
+.prompt-block-head {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.prompt-block-title {
+  font-size: 0.88em;
+  font-weight: 600;
+  color: var(--m42-muted);
+}
+.prompt-row.boot-row {
+  grid-template-columns: 1fr auto;
+}
+.sprompt-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+/* 동그라미 + 글(또는 «프롬프트 없음») + «이 메시지로 재개» + 지우기 — 좁으면 단추가 아래로 내려가요 */
+.sprompt-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.sprompt-row .sprompt-radio {
+  margin-top: 0.45em;
+  flex: none;
+}
+.sprompt-row .prompt,
+.sprompt-row .sprompt-none {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+.sprompt-row.builtin {
+  align-items: center;
+}
+.sprompt-row.builtin .sprompt-radio {
+  margin-top: 0;
+}
+.sprompt-spacer {
+  visibility: hidden;
+}
+.sprompt-row.draft .prompt {
+  border-style: dashed;
+}
+.sprompt-add {
+  align-self: flex-start;
+  font-size: 0.92em;
+}
+.sprompt-add:disabled {
+  color: var(--m42-muted);
+  cursor: default;
+  text-decoration: none;
+}
+/* 그룹 드롭다운(«그룹 추가…»를 고르면 그 자리에서 이름 칸으로) */
+.group-select {
+  max-width: 12em;
+}
+/* Codex 모델·추론 강도: 좁은 글 칸 + 옆의 작은 ▾ */
+.combo-box {
+  display: inline-flex;
+  align-items: stretch;
+}
+.combo-box .combo-input {
+  min-width: 0;
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.combo-input.combo-model {
+  width: 9em;
+}
+.combo-input.combo-effort {
+  width: 6em;
+}
+/* 재개 때 적용되지 않는 추론 강도(제목 풍선에 까닭) */
+.combo-box .combo-input.warn {
+  border-color: var(--m42-warn);
+  color: var(--m42-warn);
+}
+.combo-pick {
+  width: 1.9em;
+  padding: 0 2px;
+  margin-left: -1px;
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  cursor: pointer;
+}
+.toast-action {
+  margin-left: 10px;
 }
 
 /* ---- 폴더 ---- */
@@ -786,7 +1310,7 @@ input[type='checkbox'] {
 }
 .folder-body {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
   gap: 4px 14px;
   padding: 6px 8px 8px;
 }
@@ -1140,21 +1664,52 @@ input[type='checkbox'] {
   opacity: 0.6;
 }
 
-@media (max-width: 560px) {
+/* 좁은 칸(분할 보기 칸·좁은 창) — 창 너비가 아니라 칸 너비로 */
+@container (max-width: 560px) {
   .prompt-row {
     grid-template-columns: 1fr;
   }
+  /* 1fr은 내용의 최소 너비(줄바꿈 없는 세션 제목)까지 넓어져 칸이 옆으로 스크롤돼요 — minmax(0, 1fr)로 칸 너비에 맞추고 제목은 말줄임 */
   .folder-body {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .add-folder {
+    flex-wrap: wrap;
+  }
+  .searchbar.inline {
+    flex-basis: 100%;
+  }
+  /* 세션 재개 프롬프트: 글 칸은 한 줄을 다 쓰고 단추(이 메시지로 재개·✕)는 함께 아래 오른쪽으로. 자리 맞춤용 빈 ✕는 빼요(혼자 줄을 차지해서) */
+  .sprompt-row:not(.builtin) .prompt {
+    flex-basis: calc(100% - 2em);
+  }
+  .sprompt-row:not(.builtin) > .prompt + * {
+    margin-left: auto;
+  }
+  .sprompt-spacer {
+    display: none;
+  }
+  .sprompt-row.builtin .sprompt-none {
+    flex-basis: auto;
+  }
+  /* 사용량 도구 줄의 묶음 단추(기간·에이전트)는 줄바꿈해요 */
+  .seg {
+    flex-wrap: wrap;
+  }
+}
+@container (max-width: 380px) {
+  .section-head {
+    gap: 6px;
+  }
+  .pinned-title {
+    max-width: 100%;
+  }
+  .add-folder .path-input {
+    flex-basis: 100%;
   }
 }
 
 /* ---- 누른 자리 옆 말풍선 (bubble.ts) ---- */
-.toast {
-  position: sticky;
-  top: 0;
-  z-index: 20;
-}
 .bubble {
   position: fixed;
   z-index: 1000;
@@ -1295,7 +1850,7 @@ input[type='checkbox'] {
 /* 에이전트 카드 */
 .usage-cards {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr));
   gap: 10px;
 }
 .usage-card {
@@ -1566,7 +2121,7 @@ input[type='checkbox'] {
 /* 분석 */
 .usage-analysis {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr));
   gap: 10px 18px;
 }
 .usage-analysis h4 {

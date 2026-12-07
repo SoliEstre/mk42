@@ -180,16 +180,21 @@ export class UsageView {
       },
       true,
     );
+    // 도구 줄(기간·에이전트·새로고침 + 색인 진행)은 위에 붙어 있고 본문만 스크롤돼요
     this.#panel.append(
       el(
         'div',
-        { cls: 'section-head usage-head' },
-        seg(t('usage.periodLabel'), ...periodBtns),
-        seg(t('usage.agentLabel'), ...agentBtns),
-        this.#refreshBtn,
+        { cls: 'pane-toolbar' },
+        el(
+          'div',
+          { cls: 'section-head usage-head' },
+          seg(t('usage.periodLabel'), ...periodBtns),
+          seg(t('usage.agentLabel'), ...agentBtns),
+          this.#refreshBtn,
+        ),
+        this.#indexing,
       ),
-      this.#indexing,
-      this.#body,
+      el('div', { cls: 'pane-body' }, this.#body),
     );
   }
 

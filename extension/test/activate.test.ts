@@ -240,6 +240,10 @@ test('agent-claude window: hello, openSession via editor.open(programmatic), rep
   await new Promise((r) => setTimeout(r, 1200));
   assert.equal(sessionsTree.changes, treeAfterFolders, 'usage-only notifications leave the sessions list alone');
   assert.equal(tasksCalls().length, tasksBeforeUsage, 'usage-only notifications do not refetch tasks');
+  // 프리셋 알림(hubPrefs)도 통합 창 몫 — 칸막이를 놓을 때마다 세션 목록을 다시 읽지 않게
+  d.notifyAll('state.changed', { topics: ['hubPrefs'] });
+  await new Promise((r) => setTimeout(r, 1200));
+  assert.equal(sessionsTree.changes, treeAfterFolders, 'hubPrefs-only notifications leave the sessions list alone');
 });
 
 test('role window in restricted mode: warns with a trust button, then re-hellos with its role once trusted', async () => {
@@ -345,6 +349,29 @@ test('codex agent window opens the thread URI routed back to this window (asExte
   d.notifyAll('agent.openSession', { requestId: 'rc', agent: 'codex', sessionId: '019a0000-0000-7000-8000-000000000001', autoSend: false });
   await until(() => vs.state.openedExternal[0]);
   assert.equal(vs.state.openedExternal[0], 'vscode://openai.chatgpt/local/019a0000-0000-7000-8000-000000000001?windowId=1');
+});
+
+test('applySettings with key sending turned off (sender none): settings are reported as not sent, prompt only filled — no keys', async () => {
+  const cfg = { 'mark42.role': 'agent-claude', 'mark42.slotId': 'slot1', 'mark42.folderPath': 'C:\\Dev\\proj', 'mark42.sender': 'none' };
+  const d = await activateWith(cfg, { global: { 'mark42.sender': 'none' } });
+  await until(() => d.requests.find((r) => r.method === 'hello'));
+  d.notifyAll('agent.openSession', {
+    requestId: 'r-apply',
+    agent: 'claude',
+    sessionId: '0b6c4f7e-1111-2222-3333-444455556666',
+    prompt: '이어서 해 주세요',
+    settings: { effort: 'high' },
+    autoSend: false,
+    applySettings: true,
+  });
+  const report = await until(() => d.requests.find((r) => r.method === 'window.reportResult'), 20_000);
+  assert.equal(report.params.ok, true, report.params.detail);
+  assert.match(report.params.detail, /fill-only\(not-requested\)/);
+  assert.match(report.params.detail, /settings not sent\(sender-none\)/);
+  assert.match(report.params.detail, /skipped \/effort high/);
+  const opens = vs.state.executed.filter((e) => e.id === 'claude-vscode.editor.open');
+  assert.equal(opens.length, 1);
+  assert.equal(opens[0]!.args[1], '이어서 해 주세요', 'the prompt is filled, not the setting command');
 });
 
 test('unmanaged window authenticates the daemon ($/auth) without hello and never routes tabs', async () => {

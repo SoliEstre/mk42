@@ -196,10 +196,10 @@ export function activate(context: vscode.ExtensionContext): void {
           return;
         }
         case 'state.changed': {
-          // 작업 알림({topics:['tasks']})은 작업 보기만, 사용량 알림({topics:['usage']})은 통합 창 몫(중계만) — 세션 목록은 다른 주제가 섞였을 때만 다시 읽어요
+          // 작업 알림({topics:['tasks']})은 작업 보기만, 사용량·프리셋 알림({topics:['usage']}·['hubPrefs'])은 통합 창 몫(중계만) — 세션 목록은 다른 주제가 섞였을 때만 다시 읽어요
           const topics = (params as Partial<DaemonNotificationMap['state.changed']> | undefined)?.topics;
           const list = Array.isArray(topics) ? topics : [];
-          if (list.length === 0 || list.some((t) => t !== 'tasks' && t !== 'usage')) {
+          if (list.length === 0 || list.some((t) => t !== 'tasks' && t !== 'usage' && t !== 'hubPrefs')) {
             sessionsView?.refresh();
             windowTitle?.schedule();
           }

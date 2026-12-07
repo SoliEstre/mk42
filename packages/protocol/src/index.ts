@@ -1,6 +1,7 @@
 export * from './types.ts';
 export * from './methods.ts';
 export * from './usage.ts';
+export * from './hubPrefs.ts';
 export * from './rpc.ts';
 export * from './client.ts';
 export * from './theme.ts';

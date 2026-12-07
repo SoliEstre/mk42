@@ -1,6 +1,6 @@
 // 에이전트 창 동작: agent.openSession 처리(열기 → 설정 명령 → 재개 프롬프트, D11 채우기+전송), 세션 묶기, 스모크.
 // 에이전트마다 길이 달라요(switch — 새 에이전트가 다른 에이전트 길로 새지 않게): Claude = 편집기 명령 채우기 + OS 키 Enter,
-// Codex = 열기 + 붙여 넣기·Enter, Antigravity = 명령으로 채우기·보내기(addContext·triggerSend) + 데몬 세션 목록으로 새 대화 묶기.
+// Codex = 열기 + (모델·추론 강도 슬래시 메뉴 고르기) + 붙여 넣기·Enter, Antigravity = 명령으로 채우기·보내기(addContext·triggerSend) + 데몬 세션 목록으로 새 대화 묶기.
 import { randomBytes } from 'node:crypto';
 import { readdir, open as openFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -10,13 +10,13 @@ import { claudeConfigDir } from '@mark42/protocol/paths';
 import { sleep, type AgentAdapter, type FillResult } from './agents.ts';
 import type { ClaudeSessionBinder } from './claudeSessions.ts';
 import type { DaemonClient } from './daemonClient.ts';
-import { planAgentSteps, type PromptStep } from './lib/agentPlan.ts';
+import { planAgentSteps, settingCommands, type PromptStep } from './lib/agentPlan.ts';
 import { acceptBinding, type BindSource } from './lib/bindSource.ts';
 import { DaemonSessionBinder, promptMatches } from './lib/daemonBinding.ts';
 import { agentOfRole, resolveFolderPath, type HostEnv, type RoleConfig } from './lib/role.ts';
 import {
   SMOKE_MARKER_PREFIX,
-  gateSend,
+  gateSendAndSettings,
   isSmokeRecord,
   smokeKey,
   smokePrompt,
@@ -233,18 +233,31 @@ export class AgentController {
     const sessionId = p.sessionId;
     const newSession = sessionId === undefined;
 
-    // 막 뜬 창은 포커스가 늦게 올 수 있어요 — OS 키로 보낼 생각일 때만 잠깐 기다려요(명령으로 보내면 포커스가 필요 없어요)
-    if (adapter.sendVia === 'osKeys' && p.autoSend && cfg.autoSend && cfg.sender !== 'none') await waitForFocus(FOCUS_WAIT_MS);
-    const gate = gateSend({
-      requested: p.autoSend,
+    // 막 뜬 창은 포커스가 늦게 올 수 있어요 — OS 키로 보낼 생각일 때만 잠깐 기다려요(명령으로 보내면 포커스가 필요 없어요).
+    // 설정 명령(applySettings)도 OS 키로 보내서 프롬프트를 채우기만 할 때도 기다려요
+    const wantSettings = p.applySettings === true && settingCommands(p.agent, p.settings, newSession).length > 0;
+    if (adapter.sendVia === 'osKeys' && (p.autoSend || wantSettings) && cfg.autoSend && cfg.sender !== 'none') await waitForFocus(FOCUS_WAIT_MS);
+    const gates = gateSendAndSettings({
+      autoSend: p.autoSend,
+      applySettings: p.applySettings,
       settingEnabled: cfg.autoSend,
       sender: cfg.sender,
       smoke: this.getSmoke(adapter),
       windowFocused: vscode.window.state.focused,
       sendVia: adapter.sendVia,
     });
-    const plan = planAgentSteps({ agent: p.agent, settings: p.settings, prompt: p.prompt, newSession, sendAllowed: gate.send });
+    const gate = gates.prompt;
+    const plan = planAgentSteps({
+      agent: p.agent,
+      settings: p.settings,
+      prompt: p.prompt,
+      newSession,
+      sendAllowed: gate.send,
+      settingsAllowed: gates.settings.send,
+    });
     const notes: string[] = [gate.send ? 'send' : `fill-only(${gate.reason})`];
+    // applySettings로 따로 판단했는데 설정이 막혔으면 그 이유도 적어요(옛 데몬이면 프롬프트 쪽 이유와 같아서 안 적어요)
+    if (plan.skipped.length && !gates.settings.send && gates.settings !== gate) notes.push(`settings not sent(${gates.settings.reason})`);
     if (plan.skipped.length) notes.push(`skipped ${plan.skipped.join(', ')}`);
 
     if (sessionId !== undefined) this.#bind(p.agent, sessionId);
@@ -324,6 +337,30 @@ export class AgentController {
     await adapter.open(threadId, undefined);
     // TODO(Codex 새 스레드 묶기): 스레드 ID를 창에서 알 공식 경로가 없어요. 데몬 app-server(thread/list cwd·최신)로 묶는 쪽이 맞아요.
     if (threadId === undefined) notes.push('codex new thread not bound');
+    // 설정(모델·추론 강도)을 먼저 슬래시 메뉴로 골라요(2026-12-07) — 그다음 프롬프트가 그 설정으로 나가요
+    let settings = steps.filter((s) => s.isSetting && s.send);
+    // 모델 목록에 없는 모델·그 모델이 안 받는 추론 강도는 메뉴에 맞는 항목이 없어요 — 치지 않고 빼요(2026-12-07 검토)
+    if (settings.length > 0 && adapter.vetSettings) {
+      const v = await adapter.vetSettings(settings.map((s) => s.text));
+      if (v.dropped.length) notes.push(`skipped ${v.dropped.join(', ')}`);
+      settings = settings.filter((s) => v.keep.includes(s.text));
+    }
+    let settled = false;
+    if (settings.length > 0) {
+      await sleep(this.#settleMs());
+      settled = true;
+      const applied: string[] = [];
+      for (const s of settings) {
+        if (!vscode.window.state.focused) return { ok: false, detail: notes.concat(`settings ${applied.length}/${settings.length}; window lost focus`).join('; ') };
+        const r = adapter.applySetting
+          ? await adapter.applySetting(this.#d.sender, s.text)
+          : { ok: false, detail: 'no setting route' };
+        // 메뉴를 고르다 실패하면 입력창 상태를 알 수 없어요 — 프롬프트를 이어 붙여 보내지 않아요
+        if (!r.ok) return { ok: false, detail: notes.concat(`settings ${applied.length}/${settings.length}; ${s.text}: ${r.detail}`).join('; ') };
+        applied.push(s.text);
+      }
+      notes.push(`applied ${applied.join(', ')}`);
+    }
     const prompt = steps.find((s) => !s.isSetting)?.text;
     if (!prompt) return { ok: true, detail: notes.concat('opened').join('; ') };
     if (!sendAllowed) {
@@ -331,7 +368,7 @@ export class AgentController {
       void vscode.window.showInformationMessage(vscode.l10n.t('Codex has no official way to fill its input box, so the resume prompt was copied to the clipboard. Paste it and send.'));
       return { ok: true, detail: notes.concat('prompt copied to clipboard').join('; ') };
     }
-    await sleep(this.#settleMs());
+    if (!settled) await sleep(this.#settleMs());
     if (!vscode.window.state.focused) return { ok: false, detail: notes.concat('window lost focus').join('; ') };
     const r = await adapter.send(this.#d.sender, prompt);
     return { ok: r.ok, detail: notes.concat(r.ok ? 'pasted+sent' : r.detail).join('; ') };
