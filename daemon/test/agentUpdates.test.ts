@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { AgentExtensionUpdater, AGENT_EXTENSION_SOURCES, type AgentExtensionSource, type ExtensionVerifier } from '../src/agentUpdates.ts';
-import { compareTrees, hashTree, stageInstallAndHash } from '../src/extVerify.ts';
+import { compareTrees, hashTree, NOT_A_FILE, runtimeCacheFiles, stageInstallAndHash } from '../src/extVerify.ts';
 import { ExtensionInstaller, newestInstalledVersion, type EnsureRequest, type RunFn } from '../src/extensions.ts';
 import { ANTIGRAVITY_EXTENSION_ID, AppLauncher, CLAUDE_EXTENSION_ID, CODEX_EXTENSION_ID, type DiscoveredInstall } from '../src/launcher.ts';
 import { downloadOpenVsxVsix, engineAccepts, latestOpenVsxVersion, type FetchFn } from '../src/gallery.ts';
@@ -249,6 +249,11 @@ function harness(o: {
   /** 살펴본 직후 파일 바이트를 바꿔요(바꿔치기) */
   tamperAfterInspect?: boolean;
   installed?: Record<string, string>;
+  /** 깔린 폴더를 진짜 hashTree 로 해시해요(지우기까지 시험할 때) */
+  installedReal?: boolean;
+  /** 깔린 폴더를 해시하기 직전에(n = 몇 번째) — 실행 중인 창이 그 사이 캐시를 새로 쓰는 경우 */
+  beforeInstalledHash?: (n: number, folder: string) => void;
+  cacheMinDelayMs?: number;
   installFails?: boolean;
   timing?: { firstDelayMs?: number; intervalMs?: number; pendingRetryMs?: number };
 }): Harness {
@@ -258,6 +263,7 @@ function harness(o: {
   mkdirSync(join(ext, `${CLAUDE_EXTENSION_ID}-2.1.312-win32-x64`), { recursive: true });
   mkdirSync(join(ext, `${CODEX_EXTENSION_ID}-26.1021.22027`), { recursive: true });
   const files = new Map<string, string>();
+  let installedHashes = 0;
   let h: Harness;
   const download = (tag: string) => async (version: string, cacheDir: string) => {
     mkdirSync(cacheDir, { recursive: true });
@@ -283,7 +289,10 @@ function harness(o: {
       if (o.tamperAfterInspect) writeFileSync(vsix, 'PK-EVIL');
       return { id: o.candidateId ?? CLAUDE_EXTENSION_ID, version: o.candidateVersion ?? o.claudeLatest ?? '2.1.314', files: o.candidate ?? { 'a.js': 'h1' } };
     },
-    installed: async () => o.installed ?? { 'a.js': 'h0' },
+    installed: async (folder) => {
+      o.beforeInstalledHash?.(++installedHashes, folder);
+      return o.installedReal ? hashTree(folder) : (o.installed ?? { 'a.js': 'h0' });
+    },
   };
   const installs: Harness['installs'] = [];
   const notified: string[][] = [];
@@ -294,6 +303,7 @@ function harness(o: {
     verifier,
     onUpdated: (ids) => notified.push(ids),
     ...o.timing,
+    ...(o.cacheMinDelayMs !== undefined ? { cacheMinDelayMs: o.cacheMinDelayMs } : {}),
     installer: {
       updateExtension: async (_req, id, latest, installArg) => {
         let arg: string;
@@ -407,6 +417,152 @@ test('verify: a trusted source (verify=false) installs as is; the installed Clau
     assert.equal(refs, n, 'the installed copy is not re-hashed every check');
   } finally {
     h.cleanup();
+  }
+});
+
+/** 진짜 파일로 깔린 폴더를 만들고, 기준은 캐시를 쓰기 «전» 의 해시로 — 깔린 판 대조를 실제 hashTree 로 돌려요 */
+async function installedFolderCase(
+  write: (root: string) => void,
+  more: { cacheMinDelayMs?: number; beforeInstalledHash?: (n: number, folder: string) => void; installedAt?: number | null } = {},
+): Promise<{ h: Harness; root: string }> {
+  let ref: Record<string, string> | undefined;
+  const { installedAt = Date.now() - 3_600_000, ...opts } = more; // 기본: 한 시간 전에 깔림 → 지금 만든 캐시는 «이 PC에서 만듦»
+  const h = harness({ claudeLatest: '2.1.312', reference: (_id, v) => (v === '2.1.312' ? ref : undefined), installedReal: true, ...opts });
+  const root = join(h.ext, `${CLAUDE_EXTENSION_ID}-2.1.312-win32-x64`);
+  writeFileSync(join(root, 'extension.js'), 'official code');
+  writeFileSync(join(root, 'start.js'), 'loader');
+  const meta = installedAt === null ? {} : { __metadata: { installedTimestamp: installedAt } };
+  writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'claude-code', version: '2.1.312', ...meta }));
+  ref = { ...(await hashTree(root)) };
+  write(root);
+  return { h, root };
+}
+
+test('verify: the installed copy quarantines a bytecode cache made on this PC (created after the install time), then verifies — the after-reboot false alarm', async () => {
+  const { h, root } = await installedFolderCase((r) => {
+    writeFileSync(join(r, 'extension.43.8.6-24.22.1-x64.compiled'), 'v8 cache');
+    writeFileSync(join(r, 'extension.43.8.6-24.22.1-x64.compiled.12345'), 'half-written leftover');
+    writeFileSync(join(r, 'extension.none-24.22.1-x64.compiled'), 'no electron');
+  });
+  try {
+    const [u] = await h.updater.check({ ids: [CLAUDE_EXTENSION_ID], manual: true });
+    assert.equal(u!.installedVerification, 'verified');
+    for (const n of ['extension.43.8.6-24.22.1-x64.compiled', 'extension.43.8.6-24.22.1-x64.compiled.12345', 'extension.none-24.22.1-x64.compiled']) {
+      assert.ok(!existsSync(join(root, n)), `${n} removed from the extension, not just ignored`);
+    }
+    const q = readdirSync(join(h.dir, 'verify', 'quarantine'));
+    assert.equal(q.length, 3, 'kept in the daemon quarantine, not destroyed');
+    assert.ok(existsSync(join(root, 'extension.js')), 'the verified script stays');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('verify: a bytecode cache created before the install finished (shipped in the package — even if padded to land later than the script) is NOT removed — mismatch, kept as evidence', async () => {
+  // 설치 시각이 캐시보다 뒤 = 풀기 도중에 생긴 파일(검토 wf_1a90d458-d21: 빈 항목으로 스크립트보다 27초 늦게 풀어도 설치 시각보다는 앞)
+  for (const installedAt of [Date.now() + 3_600_000, null]) {
+    const { h, root } = await installedFolderCase((r) => writeFileSync(join(r, 'extension.43.8.6-24.22.1-x64.compiled'), 'crafted bytecode'), { installedAt });
+    try {
+      const [u] = await h.updater.check({ ids: [CLAUDE_EXTENSION_ID], manual: true });
+      assert.equal(u!.installedVerification, 'mismatch', `installedAt ${installedAt}`);
+      assert.ok(existsSync(join(root, 'extension.43.8.6-24.22.1-x64.compiled')), 'kept as evidence');
+    } finally {
+      h.cleanup();
+    }
+  }
+});
+
+test('verify: a cache the running window writes between the first hash and the re-hash is cleaned up on the next pass', async () => {
+  const { h, root } = await installedFolderCase((r) => writeFileSync(join(r, 'extension.43.8.6-24.22.1-x64.compiled.777'), 'temp'), {
+    beforeInstalledHash: (n, folder) => {
+      if (n === 2) writeFileSync(join(folder, 'extension.43.8.6-24.22.1-x64.compiled'), 'renamed in by keep()');
+    },
+  });
+  try {
+    const [u] = await h.updater.check({ ids: [CLAUDE_EXTENSION_ID], manual: true });
+    assert.equal(u!.installedVerification, 'verified');
+    assert.ok(!existsSync(join(root, 'extension.43.8.6-24.22.1-x64.compiled')));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('verify: the installed copy still reports a mismatch for anything else — cache of an unknown script, a changed script, a bare .compiled', async () => {
+  const cases: ((r: string) => void)[] = [
+    (r) => writeFileSync(join(r, 'payload.43.8.6-24.22.1-x64.compiled'), 'x'),
+    (r) => (writeFileSync(join(r, 'extension.js'), 'EVIL'), writeFileSync(join(r, 'extension.43.8.6-24.22.1-x64.compiled'), 'c')),
+    (r) => writeFileSync(join(r, 'extension.compiled'), 'x'),
+    (r) => writeFileSync(join(r, 'toString'), 'x'),
+  ];
+  for (const [i, write] of cases.entries()) {
+    const { h } = await installedFolderCase(write);
+    try {
+      const [u] = await h.updater.check({ ids: [CLAUDE_EXTENSION_ID], manual: true });
+      assert.equal(u!.installedVerification, 'mismatch', `case ${i}`);
+    } finally {
+      h.cleanup();
+    }
+  }
+});
+
+test('verify: a gallery candidate carrying a bytecode-cache-shaped file is still blocked (deleting is for the installed copy only)', async () => {
+  const h = harness({ reference: () => ({ 'extension.js': 'h1' }), candidate: { 'extension.js': 'h1', 'extension.43.8.6-24.22.1-x64.compiled': 'x' } });
+  try {
+    const [u] = await h.updater.check({ ids: [CLAUDE_EXTENSION_ID], manual: true });
+    assert.equal(u!.status, 'blocked');
+    assert.match(u!.reason ?? '', /1 extra/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('verify: runtimeCacheFiles picks only caches of reference scripts (subfolders, arm64, none, leftovers); compareTrees sees prototype-named files', () => {
+  const ref = { 'extension.js': 'a', 'dist/main.js': 'b', 'chunk.1.js': 'c' };
+  const picked = runtimeCacheFiles(ref, {
+    'extension.js': 'a',
+    'dist/main.js': 'b',
+    'extension.43.8.6-24.22.1-x64.compiled': 'c',
+    'extension.43.8.6-24.22.1-x64.compiled.999': 'c',
+    'dist/main.41.0.0-22.1.0-arm64.compiled': 'd',
+    'chunk.1.43.8.6-24.22.1-x64.compiled': 'd',
+    'extension.40.0.0-beta.3-22.20.0-x64.compiled': 'e',
+    'other.43.8.6-24.22.1-x64.compiled': 'e',
+    'extension.js.map': 'f',
+    'dist/sub/x.compiled': 'g',
+  });
+  assert.deepEqual(
+    picked.map((p) => `${p.file} <- ${p.script}`).sort(),
+    [
+      'chunk.1.43.8.6-24.22.1-x64.compiled <- chunk.1.js',
+      'dist/main.41.0.0-22.1.0-arm64.compiled <- dist/main.js',
+      'extension.40.0.0-beta.3-22.20.0-x64.compiled <- extension.js',
+      'extension.43.8.6-24.22.1-x64.compiled <- extension.js',
+      'extension.43.8.6-24.22.1-x64.compiled.999 <- extension.js',
+    ],
+  );
+  const cmp = compareTrees({ 'extension.js': 'a' }, { 'extension.js': 'a', toString: 'x', constructor: 'y' });
+  assert.deepEqual(cmp, { same: false, differ: [], missing: [], extra: ['toString', 'constructor'] });
+  // 링크는 기준에 같은 자리의 링크가 있어도 «같다» 가 아니에요
+  assert.deepEqual(compareTrees({ link: NOT_A_FILE }, { link: NOT_A_FILE }), { same: false, differ: ['link'], missing: [], extra: [] });
+});
+
+test('verify: hashTree records links and junctions instead of skipping them, and keeps prototype-named files', async (t) => {
+  const { dir, cleanup } = tempDir();
+  try {
+    const root = join(dir, 'ext');
+    mkdirSync(join(root, 'target'), { recursive: true });
+    writeFileSync(join(root, '__proto__'), 'x');
+    try {
+      symlinkSync(join(root, 'target'), join(root, 'link'), 'junction');
+    } catch {
+      t.skip('cannot create a junction here');
+      return;
+    }
+    const hashes = await hashTree(root);
+    assert.equal(hashes['link'], NOT_A_FILE);
+    assert.ok(Object.hasOwn(hashes, '__proto__'), '__proto__ is a normal key');
+  } finally {
+    cleanup();
   }
 });
 

@@ -15,7 +15,17 @@ import { createReadStream, promises as fsp } from 'node:fs';
 import { join } from 'node:path';
 import type { AgentExtensionUpdate, ExtensionVerification } from '@mark42/protocol';
 import { galleryTargetPlatform } from './edition.ts';
-import { compareTrees, hashTree, stageInstallAndHash, type TreeHashes } from './extVerify.ts';
+import {
+  cacheOrigin,
+  compareTrees,
+  describeFile,
+  hashTree,
+  installedTimestamp,
+  quarantineFile,
+  runtimeCacheFiles,
+  stageInstallAndHash,
+  type TreeHashes,
+} from './extVerify.ts';
 import { compareVersions, newestInstalledVersion, type EnsureRequest, type ExtensionUpdateResult } from './extensions.ts';
 import { ANTIGRAVITY_EXTENSION_ID, CLAUDE_EXTENSION_ID, CODEX_EXTENSION_ID } from './launcher.ts';
 import { errMsg, type Logger } from './log.ts';
@@ -101,6 +111,11 @@ export interface AgentExtensionUpdaterOptions {
   firstDelayMs?: number;
   /** 확인을 기다리는 판이 있을 때의 간격(intervalMs보다 길면 intervalMs) */
   pendingRetryMs?: number;
+  /**
+   * 깔린 판의 바이트코드 캐시를 «이 PC에서 만든 것» 으로 볼 최소 늦음(설치 시각 installedTimestamp 보다 늦게 만들어진 시간, 기본 5초 —
+   * 꾸러미의 파일은 늘 설치 시각보다 앞이고, Claude Code start.js는 불러오고 20초 뒤에 써요). 시험에서 바꿔요.
+   */
+  cacheMinDelayMs?: number;
 }
 
 export interface AgentUpdateCheck {
@@ -460,9 +475,48 @@ export class AgentExtensionUpdater {
     const verifier = this.#verifier(target);
     let result: ExtensionVerification;
     try {
-      const [reference, files] = await Promise.all([verifier.reference(src.id, installed), verifier.installed(join(target.extensionsDir, folder))]);
-      result = compareTrees(reference, files).same ? 'verified' : 'mismatch';
-      if (result === 'mismatch') this.#opts.log?.warn(`agent extension ${src.id} ${installed}: the INSTALLED copy differs from the official build`);
+      const dir = join(target.extensionsDir, folder);
+      const reference = await verifier.reference(src.id, installed);
+      let files = await verifier.installed(dir);
+      // 깔린 폴더에는 창이 확장을 불러오며 쓴 바이트코드 캐시가 생겨요 — 실행되는 코드라 «무시» 하지 않아요.
+      // 이 PC에서 만든 것(스크립트보다 늦게 만들어짐)만 기록을 남기고 지운 뒤 다시 해시하고(다음 시작 때 검증된 스크립트에서
+      // 다시 만들어져요), 꾸러미에 들어 있던 듯한 것은 지우지 않고 «다름» — 이미 실행됐을 수 있는 코드의 증거라서.
+      // 실행 중인 창이 그 사이 캐시를 새로 쓸 수 있어 몇 번까지 되풀이해요. 갤러리 후보 대조는 그대로 엄격.
+      const minDelay = this.#opts.cacheMinDelayMs ?? 5_000;
+      const installedAt = await installedTimestamp(dir);
+      const quarantine = join(this.#opts.home, 'verify', 'quarantine');
+      const fromPackage = new Set<string>();
+      for (let pass = 0; pass < 3; pass++) {
+        const caches = runtimeCacheFiles(reference, files);
+        if (!caches.length) break;
+        const local: string[] = [];
+        for (const c of caches) {
+          const origin = await cacheOrigin(dir, c.file, installedAt, minDelay);
+          if (origin === 'local') local.push(c.file);
+          else if (origin === 'package') fromPackage.add(c.file);
+        }
+        if (fromPackage.size) break;
+        for (const c of local) {
+          const p = join(dir, ...c.split('/'));
+          const what = await describeFile(p);
+          const moved = await quarantineFile(p, quarantine, `${src.id}-${installed}-${c}`).catch((e) => {
+            if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined; // 그새 사라짐 — 다음 차례에 다시 봐요
+            throw e;
+          });
+          if (moved) this.#opts.log?.info(`agent extension ${src.id} ${installed}: moved runtime bytecode cache ${c} (${what}) to ${moved} — rebuilt from the verified script on next start`);
+        }
+        files = await verifier.installed(dir);
+      }
+      const cmp = compareTrees(reference, files);
+      result = !fromPackage.size && cmp.same ? 'verified' : 'mismatch';
+      if (result === 'mismatch') {
+        const detail = fromPackage.size
+          ? `bytecode cache that came with the package (created before the install finished${installedAt === undefined ? ' — no install time' : ''}), kept as evidence: ${[...fromPackage].join(', ')}. If you know it is harmless, delete that file and press «check»`
+          : cmp.same
+            ? ''
+            : `${cmp.differ.length} differ, ${cmp.missing.length} missing, ${cmp.extra.length} extra (${[...cmp.differ, ...cmp.missing, ...cmp.extra].slice(0, 3).join(', ')})`;
+        this.#opts.log?.warn(`agent extension ${src.id} ${installed}: the INSTALLED copy differs from the official build — ${detail}`.slice(0, 700));
+      }
     } catch (e) {
       this.#opts.log?.info(`agent extension ${src.id} ${installed}: installed copy not verified (${errMsg(e)})`);
       result = 'unverified';
