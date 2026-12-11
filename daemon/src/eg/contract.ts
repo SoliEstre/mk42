@@ -48,9 +48,12 @@ export function sourced(v: unknown, vocab?: readonly string[], ci = false): EgVa
 }
 
 function sourcedBool(v: unknown): EgValue<boolean> {
-  const base = sourced(v);
-  if (!v || typeof v !== 'object') return { value: null, basis: base.basis, source: base.source };
-  const raw = (v as Record<string, unknown>).value;
+  // sourced()는 문자열이 아닌 값을 basis 'unknown'으로 돌려서(문자열 칸용), 불리언 칸은 basis·source만 같은 규칙으로 따로 읽어요
+  //   — 그대로 쓰면 계약의 subscaler {value:false, basis:'default'}가 «모름»이 돼요(2026-12-11 /egstatus 실파일로 발견)
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return { value: null, basis: 'unknown', source: null };
+  const o = v as Record<string, unknown>;
+  const base = { basis: (typeof o.basis === 'string' && (BASES as readonly string[]).includes(o.basis) ? o.basis : 'unknown') as EgBasis, source: locator(o.source) };
+  const raw = o.value;
   if (base.basis === 'invalid' || base.basis === 'unknown') return { value: null, basis: base.basis, source: base.source };
   if (typeof raw === 'boolean' || raw === null || raw === undefined) return { value: typeof raw === 'boolean' ? raw : null, basis: base.basis, source: base.source };
   return { value: null, basis: 'unknown', source: base.source, raw: safeText(String(raw), 40) ?? '?' };

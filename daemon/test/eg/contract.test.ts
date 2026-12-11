@@ -70,6 +70,20 @@ test('모르는 필드는 무시, 모르는 enum·basis는 «모름(원문)», i
   assert.deepEqual(c.toggles!.speculation, { value: null, basis: 'invalid', source: '.agent/speculation.json' });
 });
 
+test('subscaler 불리언 값 — false/default·true/marker는 그대로, 문자열이면 «모름(원문)»', () => {
+  const t = (sub: unknown) => (parseEgStatus({ ...EXAMPLE, toggles: { ...(EXAMPLE as { toggles: object }).toggles, subscaler: sub } }) as EgStatusContract).toggles!.subscaler;
+  // /egstatus가 마커 없을 때 쓰는 모양(2026-12-11 실파일) — 예전엔 sourced()를 거쳐 «모름»이 됐어요
+  assert.deepEqual(t({ value: false, basis: 'default', source: null, family: null, effort: null }), { value: false, basis: 'default', source: null, family: null, effort: null });
+  const on = t({ value: true, basis: 'marker', source: '.agent/subscaler.json', family: 'anthropic', effort: 'high' });
+  assert.equal(on.value, true);
+  assert.equal(on.basis, 'marker');
+  assert.equal(on.source, '.agent/subscaler.json');
+  const odd = t({ value: 'yes', basis: 'marker', source: null });
+  assert.equal(odd.value, null);
+  assert.equal(odd.basis, 'unknown');
+  assert.equal(t({ value: true, basis: 'invalid', source: null }).value, null);
+});
+
 test('절대 경로·..·~ 출처는 버려요', () => {
   const c = parseEgStatus({
     ...EXAMPLE,
