@@ -11,7 +11,19 @@ import type {
 } from '@mark42/protocol';
 import { layoutTabs, modelEffortText, parseCloneUrl, type HubSharedPrefs } from '@mark42/protocol';
 import { ANCHOR_TTL_MS, anchorElement, Bubble, type Anchor } from './bubble.ts';
-import { clear, confirmButton, el, HOLD_SELECTOR, isSelectDrag, keepScroll, SelectionHold, selectionInSelectable, selectionInside } from './dom.ts';
+import {
+  clear,
+  closeMenusOutside,
+  confirmButton,
+  el,
+  HOLD_SELECTOR,
+  isSelectDrag,
+  keepScroll,
+  SelectionHold,
+  selectionInSelectable,
+  selectionInside,
+  wireDetailsMenu,
+} from './dom.ts';
 import { canPickFolder, isAbsoluteWinPath, looksLikeRepoAddress, pickFolder, pushRecentFolder } from './host-bridge.ts';
 import type { HubUiCommand } from './host-messages.ts';
 import { t, t as tr } from './i18n.ts';
@@ -24,6 +36,10 @@ import {
   chipsFor,
   currentPhaseIndex,
   cwdBasename,
+  egActions,
+  egBoardTooltip,
+  egMenuTargets,
+  egStatusTooltip,
   filterTree,
   folderForCwd,
   folderLabel,
@@ -127,6 +143,8 @@ export interface PrefsStore {
 }
 
 const ROOT_LIMIT = 10;
+/** 폴더 탭 EG ▾ 메뉴가 열려 있어 폴더 목록 그리기를 미루는 최대 시간(이름 고르기를 지키는 SELECTION_HOLD_MS와 같은 생각) */
+const FOLDER_MENU_HOLD_MS = 30_000;
 
 function strArr(v: unknown): string[] {
   return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
@@ -197,6 +215,8 @@ export class HubApp {
    */
   #pointerHeldAt = 0;
   #heldRenders = new Set<'pinned' | 'folders' | 'tasks' | 'usage'>();
+  /** 폴더 탭 EG ▾ 메뉴를 연 시각(닫히면 undefined) — FOLDER_MENU_HOLD_MS가 지나면 더 미루지 않아요 */
+  #folderMenuSince: number | undefined;
   /** 마지막으로 누른 자리 — 단추 안 이름을 끌어 고른 것(SELECT_DRAG_PX 넘게 움직임)과 그냥 누르기를 가려요 */
   #downAt: { x: number; y: number } | undefined;
   /**
@@ -327,6 +347,8 @@ export class HubApp {
       'pointerdown',
       (e) => {
         this.#downAt = { x: e.clientX, y: e.clientY };
+        // 폴더 탭의 EG ▾ 메뉴 — 바깥을 누르면 닫아요(듣개는 여기 한 번만. 닫히면 미룬 폴더 그리기를 해요)
+        closeMenusOutside(this.#folderList, e.target);
         // 고를 수 있는 글 밖을 누르면 사용자가 다른 일을 해요 — 고른 이름 때문에 미룬 그리기를 풀어요(화면 틀을 눌러도 고른 게 남아 있어서).
         // 글 안을 누르면 새로 고르기 시작일 수 있어서 처음부터 다시 재요(그냥 누르기였으면 아래 click에서 풀어요)
         if (e.target instanceof Element && e.target.closest(HOLD_SELECTOR)) this.#selHold.pressInside();
@@ -426,11 +448,26 @@ export class HubApp {
 
   /** 누르고 있는 중이면 미뤄 두고 true(창 밖에서 떼어 pointerup을 못 받는 경우를 생각해 1.5초 넘게 누르고 있으면 그냥 그려요) */
   #holdRender(region: 'pinned' | 'folders' | 'tasks' | 'usage'): boolean {
+    // 폴더 탭 EG ▾ 메뉴가 열려 있는 동안은 폴더 목록을 다시 만들지 않아요(누르려던 항목이 바뀌지 않게) — 닫히면(바깥·Esc·항목·초점이 나감) 바로 그려요.
+    // 안전망: 폴더 탭이 안 보이거나 FOLDER_MENU_HOLD_MS가 지났으면 메뉴를 닫고 그냥 그려요(못 닫힌 메뉴가 목록을 영영 멈추지 않게)
+    if (region === 'folders' && this.#folderMenuOpen()) {
+      const since = this.#folderMenuSince ?? (this.#folderMenuSince = Date.now());
+      if (this.#shown.has('folders') && Date.now() - since <= FOLDER_MENU_HOLD_MS) {
+        this.#heldRenders.add(region);
+        return true;
+      }
+      for (const m of this.#folderList.querySelectorAll<HTMLDetailsElement>('details.menu[open]')) m.open = false;
+      this.#folderMenuSince = undefined;
+    }
     const pressed = !!this.#pointerHeldAt && Date.now() - this.#pointerHeldAt <= 1500;
     // 이름을 고른 채여도 미뤄요(고른 게 지워지지 않게, 최대 SELECTION_HOLD_MS)
     if (!pressed && !this.#selectionHolding()) return false;
     this.#heldRenders.add(region);
     return true;
+  }
+
+  #folderMenuOpen(): boolean {
+    return !!this.#folderList.querySelector('details.menu[open]');
   }
 
   #flushHeldRenders(): void {
@@ -489,6 +526,11 @@ export class HubApp {
     // 입력칸(클릭·Tab·터치)이 새 요소로 바뀌어 초점이 풀려요(2026-11-02). 다음 차례면 초점이 이미 내려앉아 있어 그 칸을 지켜요.
     if (kinds.has('pinned') || kinds.has('sessions') || kinds.has('folders')) this.#heldRenders.add('pinned');
     if (kinds.has('folders') || kinds.has('sessions') || kinds.has('windows') || kinds.has('pinned')) this.#heldRenders.add('folders');
+    // EG 요약(eg.summary) — 고정 세션 폴더 묶음 머리·폴더 탭 ▾ 메뉴
+    if (kinds.has('eg')) {
+      this.#heldRenders.add('pinned');
+      this.#heldRenders.add('folders');
+    }
     // 폴더 이름이 작업 세션 머리에 쓰여서 folders도 봐요.
     if (kinds.has('tasks') || kinds.has('folders')) this.#heldRenders.add('tasks');
     if (kinds.has('usage') || kinds.has('connection')) this.#heldRenders.add('usage');
@@ -1025,6 +1067,9 @@ export class HubApp {
     if (this.#shown.has('usage')) this.#usageView.show();
     // 작업 탭이 새로 보이면 알림을 놓쳤어도 지금 것으로 다시 읽어요.
     if (this.#shown.has('tasks') && !prev.has('tasks')) void this.#store.refreshTasks();
+    // 폴더·고정 세션 탭이 새로 보이면 EG 요약도(1분에 한 번까지) — 'eg' 알림을 못 받는 창에서도 단추가 따라오게
+    const egShown = (tab: HubTab) => this.#shown.has(tab) && !prev.has(tab);
+    if (egShown('folders') || egShown('pinned')) void this.#store.refreshEgIfStale();
     // 사용량 탭이 보이면 요약을 다시 읽고 잔여량을 한 번 물어요(안 보일 때는 읽지 않아요)
     this.#store.setUsageVisible(this.#shown.has('usage'));
     this.#syncTaskClock();
@@ -1215,8 +1260,19 @@ export class HubApp {
 
   #renderFolders(): void {
     if (this.#holdRender('folders')) return;
+    // 다시 그린 뒤 같은 단추로 초점을 돌려줘요(편집기·EG ▾ — 메뉴 항목을 누른 뒤엔 ▾로)
+    const active = document.activeElement;
+    const focusKey = active instanceof HTMLElement && this.#folderList.contains(active) ? active.dataset.focusKey : undefined;
     // 통째로 다시 그려도 스크롤 자리는 그대로(다른 창 변경·펼치기 뒤 맨 위로 튀지 않게)
     keepScroll(this.#folderList, () => this.#renderFoldersNow());
+    if (focusKey) {
+      for (const b of this.#folderList.querySelectorAll<HTMLElement>('[data-focus-key]')) {
+        if (b.dataset.focusKey === focusKey) {
+          b.focus({ preventScroll: true });
+          break;
+        }
+      }
+    }
   }
 
   #renderFoldersNow(): void {
@@ -1318,10 +1374,11 @@ export class HubApp {
         ),
         el('button', {
           cls: 'btn',
-          attrs: { type: 'button', title: t('folders.editorTitle') },
+          attrs: { type: 'button', title: t('folders.editorTitle'), 'data-focus-key': `fed:${f.id}` },
           text: t('folders.editor'),
           on: { click: () => void store.openEditor(f) },
         }),
+        this.#folderEgMenu(f),
         confirmButton(t('folders.remove'), t('folders.removeConfirm'), () => void store.removeFolder(f.id), 'danger subtle'),
       ),
     );
@@ -1334,6 +1391,60 @@ export class HubApp {
       body.append(this.#agentGroup(f, t, loadedSessions));
     }
     return el('section', { cls: ['folder', collapsed && 'collapsed'], attrs: { 'data-folder-id': f.id } }, head, body);
+  }
+
+  /**
+   * 편집기 단추 오른쪽 ▾ — «EG 현황»·«보드 열기»(업데이트 2). 둘 다 해당 없으면(EG 아님·보드 없음·옛 데몬·아직 모름) 없어요.
+   * <details> 메뉴: Enter·Space로 열고 Tab으로 항목, Esc·바깥 누르기·항목 누르기로 닫혀요. 열려 있는 동안 폴더 목록 그리기를 미뤄요(#holdRender)
+   */
+  #folderEgMenu(f: Folder): HTMLElement | null {
+    const store = this.#store;
+    const brief = store.egFor(f.path);
+    const a = egActions(brief);
+    const targets = egMenuTargets(a);
+    if (targets.length === 0) return null;
+    const label = t('eg.menu', folderLabel(f));
+    // 항목도 ▾와 같은 키 — 누른 뒤 다시 그려지면 초점·말풍선이 ▾로 돌아와요(DOM 순서상 ▾가 먼저 잡혀요)
+    const key = `fmenu:${f.id}`;
+    const summary = el('summary', {
+      cls: 'btn icon eg-menu-toggle',
+      attrs: { title: label, 'aria-label': label, 'data-focus-key': key },
+      text: '▾',
+    });
+    const menu = el('details', { cls: 'menu folder-eg-menu', attrs: { 'data-folder-id': f.id } });
+    const items = targets.map((target) =>
+      el('button', {
+        cls: ['btn small', target === 'status' && a.presumed && 'presumed'],
+        attrs: {
+          type: 'button',
+          title: target === 'status' ? egStatusTooltip(f.path, brief) : egBoardTooltip(f.path, brief),
+          'data-focus-key': key,
+        },
+        text: target === 'status' ? t('eg.status') : t('eg.openBoard'),
+        on: {
+          click: () => {
+            menu.open = false;
+            summary.focus();
+            void store.openEg(f.path, target);
+          },
+        },
+      }),
+    );
+    menu.append(summary, el('div', { cls: 'menu-panel', attrs: { role: 'group', 'aria-label': label } }, items));
+    // 펼침 상태는 <details>/<summary>가 스스로 알려요(aria-expanded를 따로 달지 않아요)
+    wireDetailsMenu(menu, summary, () => this.#scheduleFlush());
+    // 연 때를 적어 두고(#holdRender 안전망), 그 한도가 지나도 열려 있으면 미룬 그리기를 해요(그때 메뉴를 닫아요)
+    menu.addEventListener('toggle', () => {
+      if (!menu.open) {
+        this.#folderMenuSince = undefined;
+        return;
+      }
+      const opened = (this.#folderMenuSince = Date.now());
+      setTimeout(() => {
+        if (menu.open && this.#folderMenuSince === opened && this.#heldRenders.size > 0) this.#scheduleFlush();
+      }, FOLDER_MENU_HOLD_MS + 50);
+    });
+    return menu;
   }
 
   #agentGroup(

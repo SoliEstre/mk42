@@ -42,6 +42,7 @@ import { createAntigravityQuotaReader, createAntigravityUsageScanner } from './u
 import { createClaudeQuotaReader, createClaudeUsageScanner } from './usage/claudeUsage.ts';
 import { createCodexQuotaReader, createCodexUsageScanner } from './usage/codexUsage.ts';
 import { createUsageService } from './usage/service.ts';
+import { createEgService } from './eg/service.ts';
 import type { QuotaReader, UsageScanner } from './usage/types.ts';
 
 /** --boot: 콘솔 창 없이 자기 자신을 다시 띄워요. 띄웠으면 true(부모는 끝내요). */
@@ -341,6 +342,17 @@ async function main(): Promise<number> {
     log: usageLogFn,
   });
 
+  // EG 현황(업데이트 2) — 폴더의 EG 채택·보드, 에이전트 창의 받은 것·보낸 것. 읽기 전용, 공용 코어(비-EG 폴더엔 아무것도 없어요)
+  const egLog = log.child('eg');
+  let egFolders: () => string[] = () => [];
+  const claudeIndexer = indexers.find((i) => i.agent === 'claude');
+  const eg = createEgService({
+    claudeDir: claudeConfigDir(),
+    folders: () => egFolders(),
+    ...(claudeIndexer ? { liveClaudeSessions: async () => (await claudeIndexer.live()).map((l) => l.sessionId) } : {}),
+    log: (m) => egLog.info(m),
+  });
+
   let boot: BootResumeHandle | undefined;
   let shutdown: (signal: string, exitCode?: number) => Promise<void> = async () => undefined;
   const core = new DaemonCore({
@@ -363,6 +375,7 @@ async function main(): Promise<number> {
     agentUpdates,
     tasks,
     usage,
+    eg,
     mk42Update,
     // C3 준비 진행 + 재개 창 목록(창마다 hello·단계·결과)
     onWindowHello: (w) => launchProgress.windowHello({ workspaceFile: w.workspaceFile, slotId: w.slotId }),
@@ -377,6 +390,8 @@ async function main(): Promise<number> {
   await core.start();
   tasks.start(() => core.notifyTasksChanged());
   usage.start(() => core.notifyUsageChanged());
+  egFolders = () => core.egFolders();
+  eg.start({ onFolderChanged: () => core.notifyEgChanged(), onMailboxChanged: (clientId, mailbox) => core.notifyEgMailbox(clientId, mailbox) });
   notifyUpdated = (ids) => core.notifyExtensionsUpdated(ids);
   // 끝(깔림·실패·사용자 확인 대기)을 준비 진행의 claude-extension 단계로 돌려줘요
   onVerifiedExtensionMissing = (id) =>
@@ -436,6 +451,7 @@ async function main(): Promise<number> {
     mk42Update.close();
     tasks.stop();
     usage.stop();
+    eg.stop();
     overlayServices?.close?.();
     await Promise.allSettled([hub?.close(), pipeServer.close()]);
     await core.close().catch((e) => log.error(`core close failed: ${errMsg(e)}`));

@@ -97,6 +97,12 @@ export const CAPABILITY_QUIT_FOR_UPDATE = 'app.quitForUpdate';
  */
 export const CAPABILITY_OPEN_PIPELINE = 'agent.openPipeline';
 
+/**
+ * 창 기능: EG 현황(업데이트 2) — state.changed의 'eg' 주제를 알아들어요(세션 목록을 다시 읽지 않아요). 이 기능을 알린 창(통합 창 역할 포함)만
+ * 'eg' 주제를 받아요 — 옛 확장은 모르는 주제에도 세션 탭을 새로 그려서요
+ */
+export const CAPABILITY_EG = 'eg.status';
+
 export type SessionStatus = 'idle' | 'busy' | 'waiting' | 'stopped';
 
 export interface SessionSummary {

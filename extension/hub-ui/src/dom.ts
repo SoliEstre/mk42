@@ -273,3 +273,45 @@ export function wireSelectPick(sel: HTMLSelectElement, onPick: (value: string, o
     else keyed = false;
   });
 }
+
+// ---- <details> 메뉴 ----
+
+/**
+ * <details class="menu"> 메뉴(splitView.ts의 프리셋 메뉴와 같은 동작): Esc면 닫고 summary로 초점을 돌려요. 열 때 창 밖으로 나가면(좁은 칸)
+ * 패널을 안으로 밀어 넣어요 — CSSOM이라 엄격한 CSP에서도 돼요. 바깥 누르기는 부르는 쪽이 문서에 한 번만 건 듣개로 닫아요(다시 그릴 때마다 걸면 쌓여요)
+ */
+export function wireDetailsMenu(menu: HTMLDetailsElement, summary: HTMLElement, onClose?: () => void): void {
+  menu.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || !menu.open) return;
+    e.stopPropagation();
+    menu.open = false;
+    summary.focus();
+  });
+  // Tab·Shift+Tab으로 초점이 메뉴 밖으로 나가면 닫아요 — 열린 채 남으면 Esc도 안 듣고(듣개가 메뉴에 있어요) 부르는 쪽 그리기를 계속 미뤄요.
+  // relatedTarget이 없으면(창 밖으로·초점 잃음) 닫지 않아요 — 다른 창을 보고 돌아와도 열려 있게(바깥 누르기는 따로 닫아요)
+  menu.addEventListener('focusout', (e) => {
+    const next = e.relatedTarget;
+    if (menu.open && next instanceof Node && !menu.contains(next)) menu.open = false;
+  });
+  menu.addEventListener('toggle', () => {
+    const panel = menu.querySelector<HTMLElement>(':scope > .menu-panel');
+    if (panel) {
+      panel.style.removeProperty('right');
+      if (menu.open) {
+        const r = panel.getBoundingClientRect();
+        const room = document.documentElement.clientWidth;
+        const pad = 4;
+        if (r.left < pad) panel.style.right = `${r.left - pad}px`;
+        else if (r.right > room - pad) panel.style.right = `${r.right - (room - pad)}px`;
+      }
+    }
+    if (!menu.open) onClose?.();
+  });
+}
+
+/** 바깥을 눌렀으면 root 안의 열린 메뉴를 닫아요 — 캡처 pointerdown 듣개에서 불러요 */
+export function closeMenusOutside(root: ParentNode, target: EventTarget | null): void {
+  for (const menu of root.querySelectorAll<HTMLDetailsElement>('details.menu[open]')) {
+    if (!(target instanceof Node) || !menu.contains(target)) menu.open = false;
+  }
+}

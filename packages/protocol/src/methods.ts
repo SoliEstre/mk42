@@ -17,6 +17,7 @@ import type {
 import type { HubSharedPrefs } from './hubPrefs.ts';
 import type { HubTheme } from './theme.ts';
 import type { UsageRefreshParams, UsageRefreshResult, UsageSummary, UsageSummaryParams } from './usage.ts';
+import type { EditorShowEgParams, EgFolderBrief, EgMailbox, EgMailboxChanged, EgOpenParams, EgOpenResult, EgProjectStatus } from './eg.ts';
 
 export const PROTOCOL_VERSION = 1;
 
@@ -189,6 +190,27 @@ export interface RequestMap {
    * 바로 답하고 진행은 update.changed(appRestart.restarting·failed)로 알려요
    */
   'app.restartToUpdate': { params: AppRestartToUpdateParams; result: AppRestartToUpdateResult };
+  /**
+   * EG 현황(업데이트 2) — 폴더 하나의 채택·시드·토글·보드(eg-status.json·board.json 계약, 없으면 마커 직접 읽기). folderId(등록 폴더) 또는
+   * folderPath(등록·고정 폴더나 연결된 창의 폴더만 — 아니면 InvalidPath). probe = 자기 보드 루프백 whoami·state.json 요약까지(30초 TTL, 최대 1.5초 기다림).
+   * 바뀌면 state.changed {topics:['eg']}(hub-ws와 CAPABILITY_EG 창만). 옛 데몬·EG 서비스 없음은 METHOD_NOT_FOUND → UI는 EG를 숨겨요
+   */
+  'eg.status': { params: EgStatusParams; result: EgProjectStatus };
+  /** 통합 창 폴더 탭용 요약 — 등록 폴더 + 고정 세션 폴더(folderIds로 좁혀요). 아직 못 잰 폴더는 adopted null, 끝나면 state.changed {eg} */
+  'eg.summary': { params: { folderIds?: string[] }; result: { folders: EgFolderBrief[] } };
+  /**
+   * 부른 에이전트 창의 받은 것·보낸 것(폴더·세션은 WindowInfo에서 — 인자 없음). 창이 아니면 InvalidRequest. 부른 창을 구독시켜
+   * 바뀌면 그 창에만 eg.mailboxChanged. 창은 시작·다시 로드 때 한 번 불러야 해요(알림은 바뀐 것만)
+   */
+  'eg.mailbox': { params: Empty; result: EgMailbox };
+  /** 통합 창·에이전트 창 → 그 폴더의 편집 창을 앞으로(없으면 띄워요) 가져와 editor.showEg를 보내요 */
+  'eg.open': { params: EgOpenParams; result: EgOpenResult };
+}
+
+export interface EgStatusParams {
+  folderPath?: string;
+  folderId?: string;
+  probe?: boolean;
 }
 
 export interface AppRestartToUpdateParams {
@@ -284,7 +306,8 @@ export interface ResumeSessionsResult {
   skipped: { pinnedId: string; reason: ResumeSkipReason; detail?: string }[];
 }
 
-export type StateTopic = 'folders' | 'sessions' | 'windows' | 'pinned' | 'theme' | 'tasks' | 'usage' | 'hubPrefs';
+/** 'eg' = EG 현황(폴더 단위)이 바뀜 — hub-ws는 늘, 창은 CAPABILITY_EG를 알린 창만 받아요(옛 창이 알림마다 세션 목록을 다시 읽지 않게) */
+export type StateTopic = 'folders' | 'sessions' | 'windows' | 'pinned' | 'theme' | 'tasks' | 'usage' | 'hubPrefs' | 'eg';
 
 /** 데몬 → 창 알림 */
 export interface DaemonNotificationMap {
@@ -297,6 +320,10 @@ export interface DaemonNotificationMap {
   'update.changed': Mk42UpdateChanged;
   /** «다시 시작해서 적용»을 확인받았어요 — 옛 판 Mark42 창이 앱을 끝내요(app.restartToUpdate) */
   'app.quitForUpdate': AppQuitForUpdateParams;
+  /** eg.open — 이 편집 창이 EG 현황 탭이나 보드 탭을 열어요(editor.openUri처럼 hello까지 줄 세워요). 옛 확장은 무시해요 */
+  'editor.showEg': EditorShowEgParams;
+  /** eg.mailbox를 부른 그 창에만 — 받은 것·보낸 것이 바뀜 */
+  'eg.mailboxChanged': EgMailboxChanged;
 }
 export type DaemonNotification = keyof DaemonNotificationMap;
 

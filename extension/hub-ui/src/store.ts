@@ -4,6 +4,9 @@ import {
   type AgentKind,
   type AutostartState,
   ErrorCode,
+  type EgFolderBrief,
+  type EgOpenParams,
+  type EgOpenTarget,
   type Folder,
   type HubSharedPrefs,
   type Mk42UpdateAuto,
@@ -26,6 +29,7 @@ import {
   findPinned,
   makePinnedDraft,
   movePinned,
+  pathKeyLite,
   resumeSessionsMessage,
   samePathLite,
   sessionPromptsOf,
@@ -52,6 +56,17 @@ export const USAGE_REFRESH_TIMEOUT_MS = 60_000;
 export const USAGE_QUOTA_POLL_MS = 5 * 60_000;
 /** 사용량 표(프로젝트·세션·워크플로우) 상한 */
 export const USAGE_LIST_LIMIT = 30;
+/** eg.summary — 데몬은 2초까지만 기다리고 못 잰 폴더는 adopted null로 답해요(끝나면 state.changed {eg}) */
+export const EG_SUMMARY_TIMEOUT_MS = 15_000;
+/** eg.open — 편집기 창을 띄우는 window.open과 같은 한도 */
+export const EG_OPEN_TIMEOUT_MS = 60_000;
+/**
+ * 아직 못 잰 폴더(adopted null)가 남으면 eg.summary를 다시 묻는 간격(차례대로, 최대 5번). 데몬은 다 재면 state.changed {eg}를 보내지만
+ * CAPABILITY_EG를 알리지 않은 창(옛 통합 창 등)에는 안 보내서, 알림만 믿으면 그 폴더 단추가 다시 연결될 때까지 숨어 있어요
+ */
+export const EG_RETRY_DELAYS_MS: readonly number[] = [3_000, 6_000, 12_000, 30_000, 30_000];
+/** 폴더·고정 세션 탭이 보일 때·창 목록이 바뀔 때 eg.summary를 다시 묻는 최소 간격(알림을 못 받는 창·지켜보지 않는 폴더도 굳지 않게) */
+export const EG_THROTTLE_MS = 60_000;
 
 export interface HubData {
   folders: Folder[];
@@ -90,6 +105,10 @@ export interface HubData {
   hubPrefs: HubSharedPrefs | undefined;
   /** 어디에 저장하는지 — 'local' = 옛 데몬(hub.prefs 없음)이라 이 창 저장소에만 */
   hubPrefsMode: 'unknown' | 'daemon' | 'local';
+  /** EG 현황 요약(eg.summary, 업데이트 2) — pathKeyLite(folderPath) → 요약. 등록 폴더 + 고정 세션 폴더 */
+  eg: Map<string, EgFolderBrief>;
+  /** 데몬이 eg.summary를 아는지 — undefined = 아직 모름, false = 옛 데몬(METHOD_NOT_FOUND)이라 EG 단추를 다 숨겨요 */
+  egSupported: boolean | undefined;
 }
 
 /** 옛 데몬일 때 프리셋을 둘 이 창 저장소(통합 창 UiPrefs). 새 데몬이어도 시작 화면이 바로 뜨게 마지막 것을 여기에 같이 남겨요 */
@@ -125,6 +144,8 @@ export interface HubStoreOptions {
   pageVisibility?: PageVisibility;
   onError?: (message: string) => void;
   onInfo?: (message: string) => void;
+  /** 지금 시각(ms) — 기본 Date.now. 테스트가 바꿔 끼워요(EG 다시 묻기 간격) */
+  now?: () => number;
 }
 
 export type ChangeKind = StateTopic | 'autostart' | 'connection' | 'update';
@@ -152,6 +173,8 @@ export class HubStore {
     refreshing: false,
     hubPrefs: undefined,
     hubPrefsMode: 'unknown',
+    eg: new Map(),
+    egSupported: undefined,
   };
   #conn: HubConnection;
   #opts: HubStoreOptions;
@@ -190,6 +213,11 @@ export class HubStore {
   #hubStale = false;
   #hubHold = false;
   #toldLocalPrefs = false;
+  /** 못 잰 폴더 때문에 eg.summary를 다시 묻는 타이머·이번에 몇 번째인지(EG_RETRY_DELAYS_MS) */
+  #egRetry: unknown = undefined;
+  #egRetryCount = 0;
+  /** 마지막으로 eg.summary를 보낸 시각 — EG_THROTTLE_MS 안이면 탭·창 목록 때문에는 다시 묻지 않아요 */
+  #egLastAsk = -Infinity;
 
   constructor(conn: HubConnection, opts: HubStoreOptions = {}) {
     this.#conn = conn;
@@ -221,11 +249,21 @@ export class HubStore {
         const topics = (params as { topics?: unknown }).topics;
         // 다른 통합 창(exe ↔ VS Code)이 프리셋을 바꿨어요 — 목록 주제와 따로 다시 읽어요
         if (!Array.isArray(topics) || topics.includes('hubPrefs')) this.#onHubPrefsChanged();
+        // 데몬이 EG 바뀜을 알려 왔으면 기다리던 다시 묻기는 그만 — 이 알림으로 읽은 결과가 아직 못 잰 폴더를 남기면 그때 다시 걸어요
+        if (!Array.isArray(topics) || topics.includes('eg')) this.#stopEgRetry();
         this.#debouncer.push(Array.isArray(topics) ? (topics as StateTopic[]) : ALL_TOPICS);
       }),
       this.#conn.onConnectionChange((connected) => {
         // 끊기면 «옛 데몬(이 창 저장소)» 판정을 잊어요 — 다시 붙은 데몬이 새 판(hub.prefs 있음)일 수 있어요(업데이트로 데몬만 바뀜)
         if (!connected && this.data.hubPrefsMode === 'local') this.data.hubPrefsMode = 'unknown';
+        // EG도 같아요 — 업데이트로 데몬만 바뀌었을 수 있어서 «옛 데몬» 판정을 잊고 다시 물어요
+        if (!connected && this.data.egSupported === false) this.data.egSupported = undefined;
+        // 끊기면 다시 묻기도 처음부터(다시 붙으면 refreshAll이 eg.summary를 읽어요)
+        if (!connected) {
+          this.#stopEgRetry();
+          this.#egRetryCount = 0;
+          this.#egLastAsk = -Infinity;
+        }
         this.#emit(['connection']);
         if (connected) void this.refreshAll();
       }),
@@ -238,6 +276,7 @@ export class HubStore {
   dispose(): void {
     this.#debouncer.dispose();
     this.#stopUsagePoll();
+    this.#stopEgRetry();
     for (const u of this.#unsubs.splice(0)) u();
   }
 
@@ -253,7 +292,23 @@ export class HubStore {
     jobs.push(foldersJob);
     if (topics.has('sessions')) jobs.push(foldersJob.then(() => this.#loadSessions()));
     if (topics.has('windows')) jobs.push(this.#loadWindows());
-    if (topics.has('pinned')) jobs.push(this.#loadPinned());
+    const pinnedJob = topics.has('pinned') ? this.#loadPinned() : Promise.resolve();
+    jobs.push(pinnedJob);
+    // EG 요약 — 'eg' 알림이면 다시 읽고, 폴더·고정 세션이 바뀌었으면 요약에 없는(또는 아직 못 잰) 폴더가 있을 때만(데몬은 캐시에서
+    // 답해도 2초까지 기다릴 수 있어요). 창 목록이 바뀌면 EG_THROTTLE_MS에 한 번까지 — 'eg' 알림을 못 받는 창·지켜보지 않는 폴더도 굳지 않게
+    if (topics.has('eg')) jobs.push(this.#loadEg());
+    else {
+      const listChanged = topics.has('folders') || topics.has('pinned');
+      const windowsChanged = topics.has('windows');
+      if (listChanged || windowsChanged) {
+        jobs.push(
+          Promise.all([foldersJob, pinnedJob]).then(() => {
+            if (listChanged && this.#egMissing()) return this.#loadEg();
+            if (windowsChanged) return this.#loadEgThrottled();
+          }),
+        );
+      }
+    }
     if (topics.has('tasks')) jobs.push(this.#loadTasks());
     if (topics.has('usage')) {
       // 사용량 탭이 보일 때만. 연결될 때(전부 읽기)는 탭을 연 것처럼 잔여량도 한 번 물어요 — 창이 안 보이면 다시 보일 때로 미뤄요
@@ -542,6 +597,89 @@ export class HubStore {
     }
   }
 
+  /** 요약에 없거나 아직 못 잰(adopted null) 등록·고정 세션 폴더가 있는지 — 옛 데몬이면 false(묻지 않아요) */
+  #egMissing(): boolean {
+    if (this.data.egSupported === false) return false;
+    const paths = [...this.data.folders.map((f) => f.path), ...this.data.pinned.map((p) => p.folderPath)];
+    return paths.some((p) => typeof p === 'string' && this.data.eg.get(pathKeyLite(p))?.adopted == null);
+  }
+
+  /**
+   * 폴더·고정 세션 탭이 보이게 됐을 때(app.ts) — EG_THROTTLE_MS에 한 번까지 eg.summary를 다시 물어요.
+   * 'eg' 알림을 못 받는 창(CAPABILITY_EG를 알리지 않음)이나 지켜보는 창이 없는 폴더도 탭을 열면 따라오게
+   */
+  refreshEgIfStale(): Promise<void> {
+    return this.#loadEgThrottled();
+  }
+
+  #loadEgThrottled(): Promise<void> {
+    if (this.data.egSupported === false || !this.#conn.connected) return Promise.resolve();
+    if (this.#now() - this.#egLastAsk < EG_THROTTLE_MS) return Promise.resolve();
+    return this.#loadEg();
+  }
+
+  #now(): number {
+    return (this.#opts.now ?? Date.now)();
+  }
+
+  /** 못 잰 폴더가 남았어요 — 이미 걸려 있지 않으면 다음 간격으로 다시 묻기를 걸어요(EG_RETRY_DELAYS_MS를 다 쓰면 그만) */
+  #scheduleEgRetry(): void {
+    if (this.#egRetry !== undefined || this.#egRetryCount >= EG_RETRY_DELAYS_MS.length) return;
+    const delay = EG_RETRY_DELAYS_MS[this.#egRetryCount++] ?? 30_000;
+    this.#egRetry = (this.#opts.timers ?? defaultTimers).setTimeout(() => {
+      this.#egRetry = undefined;
+      if (this.#conn.connected) void this.#loadEg();
+    }, delay);
+  }
+
+  #stopEgRetry(): void {
+    if (this.#egRetry === undefined) return;
+    (this.#opts.timers ?? defaultTimers).clearTimeout(this.#egRetry);
+    this.#egRetry = undefined;
+  }
+
+  /**
+   * eg.summary — 옛 데몬(METHOD_NOT_FOUND)이면 조용히 숨겨요(토스트 없이, 다시 연결될 때까지 묻지 않아요).
+   * 다른 실패는 지난 요약을 그대로 둬요(자주 바뀌는 곳이라 토스트 없이). 아직 못 잰 폴더(adopted null)는 지난 요약이 있으면 그걸 지켜요(깜빡이지 않게)
+   */
+  async #loadEg(): Promise<void> {
+    if (this.data.egSupported === false || !this.#conn.connected) return;
+    const g = this.#begin('eg');
+    this.#egLastAsk = this.#now();
+    try {
+      const r = await this.#conn.request('eg.summary', {}, EG_SUMMARY_TIMEOUT_MS);
+      if (!this.#current('eg', g)) return;
+      const prev = this.data.eg;
+      const next = new Map<string, EgFolderBrief>();
+      const list: unknown[] = Array.isArray(r?.folders) ? r.folders : [];
+      for (const b of list) {
+        if (typeof b !== 'object' || b === null || typeof (b as EgFolderBrief).folderPath !== 'string') continue;
+        const brief = b as EgFolderBrief;
+        const key = pathKeyLite(brief.folderPath);
+        const old = prev.get(key);
+        next.set(key, brief.adopted == null && old && old.adopted != null ? old : brief);
+      }
+      this.data.eg = next;
+      this.data.egSupported = true;
+      // 지난 요약으로도 못 채운 폴더가 남았으면 조금 뒤 다시 물어요(데몬의 'eg' 알림이 이 창에 안 올 수 있어요). 다 채웠으면 처음부터
+      if ([...next.values()].some((b) => b.adopted == null)) this.#scheduleEgRetry();
+      else {
+        this.#stopEgRetry();
+        this.#egRetryCount = 0;
+      }
+      this.#end('eg', g, true);
+    } catch (e) {
+      if (!this.#current('eg', g)) return;
+      const code = typeof e === 'object' && e !== null ? (e as { code?: unknown }).code : undefined;
+      if (code === ErrorCode.MethodNotFound) {
+        this.data.egSupported = false;
+        this.data.eg = new Map();
+        this.#stopEgRetry();
+      } else console.error('[hub-ui] eg.summary failed', e);
+      this.#end('eg', g, false);
+    }
+  }
+
   async #loadAutostart(): Promise<void> {
     const g = this.#begin('autostart');
     try {
@@ -617,6 +755,12 @@ export class HubStore {
     return undefined;
   }
 
+  /** 그 폴더의 EG 요약 — 옛 데몬·아직 모름이면 undefined(단추를 숨겨요) */
+  egFor(folderPath: string): EgFolderBrief | undefined {
+    if (this.data.egSupported !== true) return undefined;
+    return this.data.eg.get(pathKeyLite(folderPath));
+  }
+
   isPinned(s: SessionSummary): PinnedSession | undefined {
     return findPinned(this.data.pinned, s.agent, s.id);
   }
@@ -645,6 +789,32 @@ export class HubStore {
 
   openEditor(folder: Folder): Promise<void> {
     return this.openWindow({ folderPath: folder.path, role: 'editor' });
+  }
+
+  /**
+   * 그 폴더의 편집기 창에서 EG 현황 탭·보드 탭을 열어요(eg.open — 데몬이 편집기 창을 앞으로 가져오거나 띄우고 editor.showEg를 보내요).
+   * boardId를 안 주면 편집기 창이 골라요(여럿이면 QuickPick). URL·키는 보내지 않아요
+   */
+  async openEg(folderPath: string, target: EgOpenTarget, boardId?: string): Promise<void> {
+    this.#opts.onInfo?.(t('info.openingWindow'));
+    const params: EgOpenParams = boardId && target === 'board' ? { folderPath, target, boardId } : { folderPath, target };
+    try {
+      const r = await this.#conn.request('eg.open', params, EG_OPEN_TIMEOUT_MS);
+      this.#opts.onInfo?.(r?.status === 'forwarded' ? t('info.egForwarded') : t('info.egLaunching'));
+      this.#debouncer.push(['windows']);
+    } catch (e) {
+      const code = typeof e === 'object' && e !== null ? (e as { code?: unknown }).code : undefined;
+      if (code === ErrorCode.MethodNotFound) {
+        // 단추를 그린 뒤 데몬이 옛 판으로 바뀌었어요 — 숨기고 알려요
+        this.data.egSupported = false;
+        this.data.eg = new Map();
+        this.#stopEgRetry();
+        this.#emit(['eg']);
+        this.#opts.onError?.(t('eg.oldDaemon'));
+        return;
+      }
+      this.#fail(target === 'board' ? t('action.openBoard') : t('action.openEg'), e);
+    }
   }
 
   /** 별도 창 모드의 «폴더 등록» — 절대 경로 입력. 성공하면 true */

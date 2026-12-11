@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 // @ts-expect-error — plain .mjs build script without types
-import { buildManifest, listL10nFiles, packageVsix, stampVersion } from '../package-vsix.mjs';
+import { buildManifest, CONTENT_TYPES, listL10nFiles, packageVsix, stampVersion, VSIX_FILES } from '../package-vsix.mjs';
 
 function fakeExtension(): string {
   const root = mkdtempSync(join(tmpdir(), 'mk42-vsix-'));
@@ -22,6 +22,8 @@ function fakeExtension(): string {
   mkdirSync(join(root, 'l10n'));
   writeFileSync(join(root, 'l10n', 'bundle.l10n.ko.json'), '{"Hub window":"통합 창"}');
   writeFileSync(join(root, 'l10n', 'notes.txt'), 'not a bundle');
+  mkdirSync(join(root, 'media'));
+  writeFileSync(join(root, 'media', 'eg.svg'), '<svg xmlns="http://www.w3.org/2000/svg"/>');
   return root;
 }
 
@@ -81,6 +83,7 @@ test('vsix is a zip with the manifest, content types, package.json and the bundl
       'extension/dist/extension.cjs',
       'extension/dist/hub-ui.js',
       'extension/l10n/bundle.l10n.ko.json',
+      'extension/media/eg.svg',
       'extension/package.json',
       'extension/package.nls.json',
       'extension/package.nls.ko.json',
@@ -96,9 +99,32 @@ test('vsix is a zip with the manifest, content types, package.json and the bundl
 
     assert.match(await packageVsix(root, join(root, 'out2')), /mark42-0\.1\.\d+\.vsix$/); // build-stamped by default
 
+    assert.equal(readFileSync(join(x, 'extension', 'media', 'eg.svg'), 'utf8'), '<svg xmlns="http://www.w3.org/2000/svg"/>');
+    assert.match(readFileSync(join(x, '[Content_Types].xml'), 'utf8'), /Extension="\.svg" ContentType="image\/svg\+xml"/);
+
+    // EG 아이콘은 꼭 있어야 해요 — 빠지면 활동 막대에 빈 아이콘이 조용히 실려요
+    rmSync(join(root, 'media', 'eg.svg'));
+    await assert.rejects(packageVsix(root, join(root, 'out')), /media\/eg\.svg not found/);
+    writeFileSync(join(root, 'media', 'eg.svg'), '<svg/>');
+
     rmSync(join(root, 'dist', 'extension.cjs'));
     await assert.rejects(packageVsix(root, join(root, 'out')), /npm run build/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('the EG activity-bar icon is a required vsix file and exists where package.json points', () => {
+  const here = join(import.meta.dirname, '..');
+  const entry = (VSIX_FILES as { path: string; from: string; optional?: boolean }[]).find((f) => f.from === 'media/eg.svg');
+  assert.ok(entry, 'media/eg.svg is listed');
+  assert.equal(entry.path, 'extension/media/eg.svg');
+  assert.notEqual(entry.optional, true, 'not optional');
+  assert.match(CONTENT_TYPES, /\.svg/);
+  const pkg = JSON.parse(readFileSync(join(here, 'package.json'), 'utf8'));
+  const container = pkg.contributes.viewsContainers.activitybar.find((c: { id: string }) => c.id === 'mark42-eg');
+  assert.equal(container?.icon, 'media/eg.svg');
+  const svg = readFileSync(join(here, 'media', 'eg.svg'), 'utf8');
+  assert.match(svg, /^<svg [^>]*viewBox="0 0 24 24"/);
+  assert.doesNotMatch(svg, /<script|<image|href=/i, 'plain vector only');
 });

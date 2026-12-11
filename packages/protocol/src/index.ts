@@ -7,3 +7,4 @@ export * from './client.ts';
 export * from './theme.ts';
 export * from './git.ts';
 export * from './model.ts';
+export * from './eg.ts';

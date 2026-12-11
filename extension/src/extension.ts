@@ -44,6 +44,8 @@ import { defaultRunner, OsKeySender, type OsKeySenderOptions } from './sender.ts
 import { SessionsView } from './sessionsView.ts';
 import { StatusBar } from './statusBar.ts';
 import { TasksMonitor } from './tasksView.ts';
+import { EgStrip } from './eg/egStrip.ts';
+import { EgController } from './eg/egController.ts';
 import { WindowTitle } from './windowTitle.ts';
 
 function readConfig(): RoleConfig {
@@ -133,6 +135,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const adapters = createAdapters(log, { folder: () => resolveFolderPath(cfg, env()), beforeAntigravityOpen: () => panelPlacer.reassert('open', { force: true }) });
   let sessionsView: SessionsView | undefined;
   let tasks: TasksMonitor | undefined;
+  let egStrip: EgStrip | undefined;
   let windowTitle: WindowTitle | undefined;
   // 이 창 알아보기: 창 제목(${mark42Session})에 잠깐 보이지 않는 표식을 넣어 전송기가 이 창 HWND를 찾아요(다른 Mk42 창으로 키가 가지 않게,
   // 통합 창이 전경을 쥐고 있으면 이 창을 올려요 — sender.ts)
@@ -157,6 +160,7 @@ export function activate(context: vscode.ExtensionContext): void {
       log.info(`window bound to ${agent} session ${sessionId}`);
       sessionsView?.refresh();
       void tasks?.reload();
+      void egStrip?.sessionChanged();
       void windowTitle?.refresh();
     },
     ...testHooks.controller,
@@ -180,11 +184,25 @@ export function activate(context: vscode.ExtensionContext): void {
   tasks = new TasksMonitor({ daemon, log, agent: () => agentOfRole(cfg.role), sessionId: () => controller?.sessionId });
   context.subscriptions.push(tasks);
 
+  // 에이전트 창: 컨테이너 맨 위 EG 띠(EG·보드 폴더만 — 'eg' 주제·eg.mailboxChanged는 띠가 직접 받아요)
+  egStrip = new EgStrip({
+    daemon,
+    log,
+    agent: () => agentOfRole(cfg.role),
+    folder: () => resolveFolderPath(cfg, env()),
+    sessionId: () => controller?.sessionId,
+  });
+  context.subscriptions.push(egStrip);
+
   const router = new LinkRouter(log, daemon, () => cfg, env);
   context.subscriptions.push(router);
 
   const hub = new HubPanel(context, daemon, log);
   context.subscriptions.push(hub);
+
+  // 편집 창: EG 현황 탭(첫 탭)·활동 막대 EG 보기·보드 탭 — EG 프로젝트 폴더만(직렬화기는 여기서 바로 등록해요). editor.showEg·'eg' 주제는 직접 받아요
+  const eg = new EgController({ context, daemon, log, role: () => cfg.role, folder: () => resolveFolderPath(cfg, env()) });
+  context.subscriptions.push(eg);
 
   // 에이전트 패널 제목줄의 «업데이트 확인·적용» 단추(에이전트 창만 표시)
   const agentUpdate = new AgentUpdateButton(() => (isAgentRole(cfg.role) ? cfg.role : undefined), () => daemon.api, log);
@@ -208,14 +226,19 @@ export function activate(context: vscode.ExtensionContext): void {
         case 'editor.openUri': {
           if (cfg.role !== 'editor') return;
           const p = params as DaemonNotificationMap['editor.openUri'];
-          void openUriLocally(p.uri, p.kind, p.selection).catch((e) => log.error(`editor.openUri failed (${p.kind})`, e));
+          // 뜰 때 EG 현황 탭을 먼저 열고(최대 3초) 그 뒤에 열어요 — 파일이 활성 탭이 되고 EG는 첫 탭으로 남아요
+          void eg
+            .whenStartupSettled()
+            .then(() => openUriLocally(p.uri, p.kind, p.selection))
+            .catch((e) => log.error(`editor.openUri failed (${p.kind})`, e));
           return;
         }
         case 'state.changed': {
           // 작업 알림({topics:['tasks']})은 작업 보기만, 사용량·프리셋 알림({topics:['usage']}·['hubPrefs'])은 통합 창 몫(중계만) — 세션 목록은 다른 주제가 섞였을 때만 다시 읽어요
           const topics = (params as Partial<DaemonNotificationMap['state.changed']> | undefined)?.topics;
           const list = Array.isArray(topics) ? topics : [];
-          if (list.length === 0 || list.some((t) => t !== 'tasks' && t !== 'usage' && t !== 'hubPrefs')) {
+          // EG 알림({topics:['eg']})은 EG 띠·현황 보기 몫(각자 받아요) — 세션 목록은 다시 읽지 않아요
+          if (list.length === 0 || list.some((t) => t !== 'tasks' && t !== 'usage' && t !== 'hubPrefs' && t !== 'eg')) {
             sessionsView?.refresh();
             windowTitle?.schedule();
           }
@@ -328,6 +351,7 @@ export function activate(context: vscode.ExtensionContext): void {
       refreshStatus();
       sessionsView?.refresh();
       tasks?.refresh();
+      egStrip?.refresh();
       if (prev.role !== cfg.role || prev.slotId !== cfg.slotId || prev.folderPath !== cfg.folderPath || prev.home !== cfg.home) {
         log.info(`role config changed → re-hello (role=${cfg.role ?? '-'})`);
         daemon.restart();
@@ -368,6 +392,7 @@ export function activate(context: vscode.ExtensionContext): void {
       refreshStatus();
       sessionsView?.refresh();
       tasks?.refresh();
+      egStrip?.refresh();
       void vscode.commands.executeCommand('setContext', 'mark42.role', cfg.role ?? '');
       if (prev.role !== cfg.role || prev.slotId !== cfg.slotId || prev.folderPath !== cfg.folderPath || prev.home !== cfg.home) {
         log.info(`workspace trusted → re-hello (role=${cfg.role ?? '-'})`);

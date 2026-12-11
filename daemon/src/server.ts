@@ -6,8 +6,10 @@ import { basename, join } from 'node:path';
 import {
   AGENT_KINDS,
   agentOfRole,
+  CAPABILITY_EG,
   CAPABILITY_OPEN_PIPELINE,
   CAPABILITY_QUIT_FOR_UPDATE,
+  EG_BOARD_ID_RE,
   ErrorCode,
   isAgentKind,
   isAgentRole,
@@ -35,6 +37,11 @@ import {
   type DaemonNotificationMap,
   type EditorRouteParams,
   type EditorRouteResult,
+  type EgFolderBrief,
+  type EgMailbox,
+  type EgOpenParams,
+  type EgOpenResult,
+  type EgProjectStatus,
   type Folder,
   type HelloParams,
   type HelloResult,
@@ -90,6 +97,7 @@ import {
   type SessionResumeItem,
 } from './resume.ts';
 import { DAEMON_VERSION } from './version.ts';
+import type { EgWindowRef } from './eg/service.ts';
 import {
   ensureRoleWorkspace,
   roleWorkspacePath,
@@ -145,8 +153,12 @@ interface PendingAgent {
   params: AgentOpenSessionParams;
   expiresAt: number;
 }
+/** 편집 창이 hello할 때 차례대로 보낼 알림 — 파일 열기와 EG 탭 열기(eg.open)가 한 줄로 */
+type PendingEditorItem =
+  | { m: 'editor.openUri'; p: DaemonNotificationMap['editor.openUri'] }
+  | { m: 'editor.showEg'; p: DaemonNotificationMap['editor.showEg'] };
 interface PendingEditor {
-  items: DaemonNotificationMap['editor.openUri'][];
+  items: PendingEditorItem[];
   expiresAt: number;
 }
 
@@ -221,6 +233,16 @@ export interface DaemonCoreOptions {
   usage?: {
     summary(p: UsageSummaryParams): Promise<UsageSummary>;
     refreshQuota(p: UsageRefreshParams): Promise<UsageRefreshResult>;
+  };
+  /**
+   * eg.status·eg.summary·eg.mailbox — EG 현황 서비스(eg/service.ts, 업데이트 2). 없으면 그 메서드는 METHOD_NOT_FOUND(UI가 EG를 숨겨요).
+   * 창 목록이 바뀔 때마다 setWindows를 불러요(EG 창 폴더 감시·받은 것 구독 정리)
+   */
+  eg?: {
+    status(folderPath: string, o?: { probe?: boolean }): Promise<EgProjectStatus>;
+    summary(folderPaths?: string[]): Promise<EgFolderBrief[]>;
+    mailbox(w: EgWindowRef): Promise<EgMailbox>;
+    setWindows(ws: EgWindowRef[]): void;
   };
   /** 창이 hello했어요 — C3 준비 진행의 «창 여는 중»을 끝내고 진행 창 목록의 그 창을 «세션 여는 중»으로(launchProgress.ts) */
   onWindowHello?: (w: WindowInfo & { windowId: string }) => void;
@@ -820,9 +842,35 @@ export class DaemonCore {
     const uri = reqString(p.uri, 'uri');
     const kind = p.kind === 'web' || p.kind === 'preview' ? p.kind : 'file';
     const msg: DaemonNotificationMap['editor.openUri'] = { uri, kind, ...(p.selection ? { selection: p.selection } : {}) };
+    return this.#sendToEditor(folderPath, { m: 'editor.openUri', p: msg });
+  }
+
+  /**
+   * eg.open — 그 폴더의 편집 창에 EG 현황 탭·보드 탭을 열게 해요(editor.showEg). 창이 없으면 띄우고 hello 때 보내요.
+   * 보드는 id로만(URL이 오가지 않아요 — 편집 창이 자기 eg.status 모델에서 풀어요)
+   */
+  async openEg(p: EgOpenParams): Promise<EgOpenResult> {
+    if (p.target !== 'status' && p.target !== 'board') throw invalid("target must be 'status' or 'board'");
+    if (p.boardId !== undefined && (typeof p.boardId !== 'string' || !EG_BOARD_ID_RE.test(p.boardId))) throw invalid('boardId invalid');
+    if (p.boardId !== undefined && p.target !== 'board') throw invalid("boardId needs target 'board'");
+    const known = this.#egFolder(normalizePath(reqString(p.folderPath, 'folderPath')));
+    if (!known) throw new RpcError(ErrorCode.InvalidPath, 'folder is not registered or open in a window');
+    const folderPath = await this.#checkDir(known);
+    const msg: DaemonNotificationMap['editor.showEg'] = { target: p.target, ...(p.boardId ? { boardId: p.boardId } : {}) };
+    return this.#sendToEditor(folderPath, { m: 'editor.showEg', p: msg });
+  }
+
+  /** 편집 창에 알림 — 있으면 바로 보내고 앞으로, 없으면 줄 세우고 띄워요(이미 띄우는 중이면 줄에만) */
+  async #sendToEditor(folderPath: string, item: PendingEditorItem): Promise<EditorRouteResult> {
     const w = this.#editorWindow(folderPath);
+    if (w && item.m === 'editor.showEg' && !w.window?.capabilities?.includes(CAPABILITY_EG)) {
+      // 옛 확장 편집 창은 editor.showEg를 모르고 조용히 버려요 — «열었다»고 답하지 않아요(창을 다시 시작하면 돼요)
+      throw new RpcError(ErrorCode.NotFound, 'the editor window runs an older Mk42 extension without EG; restart that window', {
+        reason: 'editor-unsupported',
+      });
+    }
     if (w) {
-      w.peer.notify('editor.openUri', msg);
+      this.#notifyEditorItem(w, item);
       void this.#focus(w);
       return { status: 'forwarded' };
     }
@@ -830,10 +878,10 @@ export class DaemonCore {
     const q = this.#pendingEditor.get(key);
     if (q && q.expiresAt > this.#now()) {
       // 이미 띄우는 중 — 큐에만 넣어요
-      q.items.push(msg);
+      q.items.push(item);
       return { status: 'launched' };
     }
-    this.#pendingEditor.set(key, { items: [msg], expiresAt: this.#now() + this.#pendingTtl() });
+    this.#pendingEditor.set(key, { items: [item], expiresAt: this.#now() + this.#pendingTtl() });
     try {
       const ws = await this.#ensureWs({ role: 'editor', folderPath });
       await this.#launch(ws.file, 'editor', undefined, false, this.#productFor(folderPath));
@@ -1564,14 +1612,28 @@ export class DaemonCore {
     this.markChanged('usage');
   }
 
+  /** EG 폴더 현황이 바뀌었어요 — state.changed {topics:['eg']}(hub-ws와 CAPABILITY_EG 창만) */
+  notifyEgChanged(): void {
+    this.markChanged('eg');
+  }
+
+  /** 그 창(연결 id)에만 eg.mailboxChanged — eg.mailbox를 부른 창 */
+  notifyEgMailbox(clientId: string, mailbox: EgMailbox): void {
+    const c = this.#clients.get(clientId);
+    if (!c?.window || c.peer.closed) return;
+    this.#notify(c, 'eg.mailboxChanged', { mailbox });
+  }
+
   #broadcastState(topics: StateTopic[]): void {
     if (topics.length === 0) return;
     // hub + 세션 탭이 있는 창 — 세션 탭(mark42.sessions)은 역할 창 모두에 있어요(editor 포함)
     // 사용량('usage')·통합 창 공용 설정('hubPrefs')은 통합 창(hub-ws·hub 역할 창)만 봐요 — 다른 창에 보내면 옛 확장이 알림마다 세션 목록을 다시 읽어요
+    // EG('eg')는 hub-ws는 늘, 창은 CAPABILITY_EG를 알린 창만(통합 창 역할 포함) — 옛 확장은 모르는 주제에도 세션 탭을 다시 그려요
     const others = topics.filter((t) => t !== 'usage' && t !== 'hubPrefs');
     for (const c of this.#clients.values()) {
       if (c.kind !== 'hub-ws' && c.window === undefined) continue;
-      const list = c.kind === 'hub-ws' || c.window?.role === 'hub' ? topics : others;
+      let list = c.kind === 'hub-ws' || c.window?.role === 'hub' ? topics : others;
+      if (c.kind !== 'hub-ws' && !c.window?.capabilities?.includes(CAPABILITY_EG)) list = list.filter((t) => t !== 'eg');
       if (list.length > 0) c.peer.notify('state.changed', { topics: list });
     }
   }
@@ -1584,6 +1646,7 @@ export class DaemonCore {
       this.#log.info(`window ${client.window.windowId} (${client.window.role}) disconnected`);
       this.markChanged('windows');
       this.#scheduleAppRestartRefresh();
+      this.#syncEgWindows();
     }
     // 통합 창이 따르던 창이 닫히면 남은 창 중에서 다시 골라요(남은 창이 없으면 마지막 테마 그대로)
     if (client.hubTheme) this.#pickTheme();
@@ -1637,6 +1700,7 @@ export class DaemonCore {
       w.sessionId = sessionId;
       if (w.slotId) void this.#bindSlot(w.slotId, agent, w.folderPath, sessionId);
       this.markChanged('windows');
+      this.#syncEgWindows();
       return;
     }
     if (method === 'window.openProgress') {
@@ -1702,6 +1766,7 @@ export class DaemonCore {
     w.sessionId = sessionId;
     if (w.slotId) void this.#bindSlot(w.slotId, agent, w.folderPath, sessionId);
     this.markChanged('windows');
+    this.#syncEgWindows();
     return { ok: true };
   }
 
@@ -1822,6 +1887,7 @@ export class DaemonCore {
     // 옛 판 Mk42 창이 붙었거나 새 판 창이 붙었어요 — «다시 시작해서 적용»을 다시 재요
     this.#scheduleAppRestartRefresh();
     this.#trackWatchedWindow(client);
+    this.#syncEgWindows();
     // 응답이 먼저 가도록 다음 틱에 대기 알림을 보내요
     setImmediate(() => {
       this.#deliverPending(client);
@@ -1867,13 +1933,114 @@ export class DaemonCore {
       const q = this.#pendingEditor.get(key);
       if (q) {
         this.#pendingEditor.delete(key);
-        if (q.expiresAt > now) for (const m of q.items) this.#notify(client, 'editor.openUri', m);
+        if (q.expiresAt > now) for (const it of q.items) this.#notifyEditorItem(client, it);
       }
     }
   }
 
   #notify<N extends DaemonNotification>(client: Client, method: N, params: DaemonNotificationMap[N]): void {
     client.peer.notify(method, params);
+  }
+
+  #notifyEditorItem(client: Client, it: PendingEditorItem): void {
+    if (it.m === 'editor.openUri') this.#notify(client, 'editor.openUri', it.p);
+    else if (client.window?.capabilities?.includes(CAPABILITY_EG)) this.#notify(client, 'editor.showEg', it.p);
+    else this.#log.warn('editor.showEg dropped: the editor window does not know EG (older extension)');
+  }
+
+  /**
+   * EG 읽기는 등록 폴더·고정 세션 폴더·연결된 창의 폴더만(통합 창 중계로 아무 경로나 읽히지 않게). 허용되면 그 자리의 정본 경로
+   * (대소문자가 다르게 와도 캐시·응답이 한 경로로), 아니면 undefined
+   */
+  #egFolder(folderPath: string): string | undefined {
+    const k = pathKey(folderPath);
+    const reg = this.registry.data.folders.find((f) => pathKey(f.path) === k);
+    if (reg) return reg.path;
+    const pin = this.registry.data.pinned.find((x) => x.folderPath && pathKey(x.folderPath) === k);
+    if (pin) return normalizePath(pin.folderPath);
+    const win = [...this.#clients.values()].find((c) => c.window?.folderPath !== undefined && pathKey(c.window.folderPath) === k);
+    return win?.window?.folderPath;
+  }
+
+  /** eg.summary 기본 대상 — 등록 폴더 + 고정 세션 폴더(중복 없이) */
+  egFolders(): string[] {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const p of [...this.registry.data.folders.map((f) => f.path), ...this.registry.data.pinned.map((x) => x.folderPath)]) {
+      if (!p) continue;
+      const k = pathKey(p);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push(p);
+    }
+    return out;
+  }
+
+  /** 창 목록이 바뀜 → EG 서비스(폴더 감시·받은 것 구독) */
+  #syncEgWindows(): void {
+    const eg = this.#opts.eg;
+    if (!eg || this.#closed) return;
+    const ws: EgWindowRef[] = [];
+    for (const c of this.#clients.values()) {
+      const w = c.window;
+      if (!w || c.peer.closed) continue;
+      ws.push({
+        clientId: c.id,
+        role: w.role,
+        ...(w.folderPath ? { folderPath: w.folderPath } : {}),
+        ...(w.sessionId ? { sessionId: w.sessionId } : {}),
+        ...(w.capabilities ? { capabilities: [...w.capabilities] } : {}),
+      });
+    }
+    try {
+      eg.setWindows(ws);
+    } catch (e) {
+      this.#log.warn(`eg setWindows failed: ${errMsg(e)}`);
+    }
+  }
+
+  async #egStatus(p: { folderPath?: unknown; folderId?: unknown; probe?: unknown }): Promise<EgProjectStatus> {
+    const eg = this.#opts.eg;
+    if (!eg) throw new RpcError(ErrorCode.MethodNotFound, 'eg.status');
+    let folderPath: string;
+    if (p.folderId !== undefined) {
+      const f = this.registry.data.folders.find((x) => x.id === p.folderId);
+      if (!f) throw new RpcError(ErrorCode.NotFound, `folder ${String(p.folderId)}`);
+      folderPath = f.path;
+    } else {
+      const known = this.#egFolder(normalizePath(reqString(p.folderPath, 'folderPath')));
+      if (!known) throw new RpcError(ErrorCode.InvalidPath, 'folder is not registered or open in a window');
+      folderPath = known;
+    }
+    folderPath = await this.#checkDir(folderPath);
+    return eg.status(folderPath, { probe: p.probe === true });
+  }
+
+  async #egSummary(p: { folderIds?: unknown }): Promise<{ folders: EgFolderBrief[] }> {
+    const eg = this.#opts.eg;
+    if (!eg) throw new RpcError(ErrorCode.MethodNotFound, 'eg.summary');
+    let list = this.egFolders();
+    if (p.folderIds !== undefined) {
+      if (!Array.isArray(p.folderIds) || p.folderIds.length > 512 || !p.folderIds.every((x) => typeof x === 'string' && x.length <= 64))
+        throw invalid('folderIds must be a list of folder ids');
+      const ids = new Set(p.folderIds as string[]);
+      list = list.filter((x) => ids.has(folderIdFor(x)));
+    }
+    return { folders: await eg.summary(list) };
+  }
+
+  async #egMailbox(client: Client): Promise<EgMailbox> {
+    const eg = this.#opts.eg;
+    if (!eg) throw new RpcError(ErrorCode.MethodNotFound, 'eg.mailbox');
+    const w = client.window;
+    if (!w) throw new RpcError(ErrorCode.InvalidRequest, 'eg.mailbox is for a window (hello first)');
+    return eg.mailbox({
+      clientId: client.id,
+      role: w.role,
+      ...(w.folderPath ? { folderPath: w.folderPath } : {}),
+      ...(w.sessionId ? { sessionId: w.sessionId } : {}),
+      ...(w.capabilities ? { capabilities: [...w.capabilities] } : {}),
+    });
   }
 
   async #sessionsList(p: SessionsListParams): Promise<SessionSummary[]> {
@@ -2071,6 +2238,10 @@ export class DaemonCore {
         const q = parseUsageSummaryParams(p);
         return this.#opts.usage ? this.#opts.usage.summary(q) : emptyUsageSummary(q.sinceMs, this.#now());
       },
+      'eg.status': (p) => this.#egStatus(p),
+      'eg.summary': (p) => this.#egSummary(p),
+      'eg.mailbox': (_p, c) => this.#egMailbox(c),
+      'eg.open': (p) => this.openEg(p),
       'usage.refreshQuota': (p) => {
         const q = parseUsageRefreshParams(p);
         return this.#opts.usage ? this.#opts.usage.refreshQuota(q) : { quotas: [], refreshed: [] };

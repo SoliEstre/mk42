@@ -10,7 +10,7 @@
   "engines": { "vscode": "^1.100.0" },
   "main": "./dist/extension.cjs",
   "l10n": "./l10n",
-  "activationEvents": ["onStartupFinished"],
+  "activationEvents": ["onStartupFinished", "onWebviewPanel:mark42.egStatus"],
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": "limited",
@@ -109,6 +109,12 @@
           "default": true,
           "scope": "application",
           "markdownDescription": "%config.antigravity.panelInSecondarySidebar.description%"
+        },
+        "mark42.eg.openStatusOnStart": {
+          "type": "boolean",
+          "default": true,
+          "scope": "window",
+          "description": "%config.eg.openStatusOnStart%"
         }
       }
     },
@@ -130,13 +136,19 @@
       { "command": "mark42.agentUpdate.apply", "title": "%command.agentUpdate.apply%", "category": "Mark42", "icon": "$(arrow-circle-up)" },
       { "command": "mark42.agentUpdate.unverified", "title": "%command.agentUpdate.unverified%", "category": "Mark42", "icon": "$(warning)" },
       { "command": "mark42.update.check", "title": "%command.update.check%", "category": "Mark42", "icon": "$(cloud-download)" },
-      { "command": "mark42.applyPendingSteps", "title": "%command.applyPendingSteps%", "category": "Mark42", "icon": "$(warning)" }
+      { "command": "mark42.applyPendingSteps", "title": "%command.applyPendingSteps%", "category": "Mark42", "icon": "$(warning)" },
+      { "command": "mark42.eg.openStatus", "title": "%command.eg.openStatus%", "category": "Mark42", "icon": "$(dashboard)" },
+      { "command": "mark42.eg.openBoard", "title": "%command.eg.openBoard%", "category": "Mark42", "icon": "$(globe)", "enablement": "mark42.eg.hasBoard" },
+      { "command": "mark42.eg.refresh", "title": "%command.eg.refresh%", "category": "Mark42", "icon": "$(refresh)" }
     ],
     "menus": {
       "commandPalette": [
         { "command": "mark42.openAgentSession", "when": "false" },
         { "command": "mark42.openLinkInEditor", "when": "false" },
-        { "command": "mark42.openSessionItem", "when": "false" }
+        { "command": "mark42.openSessionItem", "when": "false" },
+        { "command": "mark42.eg.openStatus", "when": "mark42.role == editor && mark42.eg.adopted =~ /^(confirmed|presumed)$/" },
+        { "command": "mark42.eg.openBoard", "when": "mark42.role == editor && mark42.eg.hasBoard" },
+        { "command": "mark42.eg.refresh", "when": "mark42.role == editor && mark42.eg.adopted =~ /^(confirmed|presumed)$/" }
       ],
       "view/title": [
         { "command": "mark42.reloadWindow", "when": "view == mark42.sessions", "group": "navigation@1" },
@@ -145,6 +157,8 @@
         { "command": "mark42.refreshSessions", "when": "view == mark42.sessions", "group": "navigation@4" },
         { "command": "mark42.openHub", "when": "view == mark42.sessions", "group": "overflow@1" },
         { "command": "mark42.addFolder", "when": "view == mark42.sessions", "group": "overflow@2" },
+        { "command": "mark42.eg.refresh", "when": "view == mark42.eg.overview", "group": "navigation@1" },
+        { "command": "mark42.eg.openBoard", "when": "view == mark42.eg.overview && mark42.eg.hasBoard", "group": "navigation@2" },
         {
           "command": "mark42.agentUpdate.check",
           "when": "(view == claudeVSCodeSidebarSecondary || view == claudeVSCodeSidebar || view == chatgpt.sidebarSecondaryView || view == chatgpt.sidebarView || view == antigravity.panel) && mark42.agentWindow && !mark42.agentUpdateReady && !mark42.agentUpdateUnverified",
@@ -168,12 +182,29 @@
       ]
     },
     "viewsContainers": {
-      "activitybar": [{ "id": "mark42", "title": "Mark42", "icon": "$(layers)" }],
+      "activitybar": [
+        { "id": "mark42", "title": "Mark42", "icon": "$(layers)" },
+        { "id": "mark42-eg", "title": "%viewContainer.eg%", "icon": "media/eg.svg" }
+      ],
       "secondarySidebar": [{ "id": "mark42-antigravity", "title": "Antigravity", "icon": "$(sparkle)" }]
     },
     "views": {
       "mark42": [{ "id": "mark42.sessions", "name": "%view.sessions%", "type": "tree" }],
+      "mark42-eg": [
+        {
+          "id": "mark42.eg.overview",
+          "type": "webview",
+          "name": "%view.eg.overview%",
+          "when": "mark42.role == editor && mark42.eg.adopted =~ /^(confirmed|presumed)$/"
+        }
+      ],
       "claude-sidebar-secondary": [
+        {
+          "id": "mark42.eg.claude",
+          "type": "webview",
+          "name": "%view.egStrip%",
+          "when": "mark42.agentWindow && mark42.agentKind == claude && mark42.egShown"
+        },
         {
           "id": "mark42.tasks.claude",
           "type": "webview",
@@ -190,6 +221,12 @@
       ],
       "codexSecondaryViewContainer": [
         {
+          "id": "mark42.eg.codex",
+          "type": "webview",
+          "name": "%view.egStrip%",
+          "when": "mark42.agentWindow && mark42.agentKind == codex && mark42.egShown"
+        },
+        {
           "id": "mark42.tasks.codex",
           "type": "webview",
           "name": "%view.tasks%",
@@ -205,6 +242,12 @@
         }
       ],
       "mark42-antigravity": [
+        {
+          "id": "mark42.eg.antigravity",
+          "type": "webview",
+          "name": "%view.egStrip%",
+          "when": "mark42.agentWindow && mark42.agentKind == antigravity && mark42.egShown"
+        },
         {
           "id": "mark42.tasks.antigravity",
           "type": "webview",

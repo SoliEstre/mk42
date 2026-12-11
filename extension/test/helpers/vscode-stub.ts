@@ -177,6 +177,8 @@ export const state = {
   statusMessages: [] as { text: string; disposed: boolean }[],
   /** registerWebviewViewProvider로 등록한 보기 공급자 */
   webviewViewProviders: new Map<string, { resolveWebviewView(view: unknown): unknown }>(),
+  /** registerWebviewPanelSerializer로 등록한 직렬화기(복원 탭 되살리기) */
+  panelSerializers: new Map<string, { deserializeWebviewPanel(panel: unknown, state: unknown): unknown }>(),
   /** createTreeView로 만든 트리 보기 — changes: 공급자가 onDidChangeTreeData를 쏜 횟수 */
   treeViews: new Map<string, { changes: number }>(),
   /** l10n.t가 쓸 번들 — undefined면 영어 원문 그대로 */
@@ -276,6 +278,7 @@ export function reset(): void {
   state.statusItems = [];
   state.statusMessages = [];
   state.webviewViewProviders.clear();
+  state.panelSerializers.clear();
   state.treeViews.clear();
   state.l10nBundle = KO_BUNDLE;
   state.l10nMissing.clear();
@@ -343,6 +346,10 @@ export const window = {
     };
     state.statusItems.push(it);
     return it;
+  },
+  registerWebviewPanelSerializer: (viewType: string, s: { deserializeWebviewPanel(panel: unknown, state: unknown): unknown }) => {
+    state.panelSerializers.set(viewType, s);
+    return { dispose: () => state.panelSerializers.delete(viewType) };
   },
   registerWebviewViewProvider: (id: string, provider: { resolveWebviewView(view: unknown): unknown }) => {
     state.webviewViewProviders.set(id, provider);

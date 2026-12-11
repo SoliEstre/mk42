@@ -990,6 +990,8 @@ input[type='checkbox'] {
   align-items: center;
   gap: 8px;
   padding: 2px 0;
+  /* 폴더 묶음 머리에 보드·EG 현황·편집기·재개 단추가 같이 오면 좁은 칸에서 줄을 꺾어요(넘치지 않게) */
+  flex-wrap: wrap;
 }
 .pinned-group-head .group-toggle {
   margin-right: auto;
@@ -1159,6 +1161,24 @@ input[type='checkbox'] {
   gap: 4px;
   margin-left: auto;
   flex-wrap: wrap;
+}
+/* ---- EG 현황·보드 바로 가기(업데이트 2) ---- */
+/* 폴더 탭 편집기 단추 오른쪽 ▾ — 높이는 옆 .btn과 같게(.btn.icon의 위아래 2px) */
+.folder-eg-menu {
+  display: inline-flex;
+}
+.folder-eg-menu > summary.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.folder-eg-menu .menu-panel .btn {
+  text-align: left;
+}
+/* 골격만 있어 «추정»인 EG 폴더 — 점선 테두리(툴팁에 까닭) */
+.btn.presumed {
+  border-style: dashed;
+  border-color: var(--m42-border);
 }
 .pinned-opts {
   display: flex;

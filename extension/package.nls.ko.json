@@ -36,5 +36,12 @@
   "command.applyPendingSteps": "적용 안 된 자동 전송 명령 적용",
   "view.sessions": "세션",
   "view.tasks": "작업",
-  "view.runs": "실행"
+  "view.egStrip": "EG · 보드",
+  "view.runs": "실행",
+  "config.eg.openStatusOnStart": "EstreGenesis(EG) 프로젝트 편집 창이 뜰 때 EG 현황 탭을 첫 탭으로 열어요. 탭을 닫으면 그 폴더에서는 다시 열 때까지 기억해요.",
+  "command.eg.openStatus": "EG 현황 열기",
+  "command.eg.openBoard": "보드 열기",
+  "command.eg.refresh": "EG 현황 새로 읽기",
+  "viewContainer.eg": "EG",
+  "view.eg.overview": "EstreGenesis"
 }

@@ -10,6 +10,9 @@ import {
   codexChoices,
   codexEffortApplied,
   type CodexChoices,
+  egActions,
+  egBoardTooltip,
+  egStatusTooltip,
   folderLabel,
   groupPinned,
   isClaudeEffort,
@@ -380,6 +383,9 @@ export class PinnedPanel {
           el('strong', { cls: this.#groupBy === 'folder' ? 'selectable' : undefined, text: g.label }),
           el('span', { cls: 'count muted', text: ` ${g.items.length}` }),
         ),
+        // 폴더별로 묶어 볼 때: 편집기 창 왼쪽에 «보드 열기»(열 수 있는 보드가 있을 때만) → «EG 현황»(EG 프로젝트, 추정이면 툴팁에) — 업데이트 2.
+        // 데몬 eg.summary로만 정해요(옛 데몬·아직 모름이면 없음). 이름이 아니라 단추라 고를 수 없어요(.selectable 없음)
+        this.#groupBy === 'folder' && g.items[0] ? this.#egButtons(g.key, g.items[0].pinned.folderPath) : null,
         // 폴더별로 묶어 볼 때: 그 폴더의 편집기 창(2026-11-02 사용자 요청)
         this.#groupBy === 'folder' && g.items[0]
           ? el('button', {
@@ -398,6 +404,35 @@ export class PinnedPanel {
       );
       this.#list.append(el('li', { cls: 'pinned-group' }, head, collapsed ? null : inner));
     }
+  }
+
+  /** 폴더 묶음 머리의 EG 단추(보드 → EG 현황 순서, 둘 다 없으면 빈 배열) */
+  #egButtons(groupKey: string, folderPath: string): HTMLElement[] {
+    const store = this.#store;
+    const brief = store.egFor(folderPath);
+    const a = egActions(brief);
+    const out: HTMLElement[] = [];
+    if (a.board) {
+      out.push(
+        el('button', {
+          cls: 'btn small eg-action',
+          attrs: { type: 'button', title: egBoardTooltip(folderPath, brief), 'data-focus-key': `board:${groupKey}` },
+          text: t('eg.openBoard'),
+          on: { click: () => void store.openEg(folderPath, 'board') },
+        }),
+      );
+    }
+    if (a.status) {
+      out.push(
+        el('button', {
+          cls: ['btn small eg-action', a.presumed && 'presumed'],
+          attrs: { type: 'button', title: egStatusTooltip(folderPath, brief), 'data-focus-key': `eg:${groupKey}` },
+          text: t('eg.status'),
+          on: { click: () => void store.openEg(folderPath, 'status') },
+        }),
+      );
+    }
+    return out;
   }
 
   // ---- 카드 ----

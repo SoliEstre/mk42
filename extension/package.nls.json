@@ -36,5 +36,12 @@
   "command.applyPendingSteps": "Apply Auto-Sent Commands That Were Not Applied",
   "view.sessions": "Sessions",
   "view.tasks": "Tasks",
-  "view.runs": "Runs"
+  "view.egStrip": "EG · Board",
+  "view.runs": "Runs",
+  "config.eg.openStatusOnStart": "Open the EG status tab as the first tab when an editor window of an EstreGenesis (EG) project starts. Closing the tab remembers it for that folder until you open it again.",
+  "command.eg.openStatus": "Open EG Status",
+  "command.eg.openBoard": "Open Board",
+  "command.eg.refresh": "Refresh EG Status",
+  "viewContainer.eg": "EG",
+  "view.eg.overview": "EstreGenesis"
 }

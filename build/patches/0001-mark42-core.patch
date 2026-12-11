@@ -437,23 +437,25 @@ index 0000000000..d8234f441e
 +});
 diff --git a/src/vs/workbench/contrib/mark42/browser/mark42Views.contribution.ts b/src/vs/workbench/contrib/mark42/browser/mark42Views.contribution.ts
 new file mode 100644
-index 0000000000..dc93af358f
+index 0000000000..0ff72c8ccd
 --- /dev/null
 +++ b/src/vs/workbench/contrib/mark42/browser/mark42Views.contribution.ts
-@@ -0,0 +1,373 @@
+@@ -0,0 +1,385 @@
 +/*---------------------------------------------------------------------------------------------
 + *  Mark42 (Mk42) — lightweight build of Code - OSS for AI coding agents.
 + *  Helpers for the Mark42 extension's views that the extension API cannot do for a view it
 + *  contributes into another extension's container (the Claude Code / Codex side bar):
-+ *  - the «작업» (background tasks) view — and in Claude and Codex windows the «실행» (running commands) view
-+ *    right below it — go above the agent view once per profile (a later rearrangement by the user
-+ *    is kept). The agent extension is installed after the first window
++ *  - the «EG» strip view (EstreGenesis / Constellation status, shown only in EG folders) first, then the
++ *    «작업» (background tasks) view and in Claude and Codex windows the «실행» (running commands) view
++ *    right below it — go above the agent view once per profile, each view on its own (a later
++ *    rearrangement by the user is kept; a profile that already placed «작업»·«실행» gets «EG» on top
++ *    once). The agent extension is installed after the first window
 + *    opens, so until then the view sits in Explorer (fallback of an unknown container): it is moved
 + *    into the agent container as soon as that appears, and «done» is stored only once it is first
 + *    there next to an agent view;
 + *  - `mark42.views.resetAgentLayout`: «작업·에이전트 영역 기본 배치로 되돌리기» — tasks view and
 + *    the agent views back into the agent container, the container back to the secondary side bar,
-+ *    tasks first, both shown and expanded, side bar maximized;
++ *    Mark42 views first (EG, tasks, runs), all shown and expanded, side bar maximized;
 + *  - `mark42.views.fitHeight(viewId, contentPx)`: size the Mark42 views of a container to their
 + *    content, together at most half of the container (the upper view first);
 + *  - `mark42.views.setTitleLabel(viewId, text, tooltip, command)`: a text item at the left of the
@@ -479,15 +481,19 @@ index 0000000000..dc93af358f
 +import { IViewsService } from '../../../services/views/common/viewsService.js';
 +
 +/**
-+ * Mark42 확장 package.json의 Mark42 보기(위에서부터 이 순서 — «작업», 그 아래 «실행»)와 그 보기들이 들어갈
-+ * 에이전트 컨테이너(뷰 컨테이너 id = `workbench.view.extension.<키>`)
++ * Mark42 확장 package.json의 Mark42 보기(위에서부터 이 순서 — «EG», 그 아래 «작업», 그 아래 «실행»)와 그 보기들이 들어갈
++ * 에이전트 컨테이너(뷰 컨테이너 id = `workbench.view.extension.<키>`). Antigravity 창은 Mk42 자체 컨테이너
++ * (`mark42-antigravity`)라 package.json 순서대로 놓여서 여기 없어요.
 + */
 +const AGENT_LAYOUTS: readonly { kind: string; views: readonly string[]; container: string; agentViews: readonly string[] }[] = [
-+	{ kind: 'claude', views: ['mark42.tasks.claude', 'mark42.runs.claude'], container: 'workbench.view.extension.claude-sidebar-secondary', agentViews: ['claudeVSCodeSidebarSecondary'] },
-+	{ kind: 'codex', views: ['mark42.tasks.codex', 'mark42.runs.codex'], container: 'workbench.view.extension.codexSecondaryViewContainer', agentViews: ['chatgpt.sidebarSecondaryView'] },
++	{ kind: 'claude', views: ['mark42.eg.claude', 'mark42.tasks.claude', 'mark42.runs.claude'], container: 'workbench.view.extension.claude-sidebar-secondary', agentViews: ['claudeVSCodeSidebarSecondary'] },
++	{ kind: 'codex', views: ['mark42.eg.codex', 'mark42.tasks.codex', 'mark42.runs.codex'], container: 'workbench.view.extension.codexSecondaryViewContainer', agentViews: ['chatgpt.sidebarSecondaryView'] },
 +];
 +
-+/** 프로필마다 한 번 Mark42 보기를 제자리로(«작업» 맨 위, «실행» 그 아래) — v1 키는 탐색기(대체 컨테이너)에서 세워진 경우가 있어 다시 한 번 해요 */
++/**
++ * 프로필마다 한 번 Mark42 보기를 제자리로(«EG» 맨 위, «작업» 그 아래, «실행» 그 아래) — 보기마다 따로 세워서, «작업»·«실행»을
++ * 이미 놓은 프로필은 새 «EG»만 맨 위로 한 번 가요. v1 키는 탐색기(대체 컨테이너)에서 세워진 경우가 있어 다시 한 번 해요
++ */
 +const onTopKey = (viewId: string) => `mark42.tasksViewOnTop.v2.${viewId}`;
 +const legacyOnTopKey = (viewId: string) => `mark42.tasksViewOnTop.${viewId}`;
 +
@@ -533,9 +539,14 @@ index 0000000000..dc93af358f
 +	}
 +	let anchor = anchorId !== undefined && anchorId !== viewId && ids().includes(anchorId) ? anchorId : undefined;
 +	// 이 보기는 창(pane)이 있는데 기준 보기는 창이 없으면(숨김) 창 순서로는 «바로 뒤»를 맞출 수 없어요 — 모델만 옮기면 창 순서와
-+	// 어긋나니, 기준이 없는 것으로 보고 맨 앞에 놓아요
++	// 어긋나니, 기준이 없는 것으로 보고 맨 앞에 놓아요. 다만 숨은 기준이 모델 맨 앞이면(EG 폴더가 아닐 때 숨어 있는 «EG») 창 순서로
++	// 맨 앞이 곧 «기준 바로 뒤»라, 창은 맨 앞으로·모델은 기준 바로 뒤로 놓아요 — 나중에 «EG»가 보이면 그대로 맨 위예요
++	let paneFirst = anchor === undefined;
 +	if (anchor !== undefined && viewsService.getViewWithId(viewId) && !viewsService.getViewWithId(anchor)) {
-+		anchor = undefined;
++		paneFirst = true;
++		if (ids()[0] !== anchor) {
++			anchor = undefined;
++		}
 +	}
 +	const placed = () => {
 +		const a = ids();
@@ -554,9 +565,9 @@ index 0000000000..dc93af358f
 +		if (pane instanceof ViewPane) {
 +			const from = panes.indexOf(pane);
 +			let target: ViewPane | undefined;
-+			if (anchor === undefined) {
++			if (paneFirst) {
 +				target = panes[0];
-+			} else {
++			} else if (anchor !== undefined) {
 +				const anchorPane = paneContainer.getView(anchor);
 +				const at = anchorPane instanceof ViewPane ? panes.indexOf(anchorPane) : -1;
 +				if (at >= 0) {
@@ -685,9 +696,10 @@ index 0000000000..dc93af358f
 +const RESET_AGENT_LAYOUT_TITLE = { value: isKorean ? '작업·에이전트 영역 기본 배치로 되돌리기' : 'Reset Tasks and Agent Layout', original: 'Reset Tasks and Agent Layout' };
 +
 +/**
-+ * 작업·에이전트 영역 기본 배치로 되돌리기: 에이전트 컨테이너(이 창의 에이전트 종류)만 다뤄요 — «작업» 보기와 에이전트 확장의
-+ * 보기를 원래 컨테이너로(다른 컨테이너·패널·끌어다 놓아 생긴 새 컨테이너에서), 컨테이너를 기본 위치(보조 사이드바)로, «작업»을
-+ * 맨 위에, 둘 다 보이고 펼친 상태로, «작업» 높이는 내용에 맞게(모르면 컨테이너의 1/4), 보조 사이드바를 열고 최대화.
++ * 작업·에이전트 영역 기본 배치로 되돌리기: 에이전트 컨테이너(이 창의 에이전트 종류)만 다뤄요 — Mark42 보기와 에이전트 확장의
++ * 보기를 원래 컨테이너로(다른 컨테이너·패널·끌어다 놓아 생긴 새 컨테이너에서), 컨테이너를 기본 위치(보조 사이드바)로, Mark42
++ * 보기(«EG»·«작업»·«실행»)를 맨 위에, 모두 보이고 펼친 상태로, Mark42 보기 높이는 내용에 맞게(모르면 «작업»을 컨테이너의 1/4 —
++ * 맨 위 보기가 아니라 id로 찾아요), 보조 사이드바를 열고 최대화.
 + */
 +registerAction2(class ResetAgentLayoutAction extends Action2 {
 +	constructor() {
@@ -706,7 +718,7 @@ index 0000000000..dc93af358f
 +				id: MenuId.ViewTitle,
 +				group: 'z_mark42',
 +				order: 1,
-+				when: ContextKeyExpr.and(ContextKeyExpr.regex('view', /^mark42\.(tasks|runs)\./), AGENT_WINDOW),
++				when: ContextKeyExpr.and(ContextKeyExpr.regex('view', /^mark42\.(eg|tasks|runs)\./), AGENT_WINDOW),
 +			}],
 +		});
 +	}
@@ -781,7 +793,7 @@ index 0000000000..dc93af358f
 +			if (layout.views.some(id => lastContentPx.has(id))) {
 +				fitMark42Panes(panes);
 +			} else {
-+				const tasksPane = panes.getView(layout.views[0]);
++				const tasksPane = panes.panes.find(p => p.id.startsWith('mark42.tasks.'));
 +				if (tasksPane instanceof ViewPane && tasksPane.isExpanded()) {
 +					const total = panes.panes.reduce((sum, p) => sum + panes.getPaneSize(p), 0);
 +					panes.resizePane(tasksPane, Math.round(Math.max(tasksPane.minimumBodySize + DEFAULT_PANE_HEADER_SIZE, total / 4)));

@@ -1,5 +1,5 @@
 // Mark42 확장 .vsix 묶기 — 새 의존성 없이 Node zlib로 ZIP을 써요(공개 배포하지 않는 개인용, AGENTS §5.12).
-// 담는 것: package.json, dist/extension.cjs, dist/hub-ui.js·hub-ui.css(있으면), 언어 파일(package.nls*.json, l10n/*.json). 소스맵·소스·시험은 넣지 않아요.
+// 담는 것: package.json, dist/extension.cjs, dist/hub-ui.js·hub-ui.css(있으면), 언어 파일(package.nls*.json, l10n/*.json), media/eg.svg. 소스맵·소스·시험은 넣지 않아요.
 // 사용: npm run package  →  extension/out/mark42-<버전>.vsix  (먼저 npm run build)
 import { deflateRawSync, crc32 } from 'node:zlib';
 import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
@@ -15,6 +15,8 @@ export const VSIX_FILES = [
   // 언어: package.json 기여 글(%키%)과 코드 글(vscode.l10n.t) 번들. l10n/ 안의 다른 *.json도 함께 담아요(listL10nFiles)
   { path: 'extension/package.nls.json', from: 'package.nls.json', optional: true },
   { path: 'extension/package.nls.ko.json', from: 'package.nls.ko.json', optional: true },
+  // 활동 막대 EG 컨테이너 아이콘(package.json viewsContainers mark42-eg) — 빠지면 빈 아이콘이 조용히 실리니 꼭 있어야 해요
+  { path: 'extension/media/eg.svg', from: 'media/eg.svg' },
 ];
 
 /** l10n/ 폴더의 언어 번들(bundle.l10n.<언어>.json 등 *.json) — 이름순 */
@@ -63,7 +65,7 @@ export function buildManifest(pkg, nls) {
 }
 
 export const CONTENT_TYPES = `<?xml version="1.0" encoding="utf-8"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension=".json" ContentType="application/json" /><Default Extension=".vsixmanifest" ContentType="text/xml" /><Default Extension=".cjs" ContentType="application/javascript" /><Default Extension=".js" ContentType="application/javascript" /><Default Extension=".css" ContentType="text/css" /></Types>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension=".json" ContentType="application/json" /><Default Extension=".vsixmanifest" ContentType="text/xml" /><Default Extension=".cjs" ContentType="application/javascript" /><Default Extension=".js" ContentType="application/javascript" /><Default Extension=".css" ContentType="text/css" /><Default Extension=".svg" ContentType="image/svg+xml" /></Types>
 `;
 
 /** 작은 ZIP 작성기(deflate, UTF-8 이름, 고정 시각) — 같은 입력이면 같은 바이트 */

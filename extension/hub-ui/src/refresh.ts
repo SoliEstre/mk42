@@ -1,8 +1,8 @@
 // state.changed 알림을 모아 150ms 뒤 한 번에 다시 조회해요.
 import type { StateTopic } from '@mark42/protocol';
 
-// 'usage'(사용량, D57)는 사용량 탭이 보일 때만 실제로 읽어요(store.ts)
-export const ALL_TOPICS: readonly StateTopic[] = ['folders', 'sessions', 'windows', 'pinned', 'tasks', 'usage'];
+// 'usage'(사용량, D57)는 사용량 탭이 보일 때만 실제로 읽어요(store.ts). 'eg'(EG 현황 요약, 업데이트 2)는 옛 데몬이면 한 번 묻고 그쳐요
+export const ALL_TOPICS: readonly StateTopic[] = ['folders', 'sessions', 'windows', 'pinned', 'tasks', 'usage', 'eg'];
 
 export interface TimerApi {
   setTimeout(cb: () => void, ms: number): unknown;

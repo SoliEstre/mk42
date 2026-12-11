@@ -15,6 +15,8 @@ import {
   type ClaudeEffort,
   type ClaudeSettings,
   type CodexSettings,
+  type EgFolderBrief,
+  type EgOpenTarget,
   type Folder,
   type PinnedSession,
   type PinnedSessionPrompt,
@@ -1014,4 +1016,61 @@ export function parseWindowNumberFromHash(hash: string): number | undefined {
 
 export function rpcUrlFor(loc: { protocol: string; host: string }): string {
   return `${loc.protocol === 'https:' ? 'wss' : 'ws'}://${loc.host}/rpc`;
+}
+
+// ---- EG 현황·보드 바로 가기(업데이트 2) ----
+
+/** 폴더 하나에 보여 줄 EG 단추 — 데몬 eg.summary 요약(EgFolderBrief)에서만 정해요. 모르는 값(null·없음)은 숨겨요(지어내지 않아요) */
+export interface EgFolderActions {
+  /** «EG 현황» — 채택 확정(confirmed)·추정(presumed) */
+  status: boolean;
+  /** 골격만 있어 추정 — 툴팁에 알려요 */
+  presumed: boolean;
+  /** «보드 열기» — 열 수 있는 보드가 하나 이상(자기 보드·합류 보드 모두, 채택 여부와 무관) */
+  board: boolean;
+  /** 열 수 있는 보드 수(여럿이면 편집 창이 골라요) */
+  boardCount: number;
+}
+
+export const NO_EG_ACTIONS: Readonly<EgFolderActions> = Object.freeze({ status: false, presumed: false, board: false, boardCount: 0 });
+
+export function egActions(b: EgFolderBrief | undefined): EgFolderActions {
+  // adopted null = 데몬이 아직 못 쟀어요(시간 초과·오프라인 드라이브) — 다 숨겨요. 끝나면 state.changed {eg}로 다시 와요
+  if (!b || (b.adopted !== 'confirmed' && b.adopted !== 'presumed' && b.adopted !== 'none')) return { ...NO_EG_ACTIONS };
+  const n = b.board?.openable;
+  const boardCount = typeof n === 'number' && Number.isInteger(n) && n > 0 ? n : 0;
+  return {
+    status: b.adopted === 'confirmed' || b.adopted === 'presumed',
+    presumed: b.adopted === 'presumed',
+    board: boardCount > 0,
+    boardCount,
+  };
+}
+
+/** 폴더 탭 ▾ 메뉴 항목 순서(EG 현황 → 보드). 고정 세션 묶음 머리는 왼쪽부터 보드 → EG 현황 → 편집기 창이라 거꾸로 써요 */
+export function egMenuTargets(a: EgFolderActions): EgOpenTarget[] {
+  const out: EgOpenTarget[] = [];
+  if (a.status) out.push('status');
+  if (a.board) out.push('board');
+  return out;
+}
+
+/** «EG 현황» 툴팁 — 추정·낡음을 덧붙여요 */
+export function egStatusTooltip(folderPath: string, b: EgFolderBrief | undefined): string {
+  const a = egActions(b);
+  let s = t('eg.statusTitle', folderPath);
+  if (a.presumed) s += t('eg.presumedNote');
+  if (b?.stale === true) s += t('eg.staleNote');
+  return s;
+}
+
+/** «보드 열기» 툴팁 — 자기 보드 이름(데몬이 가린 것)·여럿·로그인 필요(마지막으로 잰 것만) */
+export function egBoardTooltip(folderPath: string, b: EgFolderBrief | undefined): string {
+  const a = egActions(b);
+  let s = t('eg.openBoardTitle', folderPath);
+  const title = b?.board?.ownTitle;
+  if (b?.board?.own === true && typeof title === 'string' && title.trim()) s += t('eg.boardOwnNote', title.trim().slice(0, 60));
+  if (a.boardCount > 1) s += t('eg.boardManyNote', a.boardCount);
+  if (b?.board?.loginRequired === true) s += t('eg.boardLoginNote');
+  return s;
 }
