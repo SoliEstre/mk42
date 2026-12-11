@@ -376,7 +376,8 @@ export class PinnedPanel {
             },
           },
           collapsed ? '▸ ' : '▾ ',
-          el('strong', { text: g.label }),
+          // 폴더별로 묶을 때만 묶음 이름이 폴더 이름이라 고를 수 있어요(에이전트·내 묶음 이름은 화면 틀)
+          el('strong', { cls: this.#groupBy === 'folder' ? 'selectable' : undefined, text: g.label }),
           el('span', { cls: 'count muted', text: ` ${g.items.length}` }),
         ),
         // 폴더별로 묶어 볼 때: 그 폴더의 편집기 창(2026-11-02 사용자 요청)
@@ -438,9 +439,9 @@ export class PinnedPanel {
           attrs: { type: 'button', title: t('pinned.openWindowTitle', p.sessionId) },
           on: { click: () => void store.openWindow({ folderPath: p.folderPath, role: AGENT_ROLES[p.agent], sessionId: p.sessionId }) },
         },
-        title,
+        el('span', { cls: 'selectable', text: title }),
       ),
-      this.#groupBy === 'folder' ? null : el('span', { cls: 'muted folder-ref', attrs: { title: p.folderPath }, text: v.folderName }),
+      this.#groupBy === 'folder' ? null : el('span', { cls: 'muted folder-ref selectable', attrs: { title: p.folderPath }, text: v.folderName }),
       p.group && this.#groupBy !== 'group' ? el('span', { cls: 'chip', attrs: { title: t('pinned.myGroup') }, text: p.group }) : null,
       s ? this.#deps.statusBadge(s) : null,
       el(

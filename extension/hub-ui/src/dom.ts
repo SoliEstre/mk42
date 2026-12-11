@@ -95,6 +95,137 @@ export function keepScroll(inner: Element, render: () => void): void {
   if (box.scrollLeft !== left) box.scrollLeft = left;
 }
 
+// ---- 글 고르기(앱처럼: 화면 틀은 못 고르고, 폴더·세션 이름·오류 글만 골라요) ----
+
+/** 글을 고를 수 있는 곳 — 이름에 붙이는 .selectable과, 복사해 갈 오류 문구(.error-line·알림 글). CSS(hub-ui.css)와 같은 목록이에요 */
+export const SELECTABLE_SELECTOR = '.selectable, .error-line, .toast-text';
+
+/** DOM Selection에서 여기서 쓰는 만큼만 — 테스트에서 가짜를 넣을 수 있게 */
+export interface SelLike {
+  isCollapsed: boolean;
+  anchorNode: unknown;
+  focusNode: unknown;
+  toString(): string;
+}
+
+/** 고른 글이 비어 있지 않아요(접힌 커서·공백만은 아니에요) */
+function hasText(sel: SelLike | null | undefined): sel is SelLike {
+  return !!sel && !sel.isCollapsed && sel.toString().trim() !== '';
+}
+
+/** 고른 글이 이 요소 안에 있으면 true */
+export function selectionInside(sel: SelLike | null | undefined, node: { contains(n: unknown): boolean }): boolean {
+  return hasText(sel) && (node.contains(sel.anchorNode) || node.contains(sel.focusNode));
+}
+
+/** 노드가 요소면 그 요소, 글 노드면 그 부모 요소 — closest를 부를 수 있는 쪽 */
+function elementOf(node: unknown): { closest(selector: string): unknown } | null {
+  if (!node || typeof node !== 'object') return null;
+  const n = node as { closest?: unknown; parentElement?: unknown };
+  if (typeof n.closest === 'function') return n as { closest(selector: string): unknown };
+  const p = n.parentElement as { closest?: unknown } | null | undefined;
+  return p && typeof p.closest === 'function' ? (p as { closest(selector: string): unknown }) : null;
+}
+
+/**
+ * 고른 동안 목록 다시 그리기를 미루는 곳 — 다시 그리는 목록 안에 있는 이름·오류 줄만. 알림 글(.toast-text)은 목록 밖이라 목록을 다시 그려도
+ * 안 지워지고(새 알림만 지워요), 그걸 고른 동안 목록을 멈추면 상태 표시만 늦어져요
+ */
+export const HOLD_SELECTOR = '.selectable, .error-line';
+
+/** 다시 그리는 목록 안 이름·오류 줄(HOLD_SELECTOR)에서 시작한 고르기가 살아 있으면 true — 이 동안은 목록을 다시 그리지 않아요(고른 게 지워지지 않게) */
+export function selectionInSelectable(sel: SelLike | null | undefined): boolean {
+  if (!hasText(sel)) return false;
+  const e = elementOf(sel.anchorNode);
+  return !!e?.closest(HOLD_SELECTOR);
+}
+
+/** 누른 자리와 뗀 자리가 이만큼(px) 떨어져야 «글 고르기 끌기»로 봐요 — 손떨림 한두 px로 클릭이 삼켜지지 않게 */
+export const SELECT_DRAG_PX = 6;
+
+export function isSelectDrag(down: { x: number; y: number } | undefined, up: { x: number; y: number }): boolean {
+  return !!down && Math.hypot(up.x - down.x, up.y - down.y) >= SELECT_DRAG_PX;
+}
+
+/** 고른 이름이 있는 동안 다시 그리기를 미루는 가장 긴 시간(처음 본 때부터) — 목록이 멈춰 있지 않게 */
+export const SELECTION_HOLD_MS = 15_000;
+
+/** 고르기를 처음 본 때(since, 0 = 없음)부터 아직 미룰 수 있으면 true */
+export function selectionHoldActive(since: number, now: number): boolean {
+  return since > 0 && now - since <= SELECTION_HOLD_MS;
+}
+
+/** SelectionHold의 시계·타이머 — 테스트에서 가짜를 넣어요 */
+export interface HoldClock {
+  now(): number;
+  setTimer(fn: () => void, ms: number): unknown;
+  clearTimer(t: unknown): void;
+}
+
+const realClock: HoldClock = {
+  now: () => Date.now(),
+  setTimer: (fn, ms) => setTimeout(fn, ms),
+  clearTimer: (t) => clearTimeout(t as ReturnType<typeof setTimeout>),
+};
+
+/**
+ * 이름을 고른 채인 동안 목록 다시 그리기를 미룰지 정하는 상태 — app.ts는 이벤트를 이어 주기만 해요.
+ * since: 0 = 고른 것 없음, -1 = 사용자가 다른 걸 눌러 이번 고르기는 안 지킴, 그 밖 = 고르기를 처음 본 때.
+ * 처음 본 때부터 SELECTION_HOLD_MS가 지나면 onExpire를 불러요(미룬 그리기를 하게 — 목록이 멈춰 있지 않게).
+ */
+export class SelectionHold {
+  #since = 0;
+  #timer: unknown;
+  readonly #onExpire: () => void;
+  readonly #clock: HoldClock;
+
+  constructor(onExpire: () => void, clock: HoldClock = realClock) {
+    this.#onExpire = onExpire;
+    this.#clock = clock;
+  }
+
+  get since(): number {
+    return this.#since;
+  }
+
+  /** 지금 고르기를 봤어요(inSelectable = 지킬 곳 안에 고른 글이 있어요) — 그리기를 미뤄야 하면 true */
+  seen(inSelectable: boolean): boolean {
+    if (!inSelectable) {
+      this.#reset();
+      return false;
+    }
+    if (this.#since === 0) {
+      this.#since = this.#clock.now();
+      this.#timer = this.#clock.setTimer(() => {
+        this.#timer = undefined;
+        this.#onExpire();
+      }, SELECTION_HOLD_MS + 50);
+    }
+    return selectionHoldActive(this.#since, this.#clock.now());
+  }
+
+  /** 고를 수 있는 글 안을 눌렀어요 — 새로 고르기 시작일 수 있어서 처음부터 다시 재요 */
+  pressInside(): void {
+    this.#reset();
+  }
+
+  /** 사용자가 다른 일을 했어요(단추 누르기·값 바꾸기) — 지금 고른 게 남아 있어도 더 지키지 않아요. 앞서 본 적이 없어도(selectionchange가 아직 안 왔어도) 그래요 */
+  release(): void {
+    this.#reset();
+    this.#since = -1;
+  }
+
+  dispose(): void {
+    this.#reset();
+  }
+
+  #reset(): void {
+    this.#since = 0;
+    if (this.#timer !== undefined) this.#clock.clearTimer(this.#timer);
+    this.#timer = undefined;
+  }
+}
+
 /** 닫힌 <select>에서 고른 값을 옮기는 키(Windows Chromium은 이 키마다 change를 바로 내요) */
 const SELECT_MOVE_KEYS = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown']);
 

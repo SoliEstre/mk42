@@ -4,6 +4,7 @@ import { posix, win32 } from 'node:path';
 import {
   AGENT_EXTENSION_IDS,
   AGENT_KINDS,
+  CAPABILITY_OPEN_PIPELINE,
   CAPABILITY_QUIT_FOR_UPDATE,
   WINDOW_ROLES,
   agentOfRole as protocolAgentOfRole,
@@ -372,8 +373,11 @@ export function buildWindowInfo(cfg: RoleConfig, env: HostEnv, sessionId?: strin
   return info;
 }
 
-/** 이 확장이 hello로 알리는 기능(WindowInfo.capabilities) */
-export const WINDOW_CAPABILITIES: readonly string[] = [CAPABILITY_QUIT_FOR_UPDATE];
+/**
+ * 이 확장이 hello로 알리는 기능(WindowInfo.capabilities) — 끝내기 맡기기(mk42Update.ts), 재개 열기 파이프라인(agent.openSession foregroundLane:
+ * 단계 알림·전경 차례 — agentController.ts)
+ */
+export const WINDOW_CAPABILITIES: readonly string[] = [CAPABILITY_QUIT_FOR_UPDATE, CAPABILITY_OPEN_PIPELINE];
 
 export function roleLabel(role: WindowRole | undefined, t: Translate = sourceText): string {
   switch (role) {

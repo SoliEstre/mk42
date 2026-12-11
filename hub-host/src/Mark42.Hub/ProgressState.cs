@@ -8,12 +8,14 @@ namespace Mark42.Hub;
 /// <summary>진행 창 한 줄의 상태(계약 C3 <c>steps[].state</c>). 모르는 값은 <see cref="Pending"/>.</summary>
 internal enum ProgressStepState { Pending, Running, Done, Failed, Skipped }
 
-internal sealed record ProgressStep(string Id, string Label, ProgressStepState State, string? Detail);
+/// <param name="Group">덧붙은 칸 <c>group</c>(지금은 창 줄의 <c>'windows'</c>뿐) — 글이 아니면 null, 판단에는 쓰지 않아요</param>
+internal sealed record ProgressStep(string Id, string Label, ProgressStepState State, string? Detail, string? Group = null);
 
 /// <summary>
 /// 데몬이 쓰는 <c>&lt;home&gt;\run\launch-progress.json</c>(계약 C3) 한 판:
-/// <c>{schema:1, id, updatedAt, lang, title, steps:[{id,label,state,detail?}], done, error}</c>.
-/// 모르는 칸은 무시하고, 글은 길이를 잘라요(창이 작아요).
+/// <c>{schema:1, id, updatedAt, lang, title, steps:[{id,label,state,detail?,group?}], done, error}</c>.
+/// 모르는 칸은 무시하고, 글은 길이를 잘라요(창이 작아요). 여러 에이전트 창을 차례로 여는 재개는 창마다
+/// <c>window:&lt;batch&gt;:&lt;pinId&gt;</c>(넘치면 <c>window:more</c>) 줄로 와요(<see cref="IsWindowList"/>).
 /// </summary>
 internal sealed record ProgressSnapshot(
     string? Id, DateTimeOffset? UpdatedAt, string? Lang, string? Title, IReadOnlyList<ProgressStep> Steps, bool Done, string? Error)
@@ -22,7 +24,26 @@ internal sealed record ProgressSnapshot(
     public const int MaxTitleLength = 120;
     public const int MaxLabelLength = 120;
     public const int MaxDetailLength = 32;
+    public const int MaxGroupLength = 32;
     public const int MaxErrorLength = 500;
+
+    /// <summary>에이전트 창 줄의 id 머리(<c>window:…</c>)</summary>
+    public const string WindowStepPrefix = "window:";
+
+    /// <summary>
+    /// 에이전트 창 목록 판인지(<c>window:</c>로 시작하는 줄이 하나라도 있으면). 이때 창은 포커스를 가져가지 않은 채 위(TopMost)에,
+    /// 왼쪽 아래에 떠 있고, 끝나면 조금 더 오래(<see cref="ProgressTracker.CloseDelayWithWindows"/>) 남아요.
+    /// </summary>
+    public bool IsWindowList => Steps.Any(s => s.Id.StartsWith(WindowStepPrefix, StringComparison.Ordinal));
+
+    /// <summary>끝난 줄(끝·실패·건너뜀) 수와 전체 줄 수 — 창 목록의 진행 막대에 써요</summary>
+    public (int Terminal, int Total) Completion => (Steps.Count(s => IsTerminal(s.State)), Steps.Count);
+
+    public static bool IsTerminal(ProgressStepState state) =>
+        state is ProgressStepState.Done or ProgressStepState.Failed or ProgressStepState.Skipped;
+
+    /// <summary>줄 풍선 도움말: 줄임표로 잘린 이름 전체 + 오른쪽 설명</summary>
+    public static string Tip(ProgressStep step) => step.Detail is null ? step.Label : $"{step.Label} — {step.Detail}";
 
     /// <summary>한 판으로 읽혀요(덜 쓰인 JSON·객체가 아님·schema가 숫자가 아님이면 null — 부르는 쪽은 마지막 좋은 판을 그대로 둬요)</summary>
     public static ProgressSnapshot? Parse(string json)
@@ -48,7 +69,8 @@ internal sealed record ProgressSnapshot(
                     if (s.ValueKind != JsonValueKind.Object) continue;
                     var id = Str(s, "id") ?? $"#{index}";
                     var label = Clip(Str(s, "label"), MaxLabelLength) ?? id;
-                    steps.Add(new ProgressStep(id, label, ParseState(Str(s, "state")), Clip(Str(s, "detail"), MaxDetailLength)));
+                    steps.Add(new ProgressStep(id, label, ParseState(Str(s, "state")), Clip(Str(s, "detail"), MaxDetailLength),
+                        Clip(Str(s, "group"), MaxGroupLength)));
                 }
             }
             bool done = root.TryGetProperty("done", out var d) && d.ValueKind == JsonValueKind.True;
@@ -162,7 +184,8 @@ internal readonly record struct ProgressTick(ProgressPhase Phase, bool Changed, 
 /// 진행 창의 판단(화면 없음 — 테스트해요). 250 ms마다 <see cref="Step"/>에 읽은 결과를 넣어요.
 /// <list type="bullet">
 /// <item>덜 쓰인 JSON·잠김: 마지막 좋은 판을 그대로 둬요.</item>
-/// <item><c>done</c>이고 오류 없음: <see cref="CloseDelay"/> 뒤 닫혀요(그 사이 새 실행이 done:false로 다시 쓰면 이어요).</item>
+/// <item><c>done</c>이고 오류 없음: <see cref="CloseDelay"/>(에이전트 창 목록이면 마지막 ✓ 목록을 읽을 수 있게
+///   <see cref="CloseDelayWithWindows"/>) 뒤 닫혀요(그 사이 새 실행이 done:false로 다시 쓰면 이어요).</item>
 /// <item><c>done</c>이고 <c>error</c>: 오류를 보여요 — <see cref="FailedAutoClose"/> 뒤, 또는 파일이 사라지거나 오래되면 닫혀요
 ///   (검토 2026-11-05: 계속 실패하는 상태면 띄울 때마다 창이 남지 않게). 새 판이 오면 따라가요.</item>
 /// <item>파일이 사라짐(<see cref="MissingPollsToClose"/>번 이어서 — 지우고 다시 쓰는 틈은 넘겨요)·<c>updatedAt</c>이
@@ -172,6 +195,7 @@ internal readonly record struct ProgressTick(ProgressPhase Phase, bool Changed, 
 internal sealed class ProgressTracker(DateTimeOffset started)
 {
     public static readonly TimeSpan CloseDelay = TimeSpan.FromMilliseconds(800);
+    public static readonly TimeSpan CloseDelayWithWindows = TimeSpan.FromSeconds(2);
     public static readonly TimeSpan StaleAfter = TimeSpan.FromMinutes(10);
     public static readonly TimeSpan FirstStateTimeout = TimeSpan.FromSeconds(10);
     public static readonly TimeSpan FailedAutoClose = TimeSpan.FromSeconds(30);
@@ -210,7 +234,7 @@ internal sealed class ProgressTracker(DateTimeOffset started)
         if (Phase == ProgressPhase.Failed) _failedSince ??= now;
         else _failedSince = null;
         bool close = Phase == ProgressPhase.Gone
-            || (Phase == ProgressPhase.Finished && now - _doneSince >= CloseDelay)
+            || (Phase == ProgressPhase.Finished && now - _doneSince >= (Current!.IsWindowList ? CloseDelayWithWindows : CloseDelay))
             || (Phase == ProgressPhase.Failed && now - _failedSince >= FailedAutoClose);
         return new ProgressTick(Phase, changed, close);
     }

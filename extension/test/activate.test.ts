@@ -3,7 +3,7 @@ import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { registerHooks } from 'node:module';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -36,6 +36,8 @@ registerHooks({
 
 const vs = (await import(stubUrl)) as typeof import('./helpers/vscode-stub.ts');
 const ext = (await import('../src/extension.ts')) as typeof import('../src/extension.ts');
+const ctl = (await import('../src/agentController.ts')) as typeof import('../src/agentController.ts');
+const sk = (await import('../src/lib/sendkeys.ts')) as typeof import('../src/lib/sendkeys.ts');
 
 interface FakeDaemon {
   server: Server;
@@ -53,12 +55,15 @@ interface DaemonBehavior {
   eager?: { method: string; params: unknown }[];
   /** sessions.list 답(없으면 예전처럼 빈 객체) */
   sessions?: unknown[];
+  /** window.foregroundTurn을 받을 때마다(n = 몇 번째) — 돌려준 약속이 풀릴 때까지 차례를 주지 않아요(다른 창이 차례를 쓰는 동안 흉내) */
+  onTurn?: (n: number) => Promise<void> | void;
 }
 
 function startDaemon(behavior: DaemonBehavior = {}): Promise<FakeDaemon> {
   const pipe = process.platform === 'win32' ? `\\\\.\\pipe\\mark42-test-${randomBytes(6).toString('hex')}` : join(here, `.m42-${randomBytes(4).toString('hex')}.sock`);
   const secret = behavior.secret === undefined ? SECRET : behavior.secret;
   const proofFor = (params: any) => (secret && typeof params?.challenge === 'string' ? { proof: computeProof(secret, pipe, params.challenge) } : {});
+  let turns = 0;
   const d: FakeDaemon = {
     server: undefined as never,
     pipe,
@@ -84,6 +89,8 @@ function startDaemon(behavior: DaemonBehavior = {}): Promise<FakeDaemon> {
             return { status: 'forwarded' };
           case 'sessions.list':
             return behavior.sessions ?? {};
+          case 'window.foregroundTurn':
+            return Promise.resolve(behavior.onTurn?.(++turns)).then(() => ({}));
           default:
             return {};
         }
@@ -475,6 +482,7 @@ test('agent-antigravity window: trusted role, hello, panel re-asserted (legacy o
   d.notifyAll('agent.openSession', { requestId: 'ra', agent: 'antigravity', sessionId: '6f1d2c3b-aaaa-4bbb-8ccc-0123456789ab', prompt: '계속', autoSend: true });
   const report = await until(() => d.requests.find((r) => r.method === 'window.reportResult'), 20_000);
   assert.equal(report.params.ok, true, report.params.detail);
+  // Antigravity는 명령으로 보내서(대화 기록 확인·전경 맞추기 없음) 보고가 예전 그대로예요
   assert.match(report.params.detail, /^send; steps 1, sent 1$/);
   const order = vs.state.executed.map((e) => e.id).filter((id) => id.startsWith('antigravity.'));
   assert.deepEqual(order, ['antigravity.openConversation', 'antigravity.addContext', 'antigravity.triggerSend']);
@@ -550,4 +558,421 @@ test('Claude agent window: the Antigravity panel is never moved', async () => {
   await until(() => (maxes() >= 1 ? true : undefined), 5000);
   await new Promise((r) => setTimeout(r, 700));
   assert.equal(moves(), 0);
+});
+
+// ---- ITEM 1: 전경 맞춘 뒤에만 채우기 · 대화 기록으로 확인 · «적용 안 됨» / ITEM 2·3: 파이프라인 단계·전경 차례
+// 가짜 PowerShell(spawner)로만 — 시험이 진짜 키를 사용자 전경 창에 치지 않게(extension.ts testHooks)
+
+interface FakeFg {
+  hwnd: number;
+  pid: number;
+  idle?: number;
+  proc?: string;
+}
+/**
+ * 시험이 시계로 «마지막 입력»을 따라갈 때(fakeKeys env.input) — READY의 idle = 지금 − lastInputAt이고, 키 묶음(GO + SendWait)이
+ * lastInputAt을 밀어요(진짜 GetLastInputInfo처럼 우리 키도 «입력»이에요)
+ */
+interface FakeInput {
+  lastInputAt?: number;
+}
+const OWN_FG: FakeFg = { hwnd: 11, pid: 500, proc: 'Mk42' };
+const HUB_FG: FakeFg = { hwnd: 77, pid: 6304, proc: 'mk42-hub' };
+
+function fakeKeys(env: { fg: FakeFg; input?: FakeInput; onRaise?: () => void; onEnter?: (n: number) => void; onKeys?: (keys: string) => void }) {
+  const writes: string[] = [];
+  let enters = 0;
+  const idle = () => (env.input?.lastInputAt !== undefined ? Math.max(0, Date.now() - env.input.lastInputAt) : (env.fg.idle ?? 5000));
+  const ready = () => `M42READY ${env.fg.hwnd} ${env.fg.pid} ${idle()} ${env.fg.proc ?? '-'} Chrome_WidgetWin_1`;
+  const spawner = (_file: string, args: readonly string[]) => {
+    const script = Buffer.from(args[args.length - 1]!, 'base64').toString('utf16le');
+    const listeners: ((l: string) => void)[] = [];
+    const emit = (l: string) => setImmediate(() => listeners.forEach((cb) => cb(l)));
+    let resolve: (r: { code: number | null; stdout: string; stderr: string }) => void = () => {};
+    const done = new Promise<{ code: number | null; stdout: string; stderr: string }>((r) => (resolve = r));
+    emit(ready());
+    return {
+      onLine: (cb: (l: string) => void) => void listeners.push(cb),
+      write: (line: string) => {
+        writes.push(line);
+        let m: RegExpExecArray | null;
+        if ((m = /^FIND ([01]+)$/.exec(line))) {
+          // 창 제목(컨텍스트 값)에 지금 그 표식이 있어야 이 창을 찾아요
+          const title = [...vs.state.executed].reverse().find((e) => e.id === 'setContext' && e.args[0] === 'mark42.sessionTitle')?.args[1];
+          return emit(`M42HWND ${sk.decodeTitleMarker(String(title ?? '')) === m[1] ? OWN_FG.hwnd : 0}`);
+        }
+        if ((m = /^RAISE (\d+) (-?\d+)$/.exec(line))) {
+          // 진짜 스크립트처럼: 확장이 본 앞 창이 그대로이고 손을 떼고 있을 때만 올려요
+          if (env.fg.hwnd === Number(m[2]) && idle() >= sk.RAISE_MIN_IDLE_MS) env.onRaise?.();
+          return emit(ready());
+        }
+        if (line === 'PROBE') return emit(ready());
+        if ((m = /^GO (\d+)$/.exec(line))) {
+          if (env.fg.hwnd !== Number(m[1]) || env.fg.pid !== 500) return resolve({ code: 3, stdout: '', stderr: '' });
+          if (script.includes("SendWait('{ENTER}')")) {
+            enters++;
+            env.onEnter?.(enters);
+          }
+          const k = /SendWait\('((?:[^']|'')*)'\)/.exec(script);
+          if (k && env.input) env.input.lastInputAt = Date.now();
+          if (k) env.onKeys?.(k[1]!.replace(/''/g, "'"));
+          return resolve({ code: 0, stdout: '', stderr: '' });
+        }
+        resolve({ code: 4, stdout: '', stderr: '' });
+      },
+      done,
+      kill: () => resolve({ code: null, stdout: '', stderr: '' }),
+    };
+  };
+  ext.testHooks.sender = { spawner, expectedPid: 500, platform: 'win32', sleep: (ms) => new Promise((r) => setTimeout(r, Math.min(ms, 5))) };
+  ext.testHooks.controller = { settleMs: 20 };
+  Object.assign(ctl.SEND_VERIFY_TUNING, { pollMs: 20, settingMs: 400, promptMs: 400, settingRetryBackoffMs: [20, 20], focusWaitMs: 100 });
+  return { writes, enters: () => enters };
+}
+
+const savedTuning = { ...ctl.SEND_VERIFY_TUNING };
+afterEach(() => {
+  delete ext.testHooks.sender;
+  delete ext.testHooks.controller;
+  Object.assign(ctl.SEND_VERIFY_TUNING, savedTuning);
+  delete process.env.CLAUDE_CONFIG_DIR;
+});
+
+const localEffort = (args: string) => JSON.stringify({ type: 'system', subtype: 'local_command', commandRun: { command: 'effort', args } });
+
+/** 임시 CLAUDE_CONFIG_DIR에 그 세션의 대화 기록(앞서 적힌 같은 명령 한 줄 — 보내기 전 기록은 세지 않아야 해요) */
+function transcript(sid: string): { append(line: string): void } {
+  const dir = join(tmpRoot, `claude-${randomBytes(4).toString('hex')}`);
+  process.env.CLAUDE_CONFIG_DIR = dir;
+  const file = join(dir, 'projects', 'C--Dev-proj', `${sid}.jsonl`);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, `${localEffort('ultracode')}\n`);
+  return { append: (line) => appendFileSync(file, `${line}\n`) };
+}
+
+/** claude-vscode.editor.open(채우기)과 Enter의 차례 */
+function timeline(): string[] {
+  const t: string[] = [];
+  vs.state.commandImpl.set('claude-vscode.editor.open', (...a: unknown[]) => void t.push(`fill:${String(a[1])}`));
+  return t;
+}
+
+const CLAUDE_ROLE = { 'mark42.role': 'agent-claude', 'mark42.slotId': 'slot1', 'mark42.folderPath': 'C:\\Dev\\proj' };
+const SID = '0b6c4f7e-aaaa-2222-3333-444455556666';
+const ultracode = (requestId: string, extra: Record<string, unknown> = {}) => ({
+  requestId,
+  agent: 'claude',
+  sessionId: SID,
+  settings: { ultracode: true },
+  autoSend: false,
+  applySettings: true,
+  ...extra,
+});
+
+test('claude resume: opens empty, takes the foreground, fills, Enter; not in the transcript → re-fill + Enter → verified', async () => {
+  const tr = transcript(SID);
+  const env = { fg: { ...OWN_FG }, onEnter: (n: number) => n === 2 && tr.append(localEffort('ultracode')) };
+  const keys = fakeKeys(env);
+  const d = await activateWith(CLAUDE_ROLE);
+  await until(() => d.requests.find((r) => r.method === 'hello'));
+  const t = timeline();
+  const origEnter = env.onEnter;
+  env.onEnter = (n) => {
+    t.push('enter');
+    origEnter(n);
+  };
+  d.notifyAll('agent.openSession', ultracode('rv'));
+  const report = await until(() => d.requests.find((r) => r.method === 'window.reportResult'), 20_000);
+  assert.equal(report.params.ok, true, report.params.detail);
+  assert.equal(report.params.detail, 'fill-only(not-requested); steps 1, sent 1; verified 1');
+  assert.deepEqual(t, ['fill:undefined', 'fill:/effort ultracode', 'enter', 'fill:/effort ultracode', 'enter'], 'nothing filled before the foreground check; re-fill between the Enters');
+  assert.equal(keys.enters(), 2);
+  assert.equal(keys.writes[0]?.startsWith('FIND '), true, 'this window found by its title marker first');
+  // 표식은 다시 지워요
+  const lastTitle = [...vs.state.executed].reverse().find((e) => e.id === 'setContext' && e.args[0] === 'mark42.sessionTitle')!;
+  assert.equal(sk.decodeTitleMarker(String(lastTitle.args[1])), undefined);
+  assert.equal(d.notes.find((n) => n.method === 'window.openProgress'), undefined, 'no stages without foregroundLane');
+});
+
+test('claude resume: foreground not obtainable → nothing filled, pending /effort ultracode in the status bar; the click applies it', async () => {
+  const tr = transcript(SID);
+  const env = { fg: { hwnd: 90, pid: 9, proc: 'notepad' } as FakeFg, onEnter: () => tr.append(localEffort('ultracode')) };
+  const keys = fakeKeys(env);
+  const d = await activateWith(CLAUDE_ROLE);
+  await until(() => d.requests.find((r) => r.method === 'hello'));
+  d.notifyAll('agent.openSession', ultracode('rp'));
+  const report = await until(() => d.requests.find((r) => r.method === 'window.reportResult'), 20_000);
+  assert.equal(report.params.ok, false);
+  assert.match(report.params.detail, /sent 0\/1; foreground is notepad; pending \/effort ultracode$/);
+  const opens = vs.state.executed.filter((e) => e.id === 'claude-vscode.editor.open');
+  assert.deepEqual(opens.map((e) => e.args[1]), [undefined], 'opened only — the command is not left in the input box');
+  assert.equal(keys.enters(), 0);
+  const item = vs.state.statusItems.find((i) => i.id === ctl.PENDING_ITEM_ID)!;
+  assert.ok(item?.visible);
+  assert.match(item.text, /\/effort ultracode 적용 안 됨 — 눌러서 적용/);
+  assert.equal(item.command, 'mark42.applyPendingSteps');
+
+  // 사용자가 상태 표시줄을 눌렀어요 — 이 창이 앞에 있어요
+  env.fg = { ...OWN_FG };
+  await vs.state.commands.get('mark42.applyPendingSteps')!();
+  assert.equal(keys.enters(), 1);
+  assert.deepEqual(vs.state.executed.filter((e) => e.id === 'claude-vscode.editor.open').map((e) => e.args[1]), [undefined, '/effort ultracode']);
+  assert.equal(item.visible, false);
+  assert.ok(vs.state.messages.some((m) => m.level === 'info' && m.text.includes('/effort ultracode')));
+});
+
+test('old daemon path: no focus within the wait → the window is raised over the hub and the settings are applied (not skipped)', async () => {
+  const tr = transcript(SID);
+  const env = {
+    fg: { ...HUB_FG },
+    onRaise: () => {
+      env.fg = { ...OWN_FG };
+      vs.state.focused = true;
+    },
+    onEnter: () => tr.append(localEffort('ultracode')),
+  };
+  const keys = fakeKeys(env);
+  const d = await activateWith(CLAUDE_ROLE);
+  await until(() => d.requests.find((r) => r.method === 'hello'));
+  vs.state.focused = false;
+  d.notifyAll('agent.openSession', ultracode('rf'));
+  const report = await until(() => d.requests.find((r) => r.method === 'window.reportResult'), 20_000);
+  assert.equal(report.params.ok, true, report.params.detail);
+  assert.doesNotMatch(report.params.detail, /skipped|not-focused/);
+  assert.match(report.params.detail, /steps 1, sent 1; verified 1$/);
+  assert.ok(keys.writes.some((w) => w.startsWith('RAISE ')));
+  assert.equal(keys.enters(), 1);
+});
+
+test('prompt not seen in the transcript → one more bare Enter, no re-fill, reported unverified', async () => {
+  transcript(SID);
+  const keys = fakeKeys({ fg: { ...OWN_FG } });
+  const d = await activateWith(CLAUDE_ROLE);
+  await until(() => d.requests.find((r) => r.method === 'hello'));
+  d.notifyAll('agent.openSession', { requestId: 'rq', agent: 'claude', sessionId: SID, prompt: '이어서 해 주세요', autoSend: true });
+  const report = await until(() => d.requests.find((r) => r.method === 'window.reportResult'), 20_000);
+  assert.equal(report.params.detail, 'send; steps 1, sent 1; unverified');
+  assert.equal(keys.enters(), 2);
+  assert.deepEqual(vs.state.executed.filter((e) => e.id === 'claude-vscode.editor.open').map((e) => e.args[1]), [undefined, '이어서 해 주세요']);
+});
+
+test('no transcript for the session → a single Enter, reported unverified', async () => {
+  process.env.CLAUDE_CONFIG_DIR = join(tmpRoot, 'claude-none');
+  const keys = fakeKeys({ fg: { ...OWN_FG } });
+  const d = await activateWith(CLAUDE_ROLE);
+  await until(() => d.requests.find((r) => r.method === 'hello'));
+  d.notifyAll('agent.openSession', ultracode('rn'));
+  const report = await until(() => d.requests.find((r) => r.method === 'window.reportResult'), 20_000);
+  assert.equal(report.params.detail, 'fill-only(not-requested); steps 1, sent 1; unverified');
+  assert.equal(keys.enters(), 1);
+});
+
+test('foregroundLane: stages received → agent → panel → settings, the foreground turn around the key burst, raise over the hub', async () => {
+  const tr = transcript(SID);
+  const env = {
+    fg: { ...HUB_FG },
+    onRaise: () => {
+      env.fg = { ...OWN_FG };
+      vs.state.focused = true; // 올라오면 VS Code도 포커스를 받아요
+    },
+    onEnter: () => tr.append(localEffort('ultracode')),
+  };
+  const keys = fakeKeys(env);
+  const d = await activateWith(CLAUDE_ROLE);
+  await until(() => d.requests.find((r) => r.method === 'hello'));
+  vs.state.focused = false; // 파이프라인은 처음 포커스를 기다리지 않아요
+  d.notifyAll('agent.openSession', ultracode('rl', { foregroundLane: true }));
+  const report = await until(() => d.requests.find((r) => r.method === 'window.reportResult'), 20_000);
+  assert.equal(report.params.ok, true, report.params.detail);
+  assert.equal(report.params.detail, 'fill-only(not-requested); steps 1, sent 1; verified 1');
+  const stages = d.notes.filter((n) => n.method === 'window.openProgress').map((n) => n.params);
+  assert.deepEqual(stages, [
+    { requestId: 'rl', stage: 'received' },
+    { requestId: 'rl', stage: 'agent' },
+    { requestId: 'rl', stage: 'panel' },
+    { requestId: 'rl', stage: 'settings', detail: '/effort ultracode' },
+  ]);
+  const turn = d.requests.find((r) => r.method === 'window.foregroundTurn')!;
+  assert.deepEqual(turn.params, { requestId: 'rl', focused: false });
+  const release = await until(() => d.notes.find((n) => n.method === 'window.foregroundRelease'));
+  assert.deepEqual(release.params, { requestId: 'rl' });
+  assert.equal(d.notes.filter((n) => n.method === 'window.foregroundRelease').length, 1);
+  // 차례 → 전경(올리기) → 채우기 → Enter, 보고 전에 차례를 돌려줘요
+  assert.ok(keys.writes.includes('RAISE 11 77'));
+  assert.ok(d.notes.indexOf(release) >= 0);
+  assert.equal(keys.enters(), 1);
+});
+
+test('codex resume: takes the foreground before the first keystroke; not obtainable → pending prompt; the click pastes, sends and reads the input box back', async () => {
+  const env = { fg: { hwnd: 90, pid: 9, proc: 'notepad' } as FakeFg };
+  const keys = fakeKeys(env);
+  const d = await activateWith({ 'mark42.role': 'agent-codex', 'mark42.slotId': 'c1', 'mark42.folderPath': 'C:\\Dev\\proj' });
+  vs.state.extensions.set('openai.chatgpt', { id: 'openai.chatgpt', packageJSON: { version: '26.1201.0' }, isActive: true, activate: async () => {} });
+  await until(() => d.requests.find((r) => r.method === 'hello'));
+  d.notifyAll('agent.openSession', { requestId: 'rc2', agent: 'codex', sessionId: '019a0000-0000-7000-8000-000000000001', prompt: '계속해 주세요', autoSend: true });
+  const report = await until(() => d.requests.find((r) => r.method === 'window.reportResult'), 20_000);
+  assert.equal(report.params.ok, false);
+  assert.equal(report.params.detail, 'send; sent 0/1; foreground is notepad; pending prompt');
+  assert.ok(!keys.writes.some((w) => w.startsWith('GO ')), 'no keystroke at all');
+  const item = vs.state.statusItems.find((i) => i.id === ctl.PENDING_ITEM_ID)!;
+  assert.ok(item.visible);
+
+  env.fg = { ...OWN_FG };
+  await vs.state.commands.get('mark42.applyPendingSteps')!();
+  assert.equal(keys.enters(), 1);
+  assert.equal(item.visible, false);
+  assert.ok(vs.state.messages.some((m) => m.level === 'info' && m.text.includes('prompt')));
+});
+
+test('claude resume: the user starts typing before the retry → no re-fill (the draft is kept), reported unverified', async () => {
+  transcript(SID);
+  const env: { fg: FakeFg; onEnter: () => void } = { fg: { ...OWN_FG }, onEnter: () => void (env.fg = { ...OWN_FG, idle: 300 }) };
+  const keys = fakeKeys(env);
+  const d = await activateWith(CLAUDE_ROLE);
+  await until(() => d.requests.find((r) => r.method === 'hello'));
+  d.notifyAll('agent.openSession', ultracode('ru'));
+  const report = await until(() => d.requests.find((r) => r.method === 'window.reportResult'), 20_000);
+  assert.equal(report.params.ok, true, report.params.detail);
+  assert.equal(report.params.detail, 'fill-only(not-requested); steps 1, sent 1; unverified');
+  assert.deepEqual(vs.state.executed.filter((e) => e.id === 'claude-vscode.editor.open').map((e) => e.args[1]), [undefined, '/effort ultracode'], 'no second fill over the user’s draft');
+  assert.equal(keys.enters(), 1);
+});
+
+test('foregroundLane: a turn held past turnRenewMs is handed back and taken again before the next keystroke', async () => {
+  const tr = transcript(SID);
+  const env = { fg: { ...OWN_FG }, onEnter: () => tr.append(localEffort('ultracode')) };
+  const keys = fakeKeys(env);
+  Object.assign(ctl.SEND_VERIFY_TUNING, { turnRenewMs: 0 });
+  const d = await activateWith(CLAUDE_ROLE);
+  await until(() => d.requests.find((r) => r.method === 'hello'));
+  d.notifyAll('agent.openSession', ultracode('rr', { foregroundLane: true }));
+  const report = await until(() => d.requests.find((r) => r.method === 'window.reportResult'), 20_000);
+  assert.equal(report.params.detail, 'fill-only(not-requested); steps 1, sent 1; verified 1');
+  // 채우기 앞 한 번 + Enter 앞에 다시 한 번(오래됨) — 받은 만큼 돌려줘요
+  assert.equal(d.requests.filter((r) => r.method === 'window.foregroundTurn').length, 2);
+  await until(() => d.notes.filter((n) => n.method === 'window.foregroundRelease').length === 2 || undefined);
+  assert.equal(keys.enters(), 1);
+  // 다시 받은 뒤 다시 채워요(그사이 다음 창이 친 키가 «채운 뒤 입력»으로 잡히지 않게 기준을 다시 받은 뒤로)
+  assert.deepEqual(vs.state.executed.filter((e) => e.id === 'claude-vscode.editor.open').map((e) => e.args[1]), [undefined, '/effort ultracode', '/effort ultracode']);
+});
+
+test('claude resume: the user types into the raised window after the fill → the first Enter is not pressed (pending); the click re-fills and sends', async () => {
+  const tr = transcript(SID);
+  const env: { fg: FakeFg; onEnter: () => void } = { fg: { ...OWN_FG }, onEnter: () => tr.append(localEffort('ultracode')) };
+  const keys = fakeKeys(env);
+  const d = await activateWith(CLAUDE_ROLE);
+  await until(() => d.requests.find((r) => r.method === 'hello'));
+  // 채우는 순간 사용자가 이 창에 치기 시작했어요
+  vs.state.commandImpl.set('claude-vscode.editor.open', (...a: unknown[]) => {
+    if (a[1] !== undefined) env.fg = { ...OWN_FG, idle: 300 };
+  });
+  d.notifyAll('agent.openSession', ultracode('rt'));
+  const report = await until(() => d.requests.find((r) => r.method === 'window.reportResult'), 20_000);
+  assert.equal(report.params.ok, false);
+  assert.match(report.params.detail, /sent 0\/1; user active; pending \/effort ultracode$/);
+  assert.equal(keys.enters(), 0, 'no Enter over the user’s typing');
+
+  // 사용자가 손을 떼고 상태 표시줄을 눌렀어요 — 다시 채워(바꿔) 보내요
+  vs.state.commandImpl.set('claude-vscode.editor.open', () => {});
+  env.fg = { ...OWN_FG };
+  await vs.state.commands.get('mark42.applyPendingSteps')!();
+  assert.equal(keys.enters(), 1);
+});
+
+test('codex resume: the prompt was pasted but the Enter is refused (user typing) → pending with the prompt kept in the box; the click presses Enter only (no second paste)', async () => {
+  const pastes: string[] = [];
+  const env: { fg: FakeFg; onKeys: (k: string) => void } = {
+    fg: { ...OWN_FG },
+    onKeys: (k) => {
+      if (k !== '^v') return;
+      pastes.push(k);
+      env.fg = { ...OWN_FG, idle: 100 }; // 붙여 넣은 뒤 사용자가 쳐요
+    },
+  };
+  const keys = fakeKeys(env);
+  const d = await activateWith({ 'mark42.role': 'agent-codex', 'mark42.slotId': 'c1', 'mark42.folderPath': 'C:\\Dev\\proj' });
+  vs.state.extensions.set('openai.chatgpt', { id: 'openai.chatgpt', packageJSON: { version: '26.1201.0' }, isActive: true, activate: async () => {} });
+  await until(() => d.requests.find((r) => r.method === 'hello'));
+  d.notifyAll('agent.openSession', { requestId: 'rc3', agent: 'codex', sessionId: '019a0000-0000-7000-8000-000000000001', prompt: '계속해 주세요', autoSend: true });
+  const report = await until(() => d.requests.find((r) => r.method === 'window.reportResult'), 20_000);
+  assert.equal(report.params.ok, false);
+  assert.match(report.params.detail, /sent 0\/1; user active; pending prompt$/);
+  assert.equal(pastes.length, 1);
+  assert.equal(keys.enters(), 0);
+
+  env.fg = { ...OWN_FG };
+  await vs.state.commands.get('mark42.applyPendingSteps')!();
+  assert.equal(keys.enters(), 1);
+  assert.equal(pastes.length, 1, 'the prompt already in the box is not pasted again');
+});
+
+test('claude resume: the Enter went out but VS Code focus moved right after → treated as sent and checked in the transcript (never re-filled through pending)', async () => {
+  const tr = transcript(SID);
+  const env = {
+    fg: { ...OWN_FG },
+    onEnter: () => {
+      tr.append(localEffort('ultracode'));
+      vs.state.focused = false; // 키는 갔고, 그 뒤 사용자가 다른 데를 눌렀어요
+    },
+  };
+  const keys = fakeKeys(env);
+  const d = await activateWith(CLAUDE_ROLE);
+  await until(() => d.requests.find((r) => r.method === 'hello'));
+  try {
+    d.notifyAll('agent.openSession', ultracode('rs'));
+    const report = await until(() => d.requests.find((r) => r.method === 'window.reportResult'), 20_000);
+    assert.equal(report.params.ok, true, report.params.detail);
+    assert.equal(report.params.detail, 'fill-only(not-requested); steps 1, sent 1; verified 1');
+    assert.equal(keys.enters(), 1);
+    assert.deepEqual(vs.state.executed.filter((e) => e.id === 'claude-vscode.editor.open').map((e) => e.args[1]), [undefined, '/effort ultracode'], 'filled once');
+    const item = vs.state.statusItems.find((i) => i.id === ctl.PENDING_ITEM_ID);
+    assert.ok(!item?.visible, 'nothing left pending');
+  } finally {
+    vs.state.focused = true;
+  }
+});
+
+test('foregroundLane codex: 1 setting + prompt, the turn is renewed before the prompt and the next window types meanwhile → still pasted+sent (not pending)', async () => {
+  const savedCodexHome = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = join(tmpRoot, 'codex-none'); // 모델 목록 없음 — 거르지 않아요(사용자 ~/.codex를 읽지 않게)
+  const input: FakeInput = { lastInputAt: Date.now() - 5_000 };
+  const pastes: string[] = [];
+  const env = { fg: { ...OWN_FG }, input, onKeys: (k: string) => void (k === '^v' && pastes.push(k)) };
+  const keys = fakeKeys(env);
+  Object.assign(ctl.SEND_VERIFY_TUNING, { codexTurnRenewMs: 0 });
+  // 두 번째 차례를 기다리는 동안 데몬이 다음 창에 차례를 줬고, 그 창이 제 키를 쳤어요(OS 전체 «마지막 입력»이 설정이 끝난 뒤로 밀려요)
+  let turns = 0;
+  const onTurn = async (n: number) => {
+    turns = n;
+    if (n !== 2) return;
+    await new Promise((r) => setTimeout(r, 300));
+    input.lastInputAt = Date.now();
+    await new Promise((r) => setTimeout(r, 300));
+  };
+  const d = await activateWith({ 'mark42.role': 'agent-codex', 'mark42.slotId': 'c1', 'mark42.folderPath': 'C:\\Dev\\proj' }, { daemon: { onTurn } });
+  vs.state.extensions.set('openai.chatgpt', { id: 'openai.chatgpt', packageJSON: { version: '26.1201.0' }, isActive: true, activate: async () => {} });
+  await until(() => d.requests.find((r) => r.method === 'hello'));
+  try {
+    d.notifyAll('agent.openSession', {
+      requestId: 'rcl',
+      agent: 'codex',
+      sessionId: '019a0000-0000-7000-8000-000000000001',
+      prompt: '계속해 주세요',
+      autoSend: true,
+      settings: { reasoningEffort: 'high' },
+      applySettings: true,
+      foregroundLane: true,
+    });
+    const report = await until(() => d.requests.find((r) => r.method === 'window.reportResult'), 30_000);
+    assert.equal(report.params.ok, true, report.params.detail);
+    assert.match(report.params.detail, /applied \/reasoning high; pasted\+sent; verified 1$/);
+    assert.equal(turns, 2, 'the turn was handed back and taken again before the prompt');
+    assert.equal(keys.enters(), 3, 'two menu Enters + the prompt Enter');
+    assert.equal(pastes.length, 3, '« /reasoning», «high», the prompt');
+    const item = vs.state.statusItems.find((i) => i.id === ctl.PENDING_ITEM_ID);
+    assert.ok(!item?.visible, 'nothing left pending');
+  } finally {
+    if (savedCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = savedCodexHome;
+  }
 });

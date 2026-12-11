@@ -12,7 +12,7 @@ import {
   type LinkKind,
 } from '@mark42/protocol';
 import { defaultMark42Home, defaultPipeName } from '@mark42/protocol/paths';
-import { AgentController } from './agentController.ts';
+import { AgentController, APPLY_PENDING_COMMAND, type AgentControllerDeps } from './agentController.ts';
 import { AntigravityPanelPlacer, LEGACY_ANTIGRAVITY_MOVED_KEY, maximizeAgentPanel, STARTUP_DELAY_MS, watchAgentLayout } from './agentLayout.ts';
 import { createAdapters, PANEL_FOCUS_COMMANDS } from './agents.ts';
 import { ClaudeSessionBinder } from './claudeSessions.ts';
@@ -40,7 +40,7 @@ import { CLAUDE_POWERSHELL_TOOL_ENV, ensureClaudePowerShellTool } from './lib/cl
 import { buildHubTheme, findThemeFile, resolveActiveThemeName, themeKindOf } from './lib/themeColors.ts';
 import { t } from './l10n.ts';
 import { createLogger, type Logger } from './log.ts';
-import { defaultRunner, OsKeySender } from './sender.ts';
+import { defaultRunner, OsKeySender, type OsKeySenderOptions } from './sender.ts';
 import { SessionsView } from './sessionsView.ts';
 import { StatusBar } from './statusBar.ts';
 import { TasksMonitor } from './tasksView.ts';
@@ -82,6 +82,15 @@ function hostEnv(context: vscode.ExtensionContext): HostEnv {
   };
 }
 
+/**
+ * 시험용 주입점 — 통합 시험(activate.test.ts)이 가짜 PowerShell(spawner)·짧은 대기를 넣어요. 실제 창에서는 비어 있어요
+ * (시험이 진짜 키를 사용자 전경 창에 치지 않게).
+ */
+export const testHooks: {
+  sender?: Partial<OsKeySenderOptions>;
+  controller?: Partial<Pick<AgentControllerDeps, 'settleMs' | 'extensionWaitMs'>>;
+} = {};
+
 export function activate(context: vscode.ExtensionContext): void {
   const log = createLogger(context);
   let cfg = readConfig();
@@ -122,13 +131,19 @@ export function activate(context: vscode.ExtensionContext): void {
 
   // Antigravity 새 대화의 작업 영역 = 이 창 폴더
   const adapters = createAdapters(log, { folder: () => resolveFolderPath(cfg, env()), beforeAntigravityOpen: () => panelPlacer.reassert('open', { force: true }) });
-  const sender = new OsKeySender(log, { isFocused: () => vscode.window.state.focused });
-  const binder = new ClaudeSessionBinder(log, defaultRunner);
-  context.subscriptions.push({ dispose: () => binder.dispose() });
-
   let sessionsView: SessionsView | undefined;
   let tasks: TasksMonitor | undefined;
   let windowTitle: WindowTitle | undefined;
+  // 이 창 알아보기: 창 제목(${mark42Session})에 잠깐 보이지 않는 표식을 넣어 전송기가 이 창 HWND를 찾아요(다른 Mk42 창으로 키가 가지 않게,
+  // 통합 창이 전경을 쥐고 있으면 이 창을 올려요 — sender.ts)
+  const sender = new OsKeySender(log, {
+    isFocused: () => vscode.window.state.focused,
+    ownWindow: { mark: async (bits) => (windowTitle ? windowTitle.withMarker(bits) : undefined) },
+    ...testHooks.sender,
+  });
+  const binder = new ClaudeSessionBinder(log, defaultRunner);
+  context.subscriptions.push({ dispose: () => binder.dispose() });
+
   controller = new AgentController({
     context,
     log,
@@ -144,6 +159,7 @@ export function activate(context: vscode.ExtensionContext): void {
       void tasks?.reload();
       void windowTitle?.refresh();
     },
+    ...testHooks.controller,
   });
   context.subscriptions.push({ dispose: () => controller?.dispose() });
 
@@ -510,6 +526,8 @@ function registerCommands(context: vscode.ExtensionContext, d: CommandDeps): voi
     }
   });
   reg('mark42.smoke', () => d.controller.runSmoke());
+  // 상태 표시줄 «적용 안 됨 — 눌러서 적용»: 보내지 못한 설정 명령·프롬프트를 지금 확인하며 보내요
+  reg(APPLY_PENDING_COMMAND, () => d.controller.applyPendingSteps());
   reg('mark42.daemonStatus', async () => {
     const cfg = d.config();
     const st = d.daemon.state;

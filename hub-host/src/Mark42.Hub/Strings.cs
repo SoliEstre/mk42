@@ -46,6 +46,8 @@ internal static class Strings
 
     // 진행 창(계약 C3) — 파일의 lang을 따라요
     public static string ProgressTitle(bool ko) => ko ? "Mk42 준비 중" : "Preparing Mk42";
+    /// <summary>에이전트 창 목록 판에 제목이 없을 때만 써요(보통은 데몬이 언어에 맞춘 제목을 보내요)</summary>
+    public static string ProgressWindowsTitle(bool ko) => ko ? "에이전트 창 여는 중" : "Opening agent windows";
     public static string ProgressHide(bool ko) => ko ? "숨기기" : "Hide";
     public static string ProgressClose(bool ko) => ko ? "닫기" : "Close";
 }

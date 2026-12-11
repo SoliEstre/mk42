@@ -466,3 +466,304 @@ test('installer: Mark42 vsix and the language pack jump the queue; the Codex dow
     cleanup();
   }
 });
+
+// ---- 재개 창 목록(beginBatch, 2026-12-11)
+
+const winRows = (doc: LaunchProgressDoc | undefined) => (doc?.steps ?? []).filter((s) => s.id.startsWith('window:'));
+
+test('batch: a single window with nothing to install writes no file and opens no window', async () => {
+  const { dir: home, cleanup } = tempDir();
+  try {
+    const spawned: string[] = [];
+    const p = progressIn(home, spawned);
+    const b = p.beginBatch([{ pinId: 'a', folderPath: 'C:\\w\\proj', agent: 'claude' }]);
+    b.launching('a');
+    b.launched('a', { status: 'focused' }); // 이미 열린 창 → 바로 끝
+    b.end();
+    await sleep(80);
+    assert.equal(existsSync(launchProgressPath(home)), false);
+    assert.deepEqual(spawned, []);
+    assert.equal(p.snapshot(), undefined, 'run finished');
+  } finally {
+    cleanup();
+  }
+});
+
+test('batch: three windows show at once — title, window rows (group windows), waiting stage, no open-window row', async () => {
+  const { dir: home, cleanup } = tempDir();
+  try {
+    const spawned: string[] = [];
+    const p = progressIn(home, spawned, { showDelayMs: 10_000 });
+    const t = p.begin(); // 같은 준비의 창 띄우기(설치 없음)
+    t.waitForWindow('C:\\w\\a.code-workspace');
+    p.beginBatch([
+      { pinId: 'a', folderPath: 'C:\\w\\proj', agent: 'claude', title: 'fix the build' },
+      { pinId: 'b', folderPath: 'C:\\w\\other', agent: 'codex' },
+      { pinId: 'c', folderPath: 'C:\\w\\third', agent: 'antigravity', title: 'x'.repeat(80) },
+    ]);
+    await waitFor(() => spawned.length === 1, 'progress window without the show delay');
+    const doc = readDoc(home)!;
+    assert.equal(doc.schema, 1);
+    assert.equal(doc.title, '에이전트 창 여는 중');
+    assert.equal(doc.done, false);
+    assert.ok(!doc.steps.some((s) => s.id === 'open-window'));
+    assert.deepEqual(
+      doc.steps.map((s) => [s.label.slice(0, 40), s.state, s.detail, s.group]),
+      [
+        ['proj · Claude Code — fix the build', 'pending', '대기 중', 'windows'],
+        ['other · Codex', 'pending', '대기 중', 'windows'],
+        [`third · Antigravity — ${'x'.repeat(18)}`, 'pending', '대기 중', 'windows'],
+      ],
+    );
+    assert.ok(doc.steps[2]!.label.endsWith('…'), 'long titles are clipped');
+    assert.match(doc.steps[0]!.id, /^window:\d+:a$/);
+    t.seal();
+  } finally {
+    cleanup();
+  }
+});
+
+test('batch: two single-window resumes queued in one run make it visible (run-wide count)', async () => {
+  const { dir: home, cleanup } = tempDir();
+  try {
+    const spawned: string[] = [];
+    const p = progressIn(home, spawned, { showDelayMs: 10_000 });
+    const b1 = p.beginBatch([{ pinId: 'a', folderPath: 'C:\\w\\a', agent: 'claude' }]);
+    b1.launching('a');
+    await sleep(30);
+    assert.deepEqual(spawned, [], 'one window: no list');
+    p.beginBatch([{ pinId: 'b', folderPath: 'C:\\w\\b', agent: 'claude' }]);
+    await waitFor(() => spawned.length === 1, 'list shown once the second resume joins');
+    assert.deepEqual(winRows(readDoc(home)).map((s) => s.detail), ['창 띄우는 중', '대기 중']);
+  } finally {
+    cleanup();
+  }
+});
+
+test('batch: stage walk to done; backwards stages and stages after the end are ignored; end() + all terminal finishes the run', async () => {
+  const { dir: home, cleanup } = tempDir();
+  try {
+    const spawned: string[] = [];
+    const p = progressIn(home, spawned);
+    const b = p.beginBatch([
+      { pinId: 'a', folderPath: 'C:\\w\\a', agent: 'claude' },
+      { pinId: 'b', folderPath: 'C:\\w\\b', agent: 'claude' },
+    ]);
+    const detail = () => winRows(p.snapshot('ko')).map((s) => `${s.state}:${s.detail}`);
+    b.launching('a');
+    b.launched('a', { status: 'launched', slotId: 's1', requestId: 'r1' });
+    assert.deepEqual(detail(), ['running:창 뜨는 중', 'pending:대기 중']);
+    p.windowHello({ slotId: 's1' });
+    assert.deepEqual(detail()[0], 'running:세션 여는 중');
+    p.windowStage('r1', 'panel');
+    p.windowStage('r1', 'settings', '/effort high');
+    assert.deepEqual(detail()[0], 'running:설정 적용 중 /effort high');
+    p.windowStage('r1', 'agent'); // 뒤로는 안 가요
+    assert.deepEqual(detail()[0], 'running:설정 적용 중 /effort high');
+    p.windowResult('r1', true, 'send; steps 2, sent 2; verified 2');
+    assert.deepEqual(detail()[0], 'done:준비됨');
+    p.windowStage('r1', 'prompt'); // 끝난 뒤에는 무시
+    assert.deepEqual(detail()[0], 'done:준비됨');
+    b.launching('b');
+    b.launched('b', { status: 'launched', slotId: 's2', requestId: 'r2' });
+    p.windowHello({ slotId: 's2' });
+    p.windowResult('r2', true, 'fill-only(not-requested); opened');
+    assert.equal(p.snapshot()?.done, false, 'end() not called yet');
+    b.end();
+    await waitFor(() => readDoc(home)?.done === true, 'done');
+    const doc = readDoc(home)!;
+    assert.equal(doc.error, null, 'plain opens are not «filled»');
+    assert.deepEqual(winRows(doc).map((s) => s.state), ['done', 'done']);
+  } finally {
+    cleanup();
+  }
+});
+
+test('batch: filled results (pending command, fill-only reasons, clipboard) keep the window with the filled line; failures with the log line', async () => {
+  const { dir: home, cleanup } = tempDir();
+  try {
+    const spawned: string[] = [];
+    const p = progressIn(home, spawned, { language: async () => 'en', logFile: 'C:\\H\\mk42d.log' });
+    const items = ['a', 'b', 'c', 'd', 'e', 'f', 'g'].map((id) => ({ pinId: id, folderPath: `C:\\w\\${id}`, agent: 'claude' as const }));
+    const b = p.beginBatch(items);
+    const results: [string, boolean, string][] = [
+      // 확장이 실제로 보내는 모양 — «적용 안 됨»을 남긴 결과(#pendingOutcome)는 ok:false + `pending …` 조각이에요
+      ['a', false, 'send; sent 1/2; foreground is another window (hwnd 7); pending /effort ultracode'],
+      ['b', true, 'fill-only(not-focused); steps 1, sent 0'],
+      ['c', true, 'prompt copied to clipboard'],
+      ['d', true, 'fill-only(not-requested); settings…; opened'],
+      ['e', false, 'send; steps 1, sent 0; window lost focus'],
+      // ok:false인데 pending 조각 없이 fill-only 메모만 있으면 그대로 실패예요
+      ['f', false, 'fill-only(not-focused); not opened'],
+      // Codex: 붙였지만 Enter를 못 보냈어요(ok:false, pending 조각)
+      ['g', false, 'send; settings 0/0; filled but not sent (user active); pending prompt'],
+    ];
+    results.forEach(([id], i) => {
+      b.launching(id);
+      b.launched(id, { status: 'launched', slotId: `s${i}`, requestId: `r-${id}` });
+      p.windowHello({ slotId: `s${i}` });
+    });
+    for (const [id, ok, detail] of results) p.windowResult(`r-${id}`, ok, detail);
+    b.end();
+    await waitFor(() => readDoc(home)?.done === true, 'done');
+    const doc = readDoc(home)!;
+    assert.deepEqual(
+      winRows(doc).map((s) => `${s.state}:${s.detail}`),
+      [
+        'done:Filled, not sent',
+        'done:Filled, not sent',
+        'done:Filled, not sent',
+        'done:Ready',
+        'failed:Failed · window lost focus',
+        'failed:Failed · not opened',
+        'done:Filled, not sent',
+      ],
+    );
+    assert.equal(
+      doc.error,
+      "2 window(s) need attention — log: C:\\H\\mk42d.log · 4 window(s) were only filled — apply from that window's status bar",
+    );
+  } finally {
+    cleanup();
+  }
+});
+
+test('batch: the Korean filled line', async () => {
+  const { dir: home, cleanup } = tempDir();
+  try {
+    const p = progressIn(home, []);
+    const b = p.beginBatch([
+      { pinId: 'a', folderPath: 'C:\\w\\a', agent: 'claude' },
+      { pinId: 'b', folderPath: 'C:\\w\\b', agent: 'claude' },
+    ]);
+    for (const [i, id] of ['a', 'b'].entries()) {
+      b.launching(id);
+      b.launched(id, { status: 'focused', slotId: `s${i}`, requestId: `r${i}` });
+    }
+    p.windowResult('r0', false, 'send; sent 0/1; foreground is another window (hwnd 7); pending /effort high');
+    p.windowResult('r1', true, 'send; steps 1, sent 1; verified 1');
+    b.end();
+    await waitFor(() => readDoc(home)?.done === true, 'done');
+    assert.equal(readDoc(home)!.error, '창 1개는 입력만 됐어요 — 그 창 아래 상태 표시줄에서 적용');
+  } finally {
+    cleanup();
+  }
+});
+
+test('batch: focused without a request is «already open»; focused with one goes to the session stage; pre-skips are listed with their reason', () => {
+  const { dir: home, cleanup } = tempDir();
+  try {
+    const p = progressIn(home, []);
+    const b = p.beginBatch([
+      { pinId: 'a', folderPath: 'C:\\w\\a', agent: 'claude' },
+      { pinId: 'b', folderPath: 'C:\\w\\b', agent: 'codex' },
+      { pinId: 'c', folderPath: 'C:\\w\\c', agent: 'claude', skip: { reason: 'open' } },
+      { pinId: 'd', folderPath: 'C:\\w\\d', agent: 'claude', skip: { reason: 'alive' } },
+      { pinId: 'e', folderPath: 'C:\\w\\e', agent: 'claude', skip: { reason: 'launch-failed', detail: 'boom' } },
+    ]);
+    b.launched('a', { status: 'focused', slotId: 's-a' });
+    b.launched('b', { status: 'focused', slotId: 's-b', requestId: 'r-b' });
+    b.end();
+    assert.deepEqual(
+      winRows(p.snapshot('ko')).map((s) => `${s.state}:${s.detail}`),
+      ['done:이미 열려 있어요', 'running:세션 여는 중', 'skipped:이미 열려 있어요', 'skipped:다른 곳에서 실행 중', 'failed:실패 · boom'],
+    );
+  } finally {
+    cleanup();
+  }
+});
+
+test('batch: hello and result that arrive before launched() are not lost', () => {
+  const { dir: home, cleanup } = tempDir();
+  try {
+    const p = progressIn(home, []);
+    const b = p.beginBatch([
+      { pinId: 'a', folderPath: 'C:\\w\\a', agent: 'claude' },
+      { pinId: 'b', folderPath: 'C:\\w\\b', agent: 'claude' },
+    ]);
+    b.launching('a');
+    p.windowHello({ slotId: 's-a' });
+    b.launched('a', { status: 'launched', slotId: 's-a', requestId: 'r-a' });
+    b.launching('b');
+    p.windowHello({ slotId: 's-b' });
+    p.windowStage('r-b', 'panel');
+    p.windowResult('r-b', true, 'send; steps 1, sent 1');
+    b.launched('b', { status: 'launched', slotId: 's-b', requestId: 'r-b' });
+    assert.deepEqual(winRows(p.snapshot('ko')).map((s) => s.detail), ['세션 여는 중', '준비됨']);
+    b.end();
+  } finally {
+    cleanup();
+  }
+});
+
+test('batch: no hello → failed «no response» and the error line; no result → «no report», a late result still lands', async () => {
+  const { dir: home, cleanup } = tempDir();
+  try {
+    const spawned: string[] = [];
+    const p = progressIn(home, spawned, { windowTimeoutMs: 30 });
+    const b = p.beginBatch(
+      [
+        { pinId: 'a', folderPath: 'C:\\w\\a', agent: 'claude' },
+        { pinId: 'b', folderPath: 'C:\\w\\b', agent: 'claude' },
+      ],
+      { resultTimeoutMs: 30 },
+    );
+    b.launching('a');
+    b.launched('a', { status: 'launched', slotId: 's-a', requestId: 'r-a' });
+    b.launching('b');
+    b.launched('b', { status: 'launched', slotId: 's-b', requestId: 'r-b' });
+    p.windowHello({ slotId: 's-b' });
+    await waitFor(() => winRows(p.snapshot('ko')).map((s) => s.detail).join() === '창이 응답하지 않아요,보고 없음', 'timers');
+    assert.deepEqual(winRows(p.snapshot('ko')).map((s) => s.state), ['failed', 'skipped']);
+    p.windowResult('r-b', true, 'send; steps 1, sent 1'); // 늦게 온 결과(Antigravity 확장 기다림 등)
+    assert.deepEqual(winRows(p.snapshot('ko')).map((s) => s.detail), ['창이 응답하지 않아요', '준비됨']);
+    b.end();
+    await waitFor(() => readDoc(home)?.done === true, 'done');
+    assert.match(readDoc(home)!.error ?? '', /^창 1개는 확인이 필요해요 — 로그: /);
+  } finally {
+    cleanup();
+  }
+});
+
+test('batch: end() while windows are still queued/launching (the resume threw) fails them and finishes the run', async () => {
+  const { dir: home, cleanup } = tempDir();
+  try {
+    const p = progressIn(home, [], { language: async () => 'en' });
+    const b = p.beginBatch([
+      { pinId: 'a', folderPath: 'C:\\w\\a', agent: 'claude' },
+      { pinId: 'b', folderPath: 'C:\\w\\b', agent: 'claude' },
+    ]);
+    b.launching('a');
+    b.end();
+    await waitFor(() => readDoc(home)?.done === true, 'done');
+    assert.deepEqual(
+      winRows(readDoc(home)).map((s) => `${s.state}:${s.detail}`),
+      ['failed:Failed · not launched', 'failed:Failed · not launched'],
+    );
+    assert.equal(p.snapshot(), undefined, 'the next launch starts a new run');
+  } finally {
+    cleanup();
+  }
+});
+
+test('batch: install rows come first; the window rows share the 12-row cap with a «+N more» row', () => {
+  const { dir: home, cleanup } = tempDir();
+  try {
+    const p = progressIn(home, [], { showDelayMs: 10_000 });
+    const t = p.begin();
+    t.start('mark42-extension');
+    const items = Array.from({ length: 14 }, (_, i) => ({ pinId: `p${i}`, folderPath: `C:\\w\\f${i}`, agent: 'claude' as const }));
+    const b = p.beginBatch(items);
+    const doc = p.snapshot('ko')!;
+    assert.equal(doc.steps.length, 12);
+    assert.equal(doc.steps[0]!.id, 'mark42-extension');
+    assert.equal(doc.steps[11]!.id, 'window:more');
+    assert.equal(doc.steps[11]!.label, '외 4개');
+    assert.equal(doc.steps[11]!.state, 'pending');
+    t.finish('mark42-extension', 'done');
+    t.seal();
+    b.end();
+  } finally {
+    cleanup();
+  }
+});

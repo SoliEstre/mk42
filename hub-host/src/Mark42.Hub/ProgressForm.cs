@@ -6,14 +6,19 @@ namespace Mark42.Hub;
 /// <summary>
 /// 진행 창(계약 C3, <c>mk42-hub.exe --progress &lt;launch-progress.json&gt;</c>): 첫 실행 때 확장 설치·창 띄우기를 기다리는 동안
 /// 무엇을 하는지 보여 주는 작은 창이에요. WebView2 없이 바로 떠요. 판단은 <see cref="ProgressTracker"/>, 여기는 그리기만.
-/// 처음 뜰 때 한 번만 앞으로 나오고(그 뒤로는 포커스를 가져가지 않아요), 늘 위(TopMost)도 아니에요. «숨기기»는 이 창만 닫아요
-/// (준비는 데몬이 계속해요).
+/// 절대 포커스를 가져가지 않아요(<see cref="ShowWithoutActivation"/>) — 이 창이 뜨는 동안 Mk42 창이 OS 키로 명령을 보내는데,
+/// 포커스를 뺏으면 그 키가 막혀요(«입력만 되고 안 보내짐»). 보통은 가운데에 뜨고 늘 위(TopMost)도 아니에요.
+/// 에이전트 창 목록 판(<see cref="ProgressSnapshot.IsWindowList"/>)이면 왼쪽 아래(에이전트 패널·입력칸은 오른쪽)에
+/// 늘 위로 떠 있다가 끝나면 늘 위를 풀고, 눌러도 활성화되지 않아요(WM_MOUSEACTIVATE → MA_NOACTIVATE).
+/// «숨기기»는 이 창만 닫아요(준비는 데몬이 계속해요).
 /// </summary>
 internal sealed class ProgressForm : Form
 {
     /// <summary>창 폭(96 DPI 기준 — AutoScaleMode.Dpi가 키워요)</summary>
     public const int LogicalWidth = 380;
     private const int PadX = 16;
+    /// <summary>창 목록 판을 작업 영역 왼쪽 아래 모서리에서 띄우는 거리(96 DPI 기준)</summary>
+    private const int EdgeMargin = 12;
 
     private readonly string _path;
     private readonly ProgressTracker _tracker;
@@ -24,9 +29,18 @@ internal sealed class ProgressForm : Form
     private readonly Label _error;
     private readonly ProgressBar _bar;
     private readonly Button _button;
+    private readonly ToolTip _tip = new() { ShowAlways = true }; // 활성화되지 않는 창이라 ShowAlways가 있어야 떠요
     private readonly Icon _icon;
     private int _frame;
     private ProgressPhase? _shownPhase;
+    /// <summary>지금 늘 위(TopMost)로 올려 둔 상태인지 — Form.TopMost 대신 직접 SetWindowPos(NOACTIVATE)로 바꿔요</summary>
+    private bool _pinned;
+    /// <summary>사용자가 창을 끌어 옮겼으면 더는 왼쪽 아래로 되돌리지 않아요</summary>
+    private bool _userMoved;
+    /// <summary>이동 루프(제목 표시줄 끌기) 안인지 — 그동안은 위치를 건드리지 않아요(WM_TIMER가 루프 안에서도 돌아요)</summary>
+    private bool _moving;
+    /// <summary>이동 루프가 시작될 때의 위치 — 제목만 눌렀다 뗀 것(위치 그대로)은 옮긴 것으로 치지 않아요</summary>
+    private Point _moveStart;
 
     public ProgressForm(string path, ProgressTracker tracker)
     {
@@ -135,7 +149,7 @@ internal sealed class ProgressForm : Form
             AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, FlowDirection = FlowDirection.RightToLeft,
             WrapContents = false, Dock = DockStyle.Fill, Margin = new Padding(0, 12, 0, 0),
         };
-        _button = new Button { AutoSize = true, MinimumSize = new Size(88, 28), Margin = Padding.Empty, UseMnemonic = false };
+        _button = new NoFocusButton { AutoSize = true, MinimumSize = new Size(88, 28), Margin = Padding.Empty, UseMnemonic = false };
         if (_p.Dark)
         {
             _button.FlatStyle = FlatStyle.Flat;
@@ -143,7 +157,8 @@ internal sealed class ProgressForm : Form
             _button.ForeColor = _p.Fore;
             _button.FlatAppearance.BorderColor = _p.ButtonBorder;
         }
-        else _button.FlatStyle = FlatStyle.System;
+        // System(기본 BUTTON 컨트롤)은 눌릴 때 스스로 SetFocus해서 창을 활성화해요 — WinForms가 그리는 Standard로 둬요
+        else _button.FlatStyle = FlatStyle.Standard;
         _button.Click += (_, _) => Close();
         buttons.Controls.Add(_button);
         root.Controls.Add(buttons);
@@ -156,14 +171,49 @@ internal sealed class ProgressForm : Form
         _timer.Tick += (_, _) => OnTick();
     }
 
+    /// <summary>뜰 때도 활성화하지 않아요(SW_SHOWNOACTIVATE) — 첫 실행 창도 키를 보내니 늘 그래요</summary>
+    protected override bool ShowWithoutActivation => true;
+
     protected override void OnLoad(EventArgs e)
     {
         base.OnLoad(e);
-        Render();
+        Render(); // 창 목록 판이면 여기서 늘 위·왼쪽 아래로 놓여요
         PerformLayout();
-        var wa = Screen.PrimaryScreen!.WorkingArea;
-        Location = new Point(wa.X + Math.Max(0, (wa.Width - Width) / 2), wa.Y + Math.Max(0, (wa.Height - Height) / 2));
+        if (_tracker.Current?.IsWindowList != true)
+        {
+            var wa = Screen.PrimaryScreen!.WorkingArea;
+            Location = new Point(wa.X + Math.Max(0, (wa.Width - Width) / 2), wa.Y + Math.Max(0, (wa.Height - Height) / 2));
+        }
         _timer.Start();
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        // 창 목록 판: 눌러도(«숨기기» 포함) 활성화하지 않아요 — 키를 보내는 Mk42 창의 포커스를 지켜요.
+        // WS_EX_NOACTIVATE는 최소화한 창을 작업 표시줄에서 되살리지 못하게 해서 쓰지 않아요.
+        if (m.Msg == WM_MOUSEACTIVATE && _tracker.Current?.IsWindowList == true)
+        {
+            m.Result = MA_NOACTIVATE;
+            return;
+        }
+        if (m.Msg == WM_ENTERSIZEMOVE)
+        {
+            _moving = true;
+            _moveStart = Location;
+        }
+        else if (m.Msg == WM_EXITSIZEMOVE)
+        {
+            _moving = false;
+            if (Location != _moveStart) _userMoved = true;
+        }
+        base.WndProc(ref m);
+    }
+
+    /// <summary>최소화했다 되살리면 왼쪽 아래로 다시 붙여요(사용자가 옮기기 전까지)</summary>
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        if (IsHandleCreated && WindowState == FormWindowState.Normal && !_userMoved && _tracker.Current?.IsWindowList == true) PlaceBottomLeft();
     }
 
     /// <summary>제목 표시줄: 다른 Mk42 창과 같은 빨간 판 + 금색 글자(HubForm). 어두운 테마면 테두리 등도 어둡게.</summary>
@@ -198,7 +248,8 @@ internal sealed class ProgressForm : Form
         var s = _tracker.Current;
         var phase = _tracker.Phase;
         bool ko = Strings.IsKoreanLang(s?.Lang);
-        var title = s?.Title ?? Strings.ProgressTitle(ko);
+        bool windows = s?.IsWindowList == true;
+        var title = s?.Title ?? (windows ? Strings.ProgressWindowsTitle(ko) : Strings.ProgressTitle(ko));
         SetText(this, title);
         SetText(_title, title);
         var steps = s?.Steps ?? [];
@@ -215,6 +266,9 @@ internal sealed class ProgressForm : Form
                 text.ForeColor = step.State is ProgressStepState.Pending or ProgressStepState.Skipped ? _p.Dim : _p.Fore;
                 SetText(detail, step.Detail ?? "");
             }
+            var tip = show ? ProgressSnapshot.Tip(steps[i]) : null;
+            SetTip(text, tip);
+            SetTip(detail, tip);
             glyph.Visible = show;
             text.Visible = show;
             detail.Visible = show && i < steps.Count && steps[i].Detail is not null;
@@ -230,10 +284,51 @@ internal sealed class ProgressForm : Form
                 _bar.Style = ProgressBarStyle.Continuous;
                 _bar.Value = _bar.Maximum;
             }
+            else if (windows)
+            {
+                // 창 목록: 끝난 줄 / 전체 줄로 채워요
+                var (terminal, total) = s!.Completion;
+                int max = Math.Max(1, total);
+                if (_bar.Style != ProgressBarStyle.Continuous) _bar.Style = ProgressBarStyle.Continuous;
+                if (_bar.Value > max) _bar.Value = max;
+                _bar.Maximum = max;
+                _bar.Value = Math.Clamp(terminal, 0, max);
+            }
             else if (_bar.Style != ProgressBarStyle.Marquee) _bar.Style = ProgressBarStyle.Marquee;
         }
         SetText(_button, phase == ProgressPhase.Failed ? Strings.ProgressClose(ko) : Strings.ProgressHide(ko));
         _shownPhase = phase;
+        // 창 목록이면 늘 위(끝나거나 실패하면 풀어요) + 왼쪽 아래. 줄이 늘어 창이 커져도 아래 모서리를 지켜요(사용자가 옮기기 전까지).
+        SetPinned(windows && phase is not (ProgressPhase.Finished or ProgressPhase.Failed or ProgressPhase.Gone));
+        if (windows && !_userMoved) PlaceBottomLeft();
+    }
+
+    /// <summary>기본 화면 작업 영역의 왼쪽 아래(레이아웃 뒤의 실제 크기·DPI로 재요)</summary>
+    private void PlaceBottomLeft()
+    {
+        // 끄는 중이거나 최소화(-32000 위치·캡션 높이)면 건드리지 않아요 — 되살릴 때 OnResize가 다시 붙여요
+        if (!IsHandleCreated || _moving || WindowState != FormWindowState.Normal) return;
+        PerformLayout();
+        var wa = Screen.PrimaryScreen!.WorkingArea;
+        int margin = LogicalToDeviceUnits(EdgeMargin);
+        var at = new Point(wa.X + margin, Math.Max(wa.Y, wa.Bottom - Height - margin));
+        if (Location != at) Location = at; // SetBoundsCore는 SWP_NOACTIVATE로 옮겨요
+    }
+
+    /// <summary>
+    /// 늘 위 켜기·끄기. Form.TopMost는 쓰지 않아요 — 그 setter는 SWP_NOACTIVATE 없이 SetWindowPos하고, 보일 때 TopMost면
+    /// 컨트롤에 포커스를 줘서 창이 활성화될 수 있어요.
+    /// </summary>
+    private void SetPinned(bool pin)
+    {
+        if (pin == _pinned || !IsHandleCreated) return;
+        if (SetWindowPos(Handle, pin ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER)) _pinned = pin;
+    }
+
+    private void SetTip(Control c, string? tip)
+    {
+        if (_tip.GetToolTip(c) != (tip ?? "")) _tip.SetToolTip(c, tip);
     }
 
     /// <summary>진행 중 줄의 머리 표시만 돌려요</summary>
@@ -263,6 +358,7 @@ internal sealed class ProgressForm : Form
         if (disposing)
         {
             _timer.Dispose();
+            _tip.Dispose();
             _icon.Dispose();
         }
         base.Dispose(disposing);
@@ -295,6 +391,20 @@ internal sealed class ProgressForm : Form
         }
     }
 
+    /// <summary>눌러도 포커스를 받지 않는 단추(포커스를 받으면 창이 활성화돼요). Esc는 CancelButton으로 그대로 돼요.</summary>
+    private sealed class NoFocusButton : Button
+    {
+        public NoFocusButton() => SetStyle(ControlStyles.Selectable, false);
+    }
+
     private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20, DWMWA_BORDER_COLOR = 34, DWMWA_CAPTION_COLOR = 35, DWMWA_TEXT_COLOR = 36;
     [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(nint hwnd, int attr, ref int value, int size);
+
+    private const int WM_MOUSEACTIVATE = 0x0021, WM_ENTERSIZEMOVE = 0x0231, WM_EXITSIZEMOVE = 0x0232;
+    private static readonly nint MA_NOACTIVATE = 3;
+    private static readonly nint HWND_TOPMOST = -1, HWND_NOTOPMOST = -2;
+    private const uint SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_NOACTIVATE = 0x0010, SWP_NOOWNERZORDER = 0x0200;
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetWindowPos(nint hwnd, nint insertAfter, int x, int y, int cx, int cy, uint flags);
 }

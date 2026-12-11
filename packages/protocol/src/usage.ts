@@ -42,9 +42,10 @@ export interface UsageResetCredits {
 
 /**
  * 잔여량의 출처: claudeCache = Claude Code가 ~/.claude.json에 남긴 마지막 사용량 조회 결과, codexRollout = Codex 기록 파일의 마지막 한도 스냅숏,
- * codexAccount = codex app-server account/rateLimits/read(Codex 자체 로그인으로 서버 조회), agyUsage = `agy usage --json`(agy 자체 로그인으로 서버 조회)
+ * codexAccount = codex app-server account/rateLimits/read(Codex 자체 로그인으로 서버 조회), agyUsage = `agy usage --json`(agy 자체 로그인으로 서버 조회),
+ * claudeAccount = Claude Code CLI의 get_usage 제어 요청(Claude Code 자체 로그인으로 서버 조회 — 턴 없음, 토큰을 읽지 않아요)
  */
-export type QuotaSource = 'claudeCache' | 'codexRollout' | 'codexAccount' | 'agyUsage';
+export type QuotaSource = 'claudeCache' | 'codexRollout' | 'codexAccount' | 'agyUsage' | 'claudeAccount';
 
 export interface AgentQuota {
   agent: AgentKind;
@@ -176,9 +177,12 @@ export interface UsageSummary {
 }
 
 export interface UsageRefreshParams {
-  /** 없으면 서버 조회가 되는 에이전트 모두(Codex·Antigravity). Claude는 조회 경로가 없어 마지막 값만 다시 읽어요 */
+  /** 없으면 서버 조회가 되는 에이전트 모두(Claude CLI get_usage·Codex app-server·agy). 각 에이전트 자체 로그인으로 물어요 */
   agent?: AgentKind;
-  /** true면 짧은 최소 간격(30초)만 지켜요 — false면 10분(지난 성공 기준). 통합 창이 탭을 열 때 false, 단추는 true */
+  /**
+   * true면 짧은 최소 간격(30초)만 지켜요 — false면 에이전트별 간격(지난 성공 기준: Claude 5분, 나머지 10분).
+   * 통합 창이 탭을 열 때·탭이 보이는 동안 5분마다 false, 단추는 true
+   */
   force?: boolean;
 }
 

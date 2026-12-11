@@ -75,6 +75,50 @@ public sealed class ProgressSnapshotTests
         Assert.Equal("line1 line2", s.Error);
     }
 
+    internal const string WindowsSample = """
+        { "schema": 1, "id": "L7", "updatedAt": "2026-12-11T01:00:00.000Z", "lang": "ko", "title": "에이전트 창 여는 중",
+          "steps": [
+            { "id": "mark42-extension", "label": "Mark42 확장 설치", "state": "done" },
+            { "id": "window:1:p1", "label": "proj · Claude Code — 세션 제목", "state": "done", "detail": "준비됨", "group": "windows" },
+            { "id": "window:1:p2", "label": "web · Codex", "state": "running", "detail": "설정 적용 중 /effort high", "group": "windows" },
+            { "id": "window:1:p3", "label": "api · Claude Code", "state": "pending", "detail": "대기 중", "group": { "x": 1 } },
+            { "id": "window:more", "label": "외 2개", "state": "skipped", "group": 7 }
+          ],
+          "done": false, "error": null }
+        """;
+
+    [Fact]
+    public void Parses_agent_window_rows_and_the_unknown_group_field()
+    {
+        var s = ProgressSnapshot.Parse(WindowsSample)!;
+        Assert.True(s.IsWindowList);
+        Assert.Equal(5, s.Steps.Count);
+        Assert.Equal(new ProgressStep("window:1:p1", "proj · Claude Code — 세션 제목", ProgressStepState.Done, "준비됨", "windows"), s.Steps[1]);
+        Assert.Equal("windows", s.Steps[2].Group);
+        Assert.Null(s.Steps[3].Group);   // not a string: ignored
+        Assert.Null(s.Steps[4].Group);
+        Assert.Null(s.Steps[0].Group);
+        Assert.Equal((3, 5), s.Completion);  // done, done, skipped are terminal; running and pending are not
+    }
+
+    [Fact]
+    public void Is_a_window_list_only_with_window_rows()
+    {
+        Assert.False(ProgressSnapshot.Parse(ProgressSnapshotTests.Sample)!.IsWindowList);
+        Assert.False(ProgressSnapshot.Parse("""{ "schema": 1, "steps": [] }""")!.IsWindowList);
+        // the group field alone or an id that only looks similar does not count
+        Assert.False(ProgressSnapshot.Parse("""{ "steps": [ { "id": "windows", "group": "windows" }, { "id": "open-window" } ] }""")!.IsWindowList);
+        Assert.True(ProgressSnapshot.Parse("""{ "steps": [ { "id": "open-window" }, { "id": "window:more", "label": "+3 more" } ] }""")!.IsWindowList);
+    }
+
+    [Fact]
+    public void Tooltips_carry_the_full_label_and_detail()
+    {
+        Assert.Equal("proj · Claude Code — 세션 제목 — 준비됨",
+            ProgressSnapshot.Tip(new ProgressStep("window:1:p1", "proj · Claude Code — 세션 제목", ProgressStepState.Done, "준비됨")));
+        Assert.Equal("web · Codex", ProgressSnapshot.Tip(new ProgressStep("window:1:p2", "web · Codex", ProgressStepState.Pending, null)));
+    }
+
     [Fact]
     public void Glyphs_per_state_and_spinner()
     {
@@ -123,6 +167,32 @@ public sealed class ProgressTrackerTests
         Assert.Equal(new ProgressTick(ProgressPhase.Finished, true, false), done);
         Assert.False(t.Step(Text(Json(done: true, state: "done")), T0.AddSeconds(1.5)).Close);
         Assert.True(t.Step(Text(Json(done: true, state: "done")), T0.AddMilliseconds(1800)).Close);
+    }
+
+    private static string WindowsJson(bool done = false, string? error = null, string state = "running") =>
+        $$"""{"schema":1,"id":"L1","updatedAt":"{{T0:O}}","steps":[{"id":"window:1:p1","label":"proj · Claude Code","state":"{{state}}","group":"windows"},{"id":"window:1:p2","label":"web · Codex","state":"done","group":"windows"}],"done":{{(done ? "true" : "false")}},"error":{{(error is null ? "null" : $"\"{error}\"")}}}""";
+
+    [Fact]
+    public void A_finished_window_list_stays_long_enough_to_read()
+    {
+        var t = new ProgressTracker(T0);
+        t.Step(Text(WindowsJson()), T0);
+        Assert.True(t.Current!.IsWindowList);
+        Assert.Equal(new ProgressTick(ProgressPhase.Finished, true, false), t.Step(Text(WindowsJson(done: true, state: "done")), T0.AddSeconds(1)));
+        Assert.False(t.Step(Text(WindowsJson(done: true, state: "done")), T0.AddMilliseconds(1800)).Close);  // 800 ms would have closed it
+        Assert.False(t.Step(Text(WindowsJson(done: true, state: "done")), T0.AddMilliseconds(2750)).Close);
+        Assert.True(t.Step(Text(WindowsJson(done: true, state: "done")), T0.AddSeconds(3)).Close);           // 2 s after done
+    }
+
+    [Fact]
+    public void A_window_list_with_an_error_stays_until_the_failed_auto_close()
+    {
+        var t = new ProgressTracker(T0);
+        var e = t.Step(Text(WindowsJson(done: true, error: "창 1개는 확인이 필요해요", state: "failed")), T0);
+        Assert.Equal(new ProgressTick(ProgressPhase.Failed, true, false), e);
+        Assert.False(t.Step(Text(WindowsJson(done: true, error: "창 1개는 확인이 필요해요", state: "failed")), T0.AddSeconds(3)).Close);
+        Assert.False(t.Step(Text(WindowsJson(done: true, error: "창 1개는 확인이 필요해요", state: "failed")), T0.AddSeconds(29)).Close);
+        Assert.True(t.Step(Text(WindowsJson(done: true, error: "창 1개는 확인이 필요해요", state: "failed")), T0.AddSeconds(30)).Close);
     }
 
     [Fact]
@@ -292,5 +362,6 @@ public sealed class StringsTests
         Assert.False(WithUiCulture("en-US", () => Strings.IsKoreanLang("")));
         Assert.Equal(("숨기기", "닫기", "Mk42 준비 중"), (Strings.ProgressHide(true), Strings.ProgressClose(true), Strings.ProgressTitle(true)));
         Assert.Equal(("Hide", "Close", "Preparing Mk42"), (Strings.ProgressHide(false), Strings.ProgressClose(false), Strings.ProgressTitle(false)));
+        Assert.Equal(("에이전트 창 여는 중", "Opening agent windows"), (Strings.ProgressWindowsTitle(true), Strings.ProgressWindowsTitle(false)));
     }
 }

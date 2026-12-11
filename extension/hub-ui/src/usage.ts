@@ -653,12 +653,34 @@ const SOURCE_TEXT: Record<QuotaSource, MessageKey> = {
   codexRollout: 'usage.source.codexRollout',
   codexAccount: 'usage.source.server',
   agyUsage: 'usage.source.server',
+  claudeAccount: 'usage.source.server',
 };
 
 /** 출처·확인 시각: «Claude Code가 확인한 값 · 3시간 전», «Codex 기록 · 12분 전», «서버 확인 · 1분 전» */
 export function sourceText(q: Pick<AgentQuota, 'source' | 'observedAt'>, now: number = Date.now()): string {
   const when = formatRelativeTime(q.observedAt, now) || t('usage.source.unknownTime');
   return t(SOURCE_TEXT[q.source] ?? 'usage.source.server', when);
+}
+
+/** 확인한 지 이보다 오래된 한도 값은 오래됨 — 데몬 QUOTA_STALE_MS와 같아요 */
+const QUOTA_STALE_MS = 6 * 3_600_000;
+
+/**
+ * «오래됨» 배지 풀이 — 왜 오래됐는지(창 리셋 지남·6시간 넘음, 둘 다 아니면 일반 풀이) + 마지막 새로고침 실패 한 줄.
+ * 데몬과 시계가 조금 달라도 늘 풀이 한 줄은 있어요.
+ */
+export function staleReasonText(q: Pick<AgentQuota, 'observedAt' | 'windows' | 'error'>, now: number = Date.now()): string {
+  const parts: string[] = [];
+  const reset = q.windows.some((w) => {
+    const r = w.resetsAt ? Date.parse(w.resetsAt) : Number.NaN;
+    return !Number.isNaN(r) && r <= now;
+  });
+  const at = q.observedAt ? Date.parse(q.observedAt) : Number.NaN;
+  if (reset) parts.push(t('usage.staleTitle.reset'));
+  else if (Number.isNaN(at) || now - at > QUOTA_STALE_MS) parts.push(t('usage.staleTitle.old', formatRelativeTime(q.observedAt, now) || t('usage.source.unknownTime')));
+  else parts.push(t('usage.staleTitle'));
+  if (q.error) parts.push(t('usage.quotaError', q.error));
+  return parts.join('\n');
 }
 
 /** 리셋권: «리셋권 2개 · 가장 빠른 만료 12/10» / «리셋권 0개» / «리셋권 확인 안 됨» */
@@ -846,10 +868,9 @@ export function usageShownLabel(f: UsageShownFor): string {
 }
 
 /**
- * 한도 새로고침 단추 — Claude 필터면 꺼요(Claude는 서버에 물을 길이 없어 Claude Code가 남긴 값만 있어요. 눌러도 «확인했다»고 할 수 없어요).
+ * 한도 새로고침 단추 — 어느 필터든 켜요(Claude도 Claude Code CLI 자체 로그인으로 물어요). 연결이 끊겼거나 묻는 중이면 꺼요.
  */
-export function refreshButtonView(agent: UsageAgentFilter, connected: boolean, refreshing: boolean): { disabled: boolean; title: MessageKey } {
-  if (agent === 'claude') return { disabled: true, title: 'usage.refreshQuotaClaudeTitle' };
+export function refreshButtonView(_agent: UsageAgentFilter, connected: boolean, refreshing: boolean): { disabled: boolean; title: MessageKey } {
   return { disabled: !connected || refreshing, title: 'usage.refreshQuotaTitle' };
 }
 

@@ -30,6 +30,7 @@ import {
   sortWindows,
   sourceText,
   stackTooltip,
+  staleReasonText,
   USAGE_AGENT_FILTERS,
   USAGE_METRICS,
   USAGE_PERIODS,
@@ -320,7 +321,7 @@ export class UsageView {
       { cls: 'usage-card-head' },
       el('span', { cls: ['agent-chip', agent], text: AGENT_LABEL[agent] }),
       q?.plan ? el('span', { cls: 'chip', attrs: { title: t('usage.plan') }, text: q.plan }) : null,
-      q?.stale ? el('span', { cls: 'badge usage-stale', attrs: { title: t('usage.staleTitle') }, text: t('usage.stale') }) : null,
+      q?.stale ? el('span', { cls: 'badge usage-stale', attrs: { title: staleReasonText(q, now) }, text: t('usage.stale') }) : null,
       q ? el('span', { cls: 'muted small usage-source', attrs: { title: q.observedAt ?? '' }, text: sourceText(q, now) }) : null,
     );
     const body: (HTMLElement | null)[] = [];
@@ -590,7 +591,8 @@ export class UsageView {
         'div',
         { cls: 'cell' },
         r.agent ? el('span', { cls: ['agent-dot', r.agent], attrs: { title: AGENT_LABEL[r.agent], role: 'img', 'aria-label': AGENT_LABEL[r.agent] } }) : null,
-        el('span', { cls: 'usage-name', attrs: { title: r.title ?? r.name }, text: r.name }),
+        // 프로젝트(폴더)·세션 이름만 고를 수 있어요
+        el('span', { cls: ['usage-name', (table === 'projects' || table === 'sessions') && 'selectable'], attrs: { title: r.title ?? r.name }, text: r.name }),
         r.subProcessed ? el('span', { cls: 'chip sub', attrs: { title: t('usage.subTitle') }, text: t('usage.sub', formatCount(r.subProcessed)) }) : null,
         table === 'workflows' && workflowDetail(r) ? el('span', { cls: 'muted small usage-wf', text: workflowDetail(r) }) : null,
       ),

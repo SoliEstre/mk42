@@ -1,10 +1,23 @@
 // Claude 사용량 스캐너·잔여량 리더(D57) — 임시 폴더에 ~/.claude/projects·.claude.json 픽스처를 만들어요(실제 홈은 건드리지 않아요).
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdirSync, statSync, truncateSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, truncateSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { normalizePath } from '@mark42/protocol/paths';
-import { CLAUDE_USAGE_TUNING, claudeIdHash, claudeLimitKind, createClaudeQuotaReader, createClaudeUsageScanner, extractClaudeQuota } from '../../src/usage/claudeUsage.ts';
+import {
+  CLAUDE_USAGE_ARGS,
+  CLAUDE_USAGE_SUBTYPES,
+  CLAUDE_USAGE_TUNING,
+  claudeIdHash,
+  claudeLimitKind,
+  createClaudeQuotaReader,
+  createClaudeUsageScanner,
+  extractClaudeAccount,
+  extractClaudeQuota,
+  findClaudeBinary,
+  parseClaudeUsageResponse,
+} from '../../src/usage/claudeUsage.ts';
+import { errorLine } from '../../src/usage/service.ts';
 import { UsageStore } from '../../src/usage/store.ts';
 import type { UsageScanContext } from '../../src/usage/types.ts';
 import { tempDir } from '../helpers.ts';
@@ -624,7 +637,7 @@ describe('Claude 잔여량 리더', () => {
     const file = join(tmp.dir, '.claude.json');
     writeFileSync(file, JSON.stringify(fixture()));
     const reader = createClaudeQuotaReader({ claudeJson: file, now: () => NOW });
-    assert.equal(reader.refresh, undefined); // Claude는 서버 조회(리셋권 쓰기 포함) 경로가 없어요
+    assert.equal(typeof reader.refresh, 'function'); // 서버 조회는 CLI get_usage로만(아래 시험) — passive는 파일만 읽어요
     const q = (await reader.passive())!;
     const json = JSON.stringify(q);
     for (const secret of [FAKE_EMAIL, FAKE_NAME, FAKE_UUID, ORG_UUID, 'deadbeef', 'secret', 'Organization']) assert.ok(!json.includes(secret), secret);
@@ -717,5 +730,321 @@ describe('Claude 잔여량 리더', () => {
       ],
     );
     assert.equal(q.plan, undefined);
+  });
+});
+
+describe('Claude 잔여량 서버 조회(CLI get_usage)', () => {
+  let tmp: ReturnType<typeof tempDir>;
+  beforeEach(() => {
+    tmp = tempDir('m42-claude-refresh-');
+  });
+  afterEach(() => tmp.cleanup());
+
+  const NOW = Date.parse('2026-12-04T13:00:00.000Z');
+
+  /** get_usage 답(Claude Code 2.1.345 실측 모양, 값은 가짜) */
+  function usageResponse(over: Record<string, unknown> = {}, rl: Record<string, unknown> = {}) {
+    return {
+      session: { total_cost_usd: 0, total_api_duration_ms: 0, total_duration_ms: 440, model_usage: {} },
+      subscription_type: 'max',
+      rate_limits_available: true,
+      rate_limits: {
+        five_hour: { utilization: 12, utilization_precise: 11.5, resets_at: '2026-12-04T17:20:00.902813+00:00', limit_dollars: null },
+        seven_day: { utilization: 74, utilization_precise: 73.7, resets_at: '2026-12-07T11:00:00.902813+00:00', locked_reason: null },
+        seven_day_opus: null,
+        extra_usage: { is_enabled: false, monthly_limit: 0, used_credits: 0, utilization: null, disabled_reason: 'org_level_disabled_until' },
+        limits: [
+          { kind: 'weekly_all', group: 'weekly', percent: 74, percent_precise: 73.7, resets_at: '2026-12-07T11:00:00.902813+00:00', scope: null, is_active: true },
+          { kind: 'weekly_scoped', group: 'weekly', percent: 0, percent_precise: 0, resets_at: '2026-12-07T11:00:00+00:00', scope: { model: { id: null, display_name: 'Fable' }, surface: null } },
+        ],
+        model_scoped: [{ display_name: 'Fable', utilization: 0, utilization_precise: 0, resets_at: '2026-12-07T11:00:00+00:00' }],
+        ...rl,
+      },
+      behaviors: null,
+      ...over,
+    };
+  }
+
+  /** 가짜 CLI — 인자·cwd·stdin 줄을 남기고 mode대로 답해요 */
+  function fakeCli(name: string, mode: 'ok' | 'error' | 'slow' | 'exit', res: unknown = usageResponse()): { bin: string; seen: () => { args: string[]; cwd: string; pid: number; autoupdater?: string }; lines: () => Record<string, unknown>[] } {
+    const bin = join(tmp.dir, `${name}.mjs`);
+    const argsFile = join(tmp.dir, `${name}.args.json`);
+    const linesFile = join(tmp.dir, `${name}.lines.ndjson`);
+    writeFileSync(
+      bin,
+      `import { appendFileSync, writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+const MODE = ${JSON.stringify(mode)};
+const RES = ${JSON.stringify(res)};
+writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(), pid: process.pid, autoupdater: process.env.DISABLE_AUTOUPDATER }));
+const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+const rl = createInterface({ input: process.stdin });
+rl.on('line', (l) => {
+  appendFileSync(${JSON.stringify(linesFile)}, l + '\\n');
+  if (MODE === 'exit') process.exit(2);
+  if (MODE === 'slow') return;
+  const m = JSON.parse(l);
+  if (m.type !== 'control_request') return;
+  if (m.request.subtype === 'initialize') {
+    out({ type: 'system', subtype: 'noise', text: 'x'.repeat(5000) });
+    out({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response: { commands: 'y'.repeat(5000), account: { email: 'someone@example.invalid' } } } });
+  }
+  if (m.request.subtype === 'get_usage') {
+    if (MODE === 'error') out({ type: 'control_response', response: { subtype: 'error', request_id: m.request_id, error: 'usage fetch failed for someone@example.invalid at C:\\\\Users\\\\someone\\\\x' } });
+    else out({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response: RES } });
+  }
+});
+rl.on('close', () => process.exit(0));
+`,
+    );
+    return {
+      bin,
+      seen: () => JSON.parse(readFileSync(argsFile, 'utf8')),
+      lines: () =>
+        existsSync(linesFile)
+          ? readFileSync(linesFile, 'utf8')
+              .split('\n')
+              .filter((l) => l.trim())
+              .map((l) => JSON.parse(l))
+          : [],
+    };
+  }
+
+  function reader(bin: string | undefined, over: Record<string, unknown> = {}) {
+    return createClaudeQuotaReader({
+      claudeJson: join(tmp.dir, 'none.json'),
+      extensionsDirs: [],
+      ...(bin ? { claudeBin: bin } : {}),
+      claudeCwd: join(tmp.dir, 'claude-cwd'),
+      env: { USERPROFILE: tmp.dir, HOME: tmp.dir },
+      now: () => NOW,
+      ...over,
+    });
+  }
+
+  it('get_usage 답을 claudeAccount 값으로 바꿔요(5시간·주간·모델별, 중복 없음)', async () => {
+    const f = fakeCli('ok', 'ok');
+    const q = await reader(f.bin).refresh!();
+    assert.equal(q.agent, 'claude');
+    assert.equal(q.source, 'claudeAccount');
+    assert.equal(q.observedAt, new Date(NOW).toISOString());
+    assert.equal(q.stale, false);
+    assert.deepEqual(q.windows, [
+      { kind: 'fiveHour', usedPercent: 11.5, windowMinutes: 300, resetsAt: '2026-12-04T17:20:00.902Z' },
+      { kind: 'weekly', usedPercent: 73.7, windowMinutes: 10080, resetsAt: '2026-12-07T11:00:00.902Z' },
+      { kind: 'weeklyScoped', usedPercent: 0, windowMinutes: 10080, scope: 'Fable', resetsAt: '2026-12-07T11:00:00.000Z' },
+    ]);
+    assert.deepEqual(q.extra, { kind: 'extraUsage', enabled: false });
+    assert.equal(q.plan, 'max'); // passive가 없을 때만 subscription_type
+    assert.ok(!JSON.stringify(q).includes('example.invalid'));
+  });
+
+  it('정해진 인자·빈 cwd로 띄우고 stdin에는 initialize·get_usage 제어 요청만 써요', async () => {
+    const f = fakeCli('args', 'ok');
+    await reader(f.bin).refresh!();
+    const seen = f.seen();
+    assert.deepEqual(seen.args, [...CLAUDE_USAGE_ARGS]);
+    assert.equal(Object.isFrozen(CLAUDE_USAGE_ARGS), true);
+    for (const a of ['-p', '--no-session-persistence', '--strict-mcp-config']) assert.ok(seen.args.includes(a), a);
+    assert.equal(seen.args[seen.args.indexOf('--input-format') + 1], 'stream-json');
+    assert.equal(seen.args[seen.args.indexOf('--setting-sources') + 1], 'project');
+    assert.equal(normalizePath(seen.cwd), normalizePath(join(tmp.dir, 'claude-cwd')));
+    assert.equal(seen.autoupdater, '1');
+    const lines = f.lines();
+    assert.deepEqual(
+      lines.map((l) => (l.request as { subtype: string }).subtype),
+      ['initialize', 'get_usage'],
+    );
+    for (const l of lines) {
+      assert.equal(l.type, 'control_request');
+      assert.ok(CLAUDE_USAGE_SUBTYPES.has((l.request as { subtype: string }).subtype));
+    }
+    const raw = JSON.stringify(lines);
+    assert.ok(!raw.includes('"type":"user"'));
+    assert.ok(!raw.includes('reset_rate_limits'));
+    assert.equal(CLAUDE_USAGE_SUBTYPES.has('reset_rate_limits'), false);
+    assert.deepEqual([...CLAUDE_USAGE_SUBTYPES].sort(), ['get_usage', 'initialize']);
+  });
+
+  it('긴 줄(initialize 답 등)은 건너뛰고 get_usage 답만 읽어요', async () => {
+    const keep = CLAUDE_USAGE_TUNING.maxStdoutBytes;
+    CLAUDE_USAGE_TUNING.maxStdoutBytes = 2000;
+    try {
+      const f = fakeCli('long', 'ok');
+      const q = await reader(f.bin).refresh!();
+      assert.equal(q.windows.length, 3);
+    } finally {
+      CLAUDE_USAGE_TUNING.maxStdoutBytes = keep;
+    }
+  });
+
+  it('get_usage 오류 답은 한 줄 오류로 실패하고, 서비스의 errorLine이 이메일·경로를 지워요', async () => {
+    const f = fakeCli('err', 'error');
+    await assert.rejects(reader(f.bin).refresh!(), (e: Error) => {
+      assert.match(e.message, /claude get_usage failed/);
+      const line = errorLine(e);
+      assert.ok(!line.includes('someone@example.invalid'), line);
+      assert.ok(!line.includes('Users'), line);
+      return true;
+    });
+  });
+
+  it('이 로그인으로는 한도를 알 수 없으면(rate_limits_available false) 실패해요', async () => {
+    const f = fakeCli('na', 'ok', usageResponse({ rate_limits_available: false, rate_limits: null }));
+    await assert.rejects(reader(f.bin).refresh!(), /not available/);
+    assert.throws(() => parseClaudeUsageResponse({ rate_limits_available: true, rate_limits: null }, NOW), /not available/);
+    assert.throws(() => parseClaudeUsageResponse('nope', NOW), /unexpected response/);
+    assert.throws(() => parseClaudeUsageResponse({ rate_limits: { five_hour: null, seven_day: null } }, NOW), /no limit windows/);
+  });
+
+  it('한도 안에 답이 없으면 timed out으로 실패하고 CLI를 끝내요', async () => {
+    const f = fakeCli('slow', 'slow');
+    await assert.rejects(reader(f.bin, { refreshTimeoutMs: 300 }).refresh!(), /timed out/);
+    const pid = f.seen().pid;
+    let alive = true;
+    for (let i = 0; i < 40 && alive; i++) {
+      try {
+        process.kill(pid, 0);
+        await new Promise((r) => setTimeout(r, 50));
+      } catch {
+        alive = false;
+      }
+    }
+    assert.equal(alive, false);
+  });
+
+  it('답하기 전에 CLI가 끝나면 종료 코드로 실패해요', async () => {
+    const f = fakeCli('exit', 'exit');
+    await assert.rejects(reader(f.bin).refresh!(), /exited with code 2 before answering/);
+  });
+
+  it('실행 파일이 없으면 claude executable not found', async () => {
+    await assert.rejects(reader(undefined).refresh!(), /claude executable not found/);
+  });
+
+  it('확장 폴더들에서 가장 높은 판(-win32-x64 꼬리 포함)을 고르고, 없으면 claudeBin·~/.local/bin', () => {
+    const mk = (dir: string, name: string): string => {
+      const d = join(tmp.dir, dir, name, 'resources', 'native-binary');
+      mkdirSync(d, { recursive: true });
+      const p = join(d, 'claude.exe');
+      writeFileSync(p, '');
+      return p;
+    };
+    mk('a', 'anthropic.claude-code-2.1.9');
+    const best = mk('b', 'anthropic.claude-code-2.1.10-win32-x64');
+    mk('b', 'anthropic.claude-code-2.0.99');
+    mkdirSync(join(tmp.dir, 'b', 'anthropic.claude-code-9.9.9'), { recursive: true }); // 실행 파일 없는 폴더는 건너뛰어요
+    const dirs = [join(tmp.dir, 'a'), join(tmp.dir, 'b'), join(tmp.dir, 'missing')];
+    assert.equal(findClaudeBinary({ extensionsDirs: dirs, platform: 'win32', home: tmp.dir }), best);
+    const own = join(tmp.dir, 'own-claude.exe');
+    writeFileSync(own, '');
+    assert.equal(findClaudeBinary({ extensionsDirs: [], claudeBin: own, platform: 'win32', home: tmp.dir }), own);
+    const local = join(tmp.dir, '.local', 'bin');
+    mkdirSync(local, { recursive: true });
+    writeFileSync(join(local, 'claude.exe'), '');
+    assert.equal(findClaudeBinary({ extensionsDirs: [], platform: 'win32', home: tmp.dir }), join(local, 'claude.exe'));
+    assert.equal(findClaudeBinary({ extensionsDirs: [], platform: 'win32', home: join(tmp.dir, 'nohome') }), undefined);
+  });
+
+  it('리셋권·결제·플랜은 passive(~/.claude.json)에서 이어 받고, 플랜을 subscription_type으로 바꾸지 않아요', async () => {
+    const file = join(tmp.dir, '.claude.json');
+    writeFileSync(
+      file,
+      JSON.stringify({
+        oauthAccount: { organizationRateLimitTier: 'default_claude_max_5x', emailAddress: 'someone@example.invalid' },
+        cachedUsageUtilization: {
+          fetchedAtMs: NOW - 22 * 3_600_000,
+          utilization: { seven_day: { utilization: 40, resets_at: '2026-12-07T11:00:00Z' }, extra_usage: { is_enabled: true, utilization: 12 } },
+        },
+        unusedLimitResetStatusCache: { grants: [{ resets_left: 2, ends_at: '2026-12-20T00:00:00Z', label: 'Bonus' }] },
+      }),
+    );
+    const res = usageResponse();
+    delete (res.rate_limits as Record<string, unknown>).extra_usage;
+    const f = fakeCli('merge', 'ok', res);
+    const r = reader(f.bin, { claudeJson: file });
+    const passive = (await r.passive())!;
+    assert.equal(passive.stale, true); // 22시간 지난 캐시
+    const q = await r.refresh!();
+    assert.equal(q.source, 'claudeAccount');
+    assert.equal(q.stale, false);
+    assert.equal(q.plan, 'default_claude_max_5x');
+    assert.deepEqual(q.resetCredits, { available: 2, nextExpiresAt: '2026-12-20T00:00:00.000Z', titles: ['Bonus'] });
+    assert.deepEqual(q.extra, { kind: 'extraUsage', enabled: true, usedPercent: 12 });
+    assert.ok(!JSON.stringify(q).includes('example.invalid'));
+    // 서버 답에 결제 상태가 있으면 그게 이겨요
+    const f2 = fakeCli('merge2', 'ok');
+    const q2 = await reader(f2.bin, { claudeJson: file }).refresh!();
+    assert.deepEqual(q2.extra, { kind: 'extraUsage', enabled: false });
+  });
+
+  it('사용량 캐시(cachedUsageUtilization)가 아직 없어도 플랜·리셋권은 ~/.claude.json 계정 쪽에서 이어 받아요', async () => {
+    const file = join(tmp.dir, '.claude.json');
+    const json = {
+      oauthAccount: { organizationRateLimitTier: 'default_claude_max_5x', emailAddress: 'someone@example.invalid' },
+      unusedLimitResetStatusCache: { grants: [{ resets_left: 1, ends_at: '2026-12-20T00:00:00Z', label: 'Bonus' }] },
+    };
+    writeFileSync(file, JSON.stringify(json));
+    assert.deepEqual(extractClaudeAccount(json), {
+      plan: 'default_claude_max_5x',
+      resetCredits: { available: 1, nextExpiresAt: '2026-12-20T00:00:00.000Z', titles: ['Bonus'] },
+    });
+    assert.equal(extractClaudeQuota(json, NOW), undefined);
+    const f = fakeCli('account-only', 'ok');
+    const r = reader(f.bin, { claudeJson: file });
+    assert.equal(await r.passive(), undefined, 'no usage cache: no passive quota');
+    const q = await r.refresh!();
+    assert.equal(q.source, 'claudeAccount');
+    assert.equal(q.plan, 'default_claude_max_5x', 'tier, not subscription_type — the plan history does not flip later');
+    assert.deepEqual(q.resetCredits, { available: 1, nextExpiresAt: '2026-12-20T00:00:00.000Z', titles: ['Bonus'] });
+    assert.deepEqual(q.extra, { kind: 'extraUsage', enabled: false }, 'extra from the server answer');
+    assert.ok(!JSON.stringify(q).includes('example.invalid'));
+    // 나중에 사용량 캐시가 생겨도 플랜은 같아요
+    writeFileSync(
+      file,
+      JSON.stringify({ ...json, cachedUsageUtilization: { fetchedAtMs: NOW, utilization: { seven_day: { utilization: 40, resets_at: '2026-12-07T11:00:00Z' } } } }),
+    );
+    assert.equal((await r.passive())!.plan, q.plan);
+    assert.deepEqual((await r.passive())!.resetCredits, q.resetCredits);
+  });
+
+  it('캐시 모양(cachedUsageUtilization·utilization)도 받아요', () => {
+    const u = usageResponse().rate_limits;
+    const a = parseClaudeUsageResponse({ cachedUsageUtilization: { fetchedAtMs: 1, utilization: u } }, NOW);
+    const b = parseClaudeUsageResponse({ utilization: u }, NOW);
+    const c = parseClaudeUsageResponse(u, NOW);
+    const want = parseClaudeUsageResponse(usageResponse(), NOW);
+    for (const x of [a, b, c]) {
+      assert.deepEqual(x.windows, want.windows);
+      assert.equal(x.source, 'claudeAccount');
+      assert.equal(x.observedAt, new Date(NOW).toISOString());
+    }
+    // passive와 같은 scope 문자열(display_name) — 같은 창 이력으로 이어져요
+    const passive = extractClaudeQuota({ cachedUsageUtilization: { fetchedAtMs: NOW, utilization: u } }, NOW)!;
+    assert.deepEqual(passive.windows, want.windows);
+  });
+
+  it('limits[]가 없으면 모델 이름이 있는 model_scoped만 모델별 창으로 써요', () => {
+    const q = parseClaudeUsageResponse(
+      usageResponse(
+        {},
+        {
+          limits: undefined,
+          model_scoped: [
+            { display_name: 'Fable', utilization: 7, resets_at: '2026-12-07T11:00:00Z' },
+            { utilization: 50, resets_at: '2026-12-07T11:00:00Z' },
+            { scope: { model: { display_name: 'Opus' } }, utilization_precise: 3.5 },
+          ],
+        },
+      ),
+      NOW,
+    );
+    assert.deepEqual(
+      q.windows.filter((w) => w.kind === 'weeklyScoped').map((w) => [w.scope, w.usedPercent]),
+      [
+        ['Fable', 7],
+        ['Opus', 3.5],
+      ],
+    );
   });
 });

@@ -156,6 +156,28 @@ body {
   font-size: var(--m42-font-size);
   line-height: 1.45;
 }
+/* 앱처럼: 단추·탭·배지 같은 화면 틀은 끌어서 고르지 못해요. 폴더·세션 이름(.selectable)·오류 글·입력칸만 골라요
+   (dom.ts SELECTABLE_SELECTOR와 같은 목록 — 그중 목록 안 이름·오류 줄(HOLD_SELECTOR)을 고른 동안은 목록 다시 그리기를 미뤄요) */
+body {
+  -webkit-user-select: none;
+  user-select: none;
+}
+.selectable,
+.error-line,
+.toast-text {
+  -webkit-user-select: text;
+  user-select: text;
+  cursor: text;
+}
+button .selectable {
+  cursor: inherit;
+}
+input:not([type='checkbox']):not([type='radio']),
+textarea,
+[contenteditable]:not([contenteditable='false']) {
+  -webkit-user-select: text;
+  user-select: text;
+}
 
 [hidden] {
   display: none !important;
@@ -829,6 +851,22 @@ input[type='checkbox'] {
 .pane-grip:focus-visible {
   outline: 1px solid var(--m42-focus);
   outline-offset: 1px;
+}
+/* 손잡이 점(⠿) — 가만히 있을 때도 끌 수 있는 게 보여요. 이름과 함께 inline이어야 .pane-title 말줄임이 그대로예요 */
+.pane-grip-dots {
+  margin-right: 4px;
+  color: var(--m42-muted);
+  opacity: 0.75;
+  font-weight: 400;
+}
+.pane-grip:hover .pane-grip-dots,
+.pane-grip:focus-visible .pane-grip-dots,
+.pane.current .pane-grip-dots {
+  color: var(--m42-fg);
+  opacity: 1;
+}
+.drag-source .pane-grip-dots {
+  color: var(--m42-accent);
 }
 /* 끄는 동안: 글 고르기·다른 커서 막기 */
 .m42-arranging,

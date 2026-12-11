@@ -41,8 +41,12 @@ import type { QuotaReader, UsageScanContext, UsageScanner, UsageScanProgress } f
 export const USAGE_INDEX_FILE = join('usage', 'usage-index.db');
 /** 확인한 지 이만큼 지난 잔여량은 stale */
 export const QUOTA_STALE_MS = 6 * 60 * 60_000;
-/** 서버 조회 최소 간격 — 지난 성공 기준(force면 짧게) */
+/** 서버 조회 최소 간격 — 지난 성공한 조회를 시작한 시각 기준(force면 짧게) */
 export const REFRESH_MIN_GAP_MS = 10 * 60_000;
+/** 에이전트별 force가 아닌 최소 간격 — Claude는 기록 파일로 값이 앞서 가지 않아 통합 창이 보이는 동안 5분마다 물어요 */
+export const REFRESH_MIN_GAP_MS_BY_AGENT: Partial<Record<AgentKind, number>> = { claude: 5 * 60_000 };
+/** force가 아닌 간격의 여유 — 통합 창이 같은 5분마다 물어도 몇 초 차이로 한 번씩 건너뛰지 않게(간격은 조회를 시작한 시각 기준) */
+export const REFRESH_GAP_SLACK_MS = 15_000;
 export const REFRESH_FORCE_MIN_GAP_MS = 30_000;
 /** force가 아닌 조회가 실패한 뒤 다시 묻기까지(탭을 열 때마다 실패를 되풀이하지 않게) */
 export const REFRESH_FAIL_BACKOFF_MS = 2 * 60_000;
@@ -104,7 +108,8 @@ const DEFAULT_SOURCE: Record<AgentKind, QuotaSource> = { claude: 'claudeCache', 
 
 /**
  * 서버 조회로만 오는 값(리셋권·한도 밖 결제·플랜)의 출처 — 기록 파일 스냅숏(codexRollout)이 더 새로워도 이 값들은 여기서 이어 받아요.
- * Antigravity는 passive·조회가 같은 출처(agyUsage)라 없어요
+ * Antigravity는 passive·조회가 같은 출처(agyUsage)라 없어요. Claude는 거꾸로 리셋권·플랜이 passive(~/.claude.json)에만 있어서
+ * 리더 refresh()가 passive에서 이어 받아요 — claudeAccount를 여기 두면 그 값이 뽑힐 때 이어 받기를 건너뛰어 리셋권이 빠져요
  */
 const ACCOUNT_SOURCE: Partial<Record<AgentKind, QuotaSource>> = { codex: 'codexAccount' };
 
@@ -692,7 +697,7 @@ export function createUsageService(opts: UsageServiceOptions): UsageService {
     if (running) return running;
     const t = now();
     const ok = lastRefreshOk.get(agent);
-    if (ok !== undefined && t - ok < (force ? REFRESH_FORCE_MIN_GAP_MS : REFRESH_MIN_GAP_MS)) return false;
+    if (ok !== undefined && t - ok < (force ? REFRESH_FORCE_MIN_GAP_MS : (REFRESH_MIN_GAP_MS_BY_AGENT[agent] ?? REFRESH_MIN_GAP_MS) - REFRESH_GAP_SLACK_MS)) return false;
     const fail = lastRefreshFail.get(agent);
     if (!force && fail !== undefined && t - fail < REFRESH_FAIL_BACKOFF_MS) return false;
     const refresh = r.refresh.bind(r);
@@ -700,7 +705,7 @@ export function createUsageService(opts: UsageServiceOptions): UsageService {
       try {
         const q = await withTimeout(refresh(), REFRESH_TIMEOUT_MS, `${agent} quota refresh`);
         const value: AgentQuota = { ...q, agent, observedAt: q.observedAt ?? new Date(now()).toISOString() };
-        lastRefreshOk.set(agent, now());
+        lastRefreshOk.set(agent, t);
         lastRefreshFail.delete(agent);
         refreshErrors.delete(agent);
         lastRefreshValue.set(agent, { ...value, stale: false });
@@ -1076,7 +1081,8 @@ export function createUsageService(opts: UsageServiceOptions): UsageService {
       const force = p.force === true;
       const results = await Promise.all(agents.map(async (a) => ((await refreshOne(a, force)) ? a : undefined)));
       const refreshed = results.filter((a): a is AgentKind => a !== undefined);
-      if (!p.agent || p.agent === 'claude') passiveCache.delete('claude'); // Claude는 조회 경로가 없어 마지막 값만 다시 읽어요
+      // ~/.claude.json도 다시 읽어요(싸요) — Claude Code가 그 사이 새 캐시를 남겼으면 그 값이, 리셋권·플랜도 새로
+      if (!p.agent || p.agent === 'claude') passiveCache.delete('claude');
       const quotas = await quotasFor(p.agent ? [p.agent] : AGENT_KINDS);
       if (refreshed.length > 0) {
         invalidate();

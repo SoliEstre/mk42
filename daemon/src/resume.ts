@@ -2,6 +2,7 @@
 import { execFile } from 'node:child_process';
 import {
   AGENT_ROLES,
+  CAPABILITY_OPEN_PIPELINE,
   type AgentKind,
   type AgentSettings,
   type PinnedSession,
@@ -11,8 +12,36 @@ import {
   type WindowOpenParams,
   type WindowOpenResult,
 } from '@mark42/protocol';
+import {
+  FOCUS_HOLD_MS,
+  FOCUS_RELAUNCH_MAX_MS,
+  KEYS_HOLD_MAX_MS,
+  SPAWN_HOLD_MAX_MS,
+  type ForegroundLane,
+  type LaneOwner,
+  type LaneRelease,
+} from './foregroundLane.ts';
 import type { LiveSession } from './indexers/types.ts';
 import { errMsg, type Logger } from './log.ts';
+
+/** 띄운 창의 hello를 기다리는 시간(잰 값: 처음 11.2초, 그다음 3.6~4.6초) — 지나면 그 창은 결과만 뒤에서 기다리고 다음 창으로 */
+export const HELLO_TIMEOUT_MS = 30_000;
+/** hello 뒤 'panel' 단계를 기다리는 시간(보통 0.5~1.5초) — 지나면 다음 창으로 */
+export const READY_AFTER_HELLO_TIMEOUT_MS = 10_000;
+/** 'panel' 뒤에도 창 띄우기 공유 차례를 잠깐 더 들어요 — 패널을 여는 창이 스스로 앞으로 나오는 것(URI 열기)까지 */
+export const PANEL_FOCUS_GRACE_MS = 500;
+/** 띄운 뒤 공유 차례를 다시 맞출 때 hello·패널·grace 기다림 위에 더하는 여유 */
+const SPAWN_HOLD_MARGIN_MS = 5_000;
+
+/** 진행 창 목록(launchProgress.ts LaunchBatch)에 알리는 쪽 — resume.ts는 이걸로만 알려요 */
+export interface ResumeProgress {
+  launching(pinId: string): void;
+  launched(pinId: string, r: { status: 'launched' | 'focused'; slotId?: string; requestId?: string }): void;
+  failed(pinId: string, detail: string): void;
+  skipped(pinId: string, reason: ResumeSkip['reason'], detail?: string): void;
+  /** 이 재개가 더 띄울 창이 없어요(창들의 끝은 hello·단계·결과로 따로 와요) */
+  end(): void;
+}
 
 /** window.open에 덧붙이는 재개 정보 → agent.openSession 알림으로 가요. */
 export interface OpenExtra {
@@ -39,9 +68,10 @@ export interface ResumeDeps {
   held?(agent: AgentKind, sessionId: string): boolean;
   /**
    * 그 세션을 든 Mark42 창을 앞으로 가져와요(세션 재개 — 이미 열린 세션은 프롬프트 없이 그 창만). 창이 있었으면 true.
+   * Promise면 앞으로 가져오기(exe 다시 실행)가 끝날 때 풀려요 — 'focus' 차례는 그때부터 FOCUS_HOLD_MS 더 들어요.
    * 부팅 재개는 쓰지 않아요.
    */
-  focus?(agent: AgentKind, sessionId: string): boolean;
+  focus?(agent: AgentKind, sessionId: string): boolean | Promise<boolean>;
   /**
    * 그 세션을 든 Mark42 창이 있는지만(앞으로 가져오지 않아요). 있으면 세션 재개의 사전 확인은 이걸로 «open»을 정하고,
    * 앞으로 가져오기(focus)는 차례(turn)를 받은 뒤에 해요 — 다른 재개가 키를 보내는 중에 포커스를 뺏지 않게(2026-12-07 검토).
@@ -51,8 +81,29 @@ export interface ResumeDeps {
   /**
    * 데몬 전체에서 한 번에 하나씩 — 창을 띄우거나 앞으로 가져오기 전에 차례를 받고, 끝나면 돌려줘요(돌려줄 함수를 줘요).
    * 재개가 겹치면(«모두 지금 재개» 중 카드 «지금 재개», 부팅 재개 중) 새 창이 앞 창의 키 보내기 도중에 포커스를 뺏어서요.
+   * 전경 차례(lane)가 있으면 띄우기 차례를 다 돈 뒤(마지막 창의 'panel') 돌려줘요 — 결과 보고까지 붙잡지 않아요(창끼리는 lane이 지켜요).
    */
   turn?(): Promise<() => void>;
+  /**
+   * 데몬 전체의 전경 차례(foregroundLane.ts, 2026-12-11) — 창 띄우기는 공유 'spawn'(패널 + 0.5초까지), 재개가 창을 앞으로 가져오기는 독점 'focus',
+   * 옛 창(CAPABILITY_OPEN_PIPELINE 없음)의 키 입력은 데몬이 대신 독점 'keys'를 들고 결과 보고까지 기다려요.
+   */
+  lane?: ForegroundLane;
+  /**
+   * 그 슬롯 창의 hello를 기다려요(이미 붙어 있으면 바로) — 창 기능(capabilities)을 줘요, 시간 초과면 undefined.
+   * 없으면 옛 방식(기다릴 창은 결과 보고까지).
+   */
+  waitHello?(slotId: string, timeoutMs: number): Promise<{ capabilities?: readonly string[] } | undefined>;
+  /** 그 요청의 window.openProgress가 stage(또는 그 뒤 단계·결과 보고)에 닿을 때까지 — 닿았으면 true, 시간 초과면 false */
+  waitStage?(requestId: string, stage: 'panel', timeoutMs: number): Promise<boolean>;
+  /** 진행 창 목록(ITEM 2) — 사전 확인 직후, 차례를 받기 전에 한 번 불러요 */
+  progress?(entries: { pin: PinnedSession; skip?: ResumeSkip }[]): ResumeProgress | undefined;
+  /** 시험용 상수 바꾸기 */
+  helloTimeoutMs?: number;
+  readyAfterHelloTimeoutMs?: number;
+  panelFocusGraceMs?: number;
+  focusHoldMs?: number;
+  now?: () => number;
   /** 그 세션의 지금 설정(인덱서가 본 Codex 모델·추론 강도) — 같은 값은 다시 고르지 않아요(Codex 슬래시 메뉴의 «최근» 항목 오선택 방지) */
   currentSettings?(pin: PinnedSession): Promise<{ model?: string; effort?: string } | undefined>;
   open(params: WindowOpenParams, extra: OpenExtra): Promise<OpenOutcome>;
@@ -93,6 +144,8 @@ export interface ResumeRun {
 }
 
 const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+/** 재개의 'focus' 차례 이름을 겹치지 않게 */
+let focusSeq = 0;
 
 /**
  * 세션을 연 뒤 보낼 설정 명령이 있을 법한지 — 있으면 창이 키를 보내는 동안(전경 포커스, D11) 다음 창을 띄우지 않고 결과 보고를 기다려요.
@@ -141,7 +194,10 @@ export function resolveSessionPrompt(pin: PinnedSession, choice: ResumePromptCho
 interface ResumeLaunch {
   pin: PinnedSession;
   extra: OpenExtra;
-  /** 이 창의 결과 보고를 기다린 뒤 다음 창(키를 보내는 동안 다음 창이 포커스를 뺏지 않게) */
+  /**
+   * 키를 보낼 창 — 옛 창은 결과 보고를 기다린 뒤 다음 창, 파이프라인 창(CAPABILITY_OPEN_PIPELINE)은 'panel' 단계 뒤 다음 창
+   * (키 입력 묶음은 창이 전경 차례로 독점해요). 아니면 간격만 두고 바로 다음 창
+   */
   wait: boolean;
 }
 
@@ -153,7 +209,8 @@ interface ResumeTarget {
 }
 
 /**
- * 공통 실행: 사전 확인(살아 있음·창이 들고 있음) → planned → 하나씩 띄우기(간격, 필요하면 보고를 기다림).
+ * 공통 실행: 사전 확인(살아 있음·창이 들고 있음) → planned → 하나씩 띄우기(간격, 키를 보낼 창은 'panel' 단계 또는 옛 창이면 보고를 기다림).
+ * 띄우기를 다 돌면 재개 차례를 돌려주고, done은 창마다 결과 보고(또는 시간 초과)까지 기다려요.
  * kind 'session'은 이미 Mark42 창에 열린 세션을 그 창만 앞으로 가져오고 'open'으로 건너뛰어요(프롬프트는 보내지 않아요).
  */
 function runTargets(deps: ResumeDeps, kind: ResumeKind, targets: ResumeTarget[], preSkips: ResumeSkip[]): ResumeRun {
@@ -168,24 +225,55 @@ function runTargets(deps: ResumeDeps, kind: ResumeKind, targets: ResumeTarget[],
   /** 차례를 받은 뒤 앞으로 가져올 창(사전 확인에서 «open»으로 정한 세션) */
   const focusLater: PinnedSession[] = [];
   /**
-   * 세션 재개: 그 세션을 든 창이 있으면 건너뛸 이유를, 아니면 undefined. later면(사전 확인) 창을 앞으로 가져오는 건 차례를 받은 뒤로 미뤄요
+   * 세션 재개 사전 확인: 그 세션을 든 창이 있으면 건너뛸 이유를, 아니면 undefined. 창을 앞으로 가져오는 건 차례를 받은 뒤로 미뤄요
    * (windowHolds가 있을 때 — 없으면 바로).
    */
-  const openSkip = (pin: PinnedSession, later: boolean): ResumeSkip | undefined => {
-    if (later && deps.windowHolds) {
+  const openSkip = async (pin: PinnedSession): Promise<ResumeSkip | undefined> => {
+    if (deps.windowHolds) {
       if (deps.windowHolds(pin.agent, pin.sessionId)) {
         focusLater.push(pin);
         return { id: pin.id, reason: 'open' };
       }
-    } else if (deps.focus?.(pin.agent, pin.sessionId)) {
+    } else if (await deps.focus?.(pin.agent, pin.sessionId)) {
       deps.log?.info(`resume ${pin.id}: session ${pin.sessionId} is open in a Mark42 window; brought it to the front`);
       return { id: pin.id, reason: 'open' };
     }
+    return heldSkip(pin);
+  };
+  const heldSkip = (pin: PinnedSession): ResumeSkip | undefined => {
     if (deps.held?.(pin.agent, pin.sessionId)) {
       deps.log?.info(`resume ${pin.id}: session ${pin.sessionId} is already being resumed, skipped`);
       return { id: pin.id, reason: 'resuming', detail: 'already being resumed' };
     }
     return undefined;
+  };
+  /**
+   * 그 세션을 든 창을 앞으로 가져와요(있었으면 true). 전경 차례가 있으면 독점 'focus'를 먼저 받아요 — 다른 창(앞선 재개 포함)이 키를
+   * 보내는 중에 포커스를 뺏지 않게. 앞으로 가져오기(exe 다시 실행)가 끝날 때까지 들고, 그 뒤 FOCUS_HOLD_MS 더 들다가 풀어요
+   * (그 창이 앞으로 나오는 동안). 다시 실행이 FOCUS_RELAUNCH_MAX_MS를 넘기면 상한에서 풀려요.
+   */
+  const focusGuarded = async (pin: PinnedSession): Promise<boolean> => {
+    if (!deps.focus) return false;
+    if (deps.windowHolds && !deps.windowHolds(pin.agent, pin.sessionId)) return false;
+    const hold = deps.lane ? await deps.lane.acquireExclusive('focus', { requestId: `focus:${pin.id}:${++focusSeq}` }, FOCUS_RELAUNCH_MAX_MS) : undefined;
+    let ok = false;
+    try {
+      ok = await deps.focus(pin.agent, pin.sessionId);
+    } finally {
+      if (hold) {
+        if (ok) setTimeout(hold, deps.focusHoldMs ?? FOCUS_HOLD_MS).unref?.();
+        else hold();
+      }
+    }
+    return ok;
+  };
+  /** 띄우는 중(차례를 받은 뒤)의 다시 확인 — 앞 창을 기다리는 사이 다른 경로(hub 클릭)로 열렸을 수 있어요 */
+  const openSkipNow = async (pin: PinnedSession): Promise<ResumeSkip | undefined> => {
+    if (await focusGuarded(pin)) {
+      deps.log?.info(`resume ${pin.id}: session ${pin.sessionId} is open in a Mark42 window; brought it to the front`);
+      return { id: pin.id, reason: 'open' };
+    }
+    return heldSkip(pin);
   };
   const done = (async (): Promise<ResumeOutcome> => {
     const out: ResumeOutcome = { started: [], skipped: [...preSkips] };
@@ -202,7 +290,7 @@ function runTargets(deps: ResumeDeps, kind: ResumeKind, targets: ResumeTarget[],
     for (const { pin, launch } of targets) {
       if (kind === 'session') {
         // Mark42 창에 열린 세션은 live()에도 보여요 — 창을 앞으로 가져오는 확인이 먼저예요
-        const skip = openSkip(pin, true);
+        const skip = await openSkip(pin);
         if (skip) {
           out.skipped.push(skip);
           continue;
@@ -232,53 +320,168 @@ function runTargets(deps: ResumeDeps, kind: ResumeKind, targets: ResumeTarget[],
     resolvePlanned(go.map((l) => l.pin.id));
     if (go.length === 0 && focusLater.length === 0) return out;
 
-    // 다른 재개가 창을 띄우거나 키를 보내는 중이면 끝날 때까지 기다려요(포커스를 뺏지 않게)
-    const release = deps.turn ? await deps.turn() : undefined;
+    // 진행 창 목록 — 차례를 기다리는 재개도 «대기 중»으로 보이게 차례 전에(사전 확인에서 건너뛴 항목도 그 이유로)
+    let prog: ResumeProgress | undefined;
     try {
+      const entries: { pin: PinnedSession; skip?: ResumeSkip }[] = [];
+      for (const { pin } of targets) {
+        if (go.some((l) => l.pin === pin)) entries.push({ pin });
+        else {
+          const skip = out.skipped.find((s) => s.id === pin.id);
+          if (skip) entries.push({ pin, skip });
+        }
+      }
+      prog = deps.progress?.(entries);
+    } catch (e) {
+      deps.log?.warn(`resume progress list failed: ${errMsg(e)}`);
+    }
+    const pending: Promise<void>[] = [];
+    let release: (() => void) | undefined;
+    try {
+      // 다른 재개가 창을 띄우는 중이면 그 차례가 끝날 때까지 기다려요(창끼리의 포커스는 전경 차례가 지켜요)
+      release = deps.turn ? await deps.turn() : undefined;
       for (const pin of focusLater) {
-        if (deps.focus?.(pin.agent, pin.sessionId)) deps.log?.info(`resume ${pin.id}: session ${pin.sessionId} is open in a Mark42 window; brought it to the front`);
+        if (await focusGuarded(pin)) deps.log?.info(`resume ${pin.id}: session ${pin.sessionId} is open in a Mark42 window; brought it to the front`);
         else deps.log?.info(`resume ${pin.id}: the window holding session ${pin.sessionId} went away before it could be brought to the front`);
       }
-      await launchAll(go, out);
+      await launchAll(go, out, prog, pending);
     } finally {
       release?.();
+      try {
+        prog?.end();
+      } catch {
+        // 진행 창 목록은 재개를 막지 않아요
+      }
     }
+    // 띄우기 차례는 돌려줬고, 창마다 결과 보고(또는 시간 초과)를 기다려요 — done·#resuming·로그는 예전과 같아요
+    await Promise.all(pending);
     return out;
   })();
-  async function launchAll(go: ResumeLaunch[], out: ResumeOutcome): Promise<void> {
+  async function launchAll(go: ResumeLaunch[], out: ResumeOutcome, prog: ResumeProgress | undefined, pending: Promise<void>[]): Promise<void> {
     const gap = deps.gapMs ?? 1000;
     const sleep = deps.sleep ?? defaultSleep;
+    const now = deps.now ?? Date.now;
     const resultTimeout = deps.resultTimeoutMs ?? 120_000;
+    const lane = deps.lane;
+    const note = (f: () => void) => {
+      try {
+        f();
+      } catch {
+        // 진행 창 목록은 재개를 막지 않아요
+      }
+    };
+    /** 그 창의 결과 보고를 기다려요(시간 초과도 로그만) */
+    const report = async (pin: PinnedSession, requestId: string): Promise<void> => {
+      if (!deps.waitResult) return;
+      const rep = await deps.waitResult(requestId, resultTimeout).catch(() => undefined);
+      if (!rep) deps.log?.warn(`resume ${pin.id}: no result within ${resultTimeout}ms, continuing`);
+      else deps.log?.info(`resume ${pin.id}: window reported ok=${rep.ok} ${rep.detail ?? ''}`);
+    };
     let launchedAny = false;
+    let lastSpawnAt = -Infinity;
     for (const { pin, extra, wait } of go) {
-      if (launchedAny && gap > 0) await sleep(gap);
-      // 앞 창을 기다리는 사이 다른 경로(hub 클릭)로 열렸을 수 있어요
+      if (launchedAny && gap > 0) {
+        // 전경 차례가 있으면 간격은 앞 창을 띄운 때부터(패널을 기다린 시간이 간격을 채워요), 없으면 예전처럼 창 사이마다
+        const ms = lane ? Math.max(0, gap - (now() - lastSpawnAt)) : gap;
+        if (ms > 0) await sleep(ms);
+      }
       if (kind === 'session') {
-        const skip = openSkip(pin, false);
+        const skip = await openSkipNow(pin);
         if (skip) {
           out.skipped.push(skip);
+          note(() => prog?.skipped(pin.id, skip.reason, skip.detail));
           continue;
         }
       } else if (deps.held?.(pin.agent, pin.sessionId)) {
         out.skipped.push({ id: pin.id, reason: 'alive', detail: 'held by a Mark42 window' });
+        note(() => prog?.skipped(pin.id, 'alive', 'held by a Mark42 window'));
         continue;
       }
+      note(() => prog?.launching(pin.id));
+      // 창 띄우기 공유 차례 — 다른 창이 키를 보내는 중이면(또는 띄우는 창이 꽉 차면) 기다려요. requestId는 띄운 뒤에 채워요(그 창의 키 차례와 겹쳐도 막지 않게)
+      const owner: LaneOwner = {};
+      const hold: LaneRelease | undefined = lane ? await lane.acquireShared('spawn', owner, SPAWN_HOLD_MAX_MS) : undefined;
       let r: OpenOutcome;
       try {
         const sendExtra = await withoutCurrentSettings(deps, pin, extra);
         r = await deps.open({ folderPath: pin.folderPath, role: AGENT_ROLES[pin.agent], sessionId: pin.sessionId }, sendExtra);
       } catch (e) {
+        hold?.();
         deps.log?.warn(`resume ${pin.id}: open failed: ${errMsg(e)}`);
         out.skipped.push({ id: pin.id, reason: 'launch-failed', detail: errMsg(e) });
+        note(() => prog?.failed(pin.id, errMsg(e)));
         continue;
       }
-      launchedAny = true;
-      out.started.push(pin.id);
-      deps.log?.info(`resume ${pin.id}: ${r.status} slot=${r.slotId ?? '-'}`);
-      if (wait && r.requestId && deps.waitResult) {
-        const rep = await deps.waitResult(r.requestId, resultTimeout);
-        if (!rep) deps.log?.warn(`resume ${pin.id}: no result within ${resultTimeout}ms, continuing`);
-        else deps.log?.info(`resume ${pin.id}: window reported ok=${rep.ok} ${rep.detail ?? ''}`);
+      lastSpawnAt = now();
+      if (r.requestId) owner.requestId = r.requestId;
+      // 띄운 뒤부터 다시 맞춰요 — 상한이 띄우기 준비 시간을 먹어 창이 아직 부팅 중일 때 풀리지 않게(hello·패널·grace를 다 기다려도 남게)
+      hold?.extend(
+        (deps.helloTimeoutMs ?? HELLO_TIMEOUT_MS) +
+          (deps.readyAfterHelloTimeoutMs ?? READY_AFTER_HELLO_TIMEOUT_MS) +
+          (deps.panelFocusGraceMs ?? PANEL_FOCUS_GRACE_MS) +
+          SPAWN_HOLD_MARGIN_MS,
+      );
+      try {
+        launchedAny = true;
+        out.started.push(pin.id);
+        deps.log?.info(`resume ${pin.id}: ${r.status} slot=${r.slotId ?? '-'}`);
+        note(() => prog?.launched(pin.id, { status: r.status, ...(r.slotId ? { slotId: r.slotId } : {}), ...(r.requestId ? { requestId: r.requestId } : {}) }));
+        const requestId = r.requestId;
+        if (!requestId) {
+          // 그 세션을 이미 든 창을 앞으로만 — 기다릴 보고가 없어요
+          hold?.();
+          continue;
+        }
+        if (!deps.waitHello || !r.slotId) {
+          // 옛 방식: 키를 보낼 창은 결과 보고까지
+          hold?.();
+          if (wait) await report(pin, requestId);
+          continue;
+        }
+        const hello = await deps.waitHello(r.slotId, deps.helloTimeoutMs ?? HELLO_TIMEOUT_MS);
+        if (!hello) {
+          hold?.();
+          deps.log?.warn(`resume ${pin.id}: no hello from slot ${r.slotId} within ${deps.helloTimeoutMs ?? HELLO_TIMEOUT_MS}ms, launching the next window`);
+          pending.push(report(pin, requestId));
+          continue;
+        }
+        if (!hello.capabilities?.includes(CAPABILITY_OPEN_PIPELINE)) {
+          // 옛 확장(단계·키 차례를 모르는 창): 예전처럼 결과 보고까지 기다리되, 그동안 데몬이 대신 독점 'keys'를 들어요(다른 재개의 창이 끼어들지 않게)
+          hold?.();
+          if (wait) {
+            // 키 차례는 KEYS_HOLD_MAX_MS까지만(옛 창의 키 입력은 hello 뒤 8초쯤이면 끝나요) — 보고는 그 뒤에도 resultTimeout까지 차례 밖에서 기다려요.
+            // 결과 보고 시간(120초)만큼 들면 다른 재개의 파이프라인 창이 window.foregroundTurn을 45초에 포기하고 스스로 앞으로 나와요
+            const keys = lane ? await lane.acquireExclusive('keys', { requestId }, Math.min(resultTimeout, KEYS_HOLD_MAX_MS)) : undefined;
+            try {
+              await report(pin, requestId);
+            } finally {
+              keys?.();
+            }
+          }
+          continue;
+        }
+        // 파이프라인 창: 결과는 뒤에서 기다리고, 'panel'(패널 열림)에서 다음 창으로 — 공유 차례는 panel + 잠깐 뒤에 풀어요
+        pending.push(report(pin, requestId));
+        const readyMs = deps.readyAfterHelloTimeoutMs ?? READY_AFTER_HELLO_TIMEOUT_MS;
+        const advance = deps.waitStage
+          ? deps.waitStage(requestId, 'panel', readyMs).then(
+              (ok) => {
+                if (!ok) deps.log?.warn(`resume ${pin.id}: no 'panel' stage within ${readyMs}ms after hello, launching the next window`);
+              },
+              () => undefined,
+            )
+          : Promise.resolve();
+        const grace = deps.panelFocusGraceMs ?? PANEL_FOCUS_GRACE_MS;
+        void advance.then(() => (grace > 0 ? sleep(grace) : undefined)).then(
+          () => hold?.(),
+          () => hold?.(),
+        );
+        // 키를 보낼 창은 그 패널이 열린 뒤에 다음 창 — 키 입력 묶음 자체는 창이 window.foregroundTurn으로 독점해요
+        if (wait) await advance;
+      } catch (e) {
+        // 띄운 뒤 기다리다 던지면(hello·단계 기다림 오류) 띄우기 차례가 상한까지 남지 않게
+        hold?.();
+        throw e;
       }
     }
   }
@@ -297,7 +500,7 @@ function runTargets(deps: ResumeDeps, kind: ResumeKind, targets: ResumeTarget[],
  * 부팅 재개(와 resume.runNow). pinnedIds가 있으면 그 항목만(enabled 무시, 수동 실행), 없으면 enabled 항목 전부. order 오름차순.
  * 프롬프트·autoSend는 부팅 재개 세트(resumePrompt·autoSend), 설정 명령은 autoSend와 상관없이 적용(applySettings, 2026-12-07).
  * 이미 살아 있는 세션·Mark42 창이 들고 있는 세션은 건너뛰어요(두 곳에서 열면 메시지가 섞여요, 보고서 4.5).
- * 창은 하나씩: 자동 전송이거나 적용할 설정이 있으면 그 창의 결과 보고를 기다린 뒤 다음 창을 띄워요.
+ * 창은 하나씩: 자동 전송이거나 적용할 설정이 있으면 그 창의 패널이 열린 뒤(옛 창이면 결과 보고 뒤) 다음 창을 띄워요.
  */
 export function startResume(deps: ResumeDeps, pinnedIds?: string[]): ResumeRun {
   const all = [...deps.pinned()].sort((a, b) => a.order - b.order);

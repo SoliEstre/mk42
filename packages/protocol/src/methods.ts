@@ -137,6 +137,13 @@ export interface RequestMap {
   /** 통째로 바꿔요(크기 상한 HUB_PREFS_MAX_BYTES, 모양이 틀리면 InvalidParams). 바뀌면 state.changed {topics:['hubPrefs']} */
   'hub.prefs.set': { params: { prefs: HubSharedPrefs }; result: { prefs: HubSharedPrefs } };
   'window.reportResult': { params: { requestId: string; ok: boolean; detail?: string }; result: Empty };
+  /**
+   * 재개 열기 파이프라인(CAPABILITY_OPEN_PIPELINE, foregroundLane): 키 입력(설정 명령·프롬프트) 묶음 전에 데몬 전체의 «전경 차례»를 받아요 —
+   * 다른 창이 그사이 뜨거나 앞으로 나와 포커스를 빼앗지 않게. 데몬은 창을 앞으로 가져오지 않아요(창이 스스로 올라와요). 묶음이 끝나면
+   * window.foregroundRelease, 결과 보고·연결 끊김·상한(30초)에도 풀려요. 부르는 쪽은 timeoutMs를 45초로 — 시간이 지나거나 옛 데몬(METHOD_NOT_FOUND)이면
+   * 차례 없이 진행해요(보내는 쪽이 전경을 다시 확인하니 엉뚱한 창으로 가지 않아요)
+   */
+  'window.foregroundTurn': { params: { requestId: string; focused: boolean }; result: { granted: boolean } };
   /** 가장 최근에 포커스된 Mark42 창의 테마(별도 통합 창이 화면 색을 맞춰요). 아직 없으면 theme 없음 */
   'theme.get': { params: Empty; result: { theme?: HubTheme } };
   /** 데몬이 맡는 에이전트 확장(D10 Codex)의 새 버전을 지금 확인하고 있으면 Mk42 확장 폴더에 깔아요(떠 있는 창은 «확장 다시 로드» 때). 받기가 길어요 — 요청 시간을 넉넉히 */
@@ -243,7 +250,19 @@ export interface AgentOpenSessionParams {
    * 먼저 적용하고 그다음 프롬프트를 채우거나 보내요. 옛 데몬은 안 보내요 — 없으면 옛 규칙(autoSend일 때만 설정 명령)
    */
   applySettings?: boolean;
+  /**
+   * 재개 열기 파이프라인(2026-12-11 데몬부터 늘 true). 창(CAPABILITY_OPEN_PIPELINE)은 단계를 window.openProgress로 알리고, 처음 포커스 확인을 미룬 채
+   * 패널을 연 뒤 키 입력 직전에 window.foregroundTurn으로 차례를 받아요. 옛 확장은 무시 — 그대로 옛 규칙
+   */
+  foregroundLane?: boolean;
 }
+
+/**
+ * window.openProgress 단계 — received(요청 받음) → extension-wait(에이전트 확장 기다림) → agent(확장 준비됨) → panel(패널 열림: 데몬이 다음 창으로
+ * 넘어가는 지점) → settings(설정 명령 보냄, detail = 명령) → prompt(프롬프트 보냄). 끝은 window.reportResult
+ */
+export type OpenProgressStage = 'received' | 'extension-wait' | 'agent' | 'panel' | 'settings' | 'prompt';
+export const OPEN_PROGRESS_STAGES: readonly OpenProgressStage[] = ['received', 'extension-wait', 'agent', 'panel', 'settings', 'prompt'];
 
 /** resume.sessions 항목의 프롬프트 — 'default' = 그 세션의 기본값(sessionPromptDefault), 'none' = 열기만, {id} = 그 세션 재개 프롬프트 */
 export type ResumePromptChoice = 'default' | 'none' | { id: string };
@@ -287,6 +306,10 @@ export interface WindowNotificationMap {
   'window.sessionBound': { agent: AgentKind; sessionId: string };
   /** 이 창의 테마 색(창이 붙을 때·테마를 바꿀 때·포커스를 받을 때) */
   'window.theme': HubTheme;
+  /** 재개 열기 단계(agent.openSession.foregroundLane일 때만) — 데몬은 다음 창으로 넘어가는 때와 진행 창 목록에 써요. detail은 짧게(설정 명령 등, 40자) */
+  'window.openProgress': { requestId: string; stage: OpenProgressStage; detail?: string };
+  /** window.foregroundTurn으로 받은 차례를 돌려줘요(두 번 보내도 괜찮아요) */
+  'window.foregroundRelease': { requestId: string };
 }
 export type WindowNotification = keyof WindowNotificationMap;
 

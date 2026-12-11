@@ -46,8 +46,10 @@ export const CLONE_REQUEST_TIMEOUT_MS = 11 * 60_000;
 export const UPDATE_REQUEST_TIMEOUT_MS = 90_000;
 /** usage.summary — 데몬은 저장소에서 바로 답하지만, 90일 요약은 조금 걸릴 수 있어요 */
 export const USAGE_SUMMARY_TIMEOUT_MS = 30_000;
-/** usage.refreshQuota — 데몬이 codex app-server(25초)·agy usage(30초)를 물어요 */
+/** usage.refreshQuota — 데몬이 claude get_usage(30초)·codex app-server(25초)·agy usage(30초)를 물어요 */
 export const USAGE_REFRESH_TIMEOUT_MS = 60_000;
+/** 사용량 탭이 보이는 동안 잔여량을 다시 묻는 간격 */
+export const USAGE_QUOTA_POLL_MS = 5 * 60_000;
 /** 사용량 표(프로젝트·세션·워크플로우) 상한 */
 export const USAGE_LIST_LIMIT = 30;
 
@@ -96,9 +98,31 @@ export interface HubPrefsFallback {
   save(prefs: HubSharedPrefs): void;
 }
 
+/** 창(페이지)이 보이는지 — 최소화·숨김이면 잔여량 폴링을 건너뛰어요 */
+export interface PageVisibility {
+  visible(): boolean;
+  /** 보임 여부가 바뀔 때마다 — 끄는 함수를 돌려줘요 */
+  onChange(cb: () => void): () => void;
+}
+
+/** 기본값: document.visibilityState(문서가 없으면 늘 보임 — 노드 테스트) */
+function documentVisibility(): PageVisibility {
+  const doc = (globalThis as { document?: Document }).document;
+  if (!doc) return { visible: () => true, onChange: () => () => {} };
+  return {
+    visible: () => doc.visibilityState !== 'hidden',
+    onChange: (cb) => {
+      doc.addEventListener('visibilitychange', cb);
+      return () => doc.removeEventListener('visibilitychange', cb);
+    },
+  };
+}
+
 export interface HubStoreOptions {
   debounceMs?: number;
   timers?: TimerApi;
+  /** 창이 보이는지(기본 document.visibilityState) — 테스트가 바꿔 끼워요 */
+  pageVisibility?: PageVisibility;
   onError?: (message: string) => void;
   onInfo?: (message: string) => void;
 }
@@ -146,6 +170,11 @@ export class HubStore {
   /** 읽는 중인 usage.summary — 그 사이 또 오면 끝난 뒤 한 번 더(뒤따르는 읽기) */
   #usageInflight: Promise<void> | undefined;
   #usageAgain = false;
+  /** 사용량 탭이 보이는 동안 잔여량을 다시 묻는 타이머(USAGE_QUOTA_POLL_MS마다) */
+  #usagePoll: unknown = undefined;
+  /** 창이 안 보여서(최소화·숨김) 잔여량 묻기를 건너뛰었는지 — 다시 보이면 한 번 물어요 */
+  #usagePollMissed = false;
+  #page: PageVisibility;
   /** 옛 데몬(resume.sessions 없음)이라 resume.runNow로 물러났다고 이미 알렸는지 — 한 번만 */
   #toldOldResume = false;
   /** 옛 데몬이 세션 재개 프롬프트를 버린다고 이미 알렸는지 — 한 번만 */
@@ -165,6 +194,7 @@ export class HubStore {
   constructor(conn: HubConnection, opts: HubStoreOptions = {}) {
     this.#conn = conn;
     this.#opts = opts;
+    this.#page = opts.pageVisibility ?? documentVisibility();
     this.#debouncer = new TopicDebouncer((t) => void this.refresh(t), opts.debounceMs ?? 150, opts.timers);
   }
 
@@ -200,12 +230,14 @@ export class HubStore {
         if (connected) void this.refreshAll();
       }),
       this.#conn.onStatusChange(() => this.#emit(['connection'])),
+      this.#page.onChange(() => this.#onPageVisibility()),
     );
     if (this.#conn.connected) void this.refreshAll();
   }
 
   dispose(): void {
     this.#debouncer.dispose();
+    this.#stopUsagePoll();
     for (const u of this.#unsubs.splice(0)) u();
   }
 
@@ -224,9 +256,14 @@ export class HubStore {
     if (topics.has('pinned')) jobs.push(this.#loadPinned());
     if (topics.has('tasks')) jobs.push(this.#loadTasks());
     if (topics.has('usage')) {
-      // 사용량 탭이 보일 때만. 연결될 때(전부 읽기)는 탭을 연 것처럼 잔여량도 한 번 물어요
-      if (this.#usageVisible) jobs.push(includeAutostart ? this.openUsage() : this.refreshUsage());
-      else this.#usageStale = true;
+      // 사용량 탭이 보일 때만. 연결될 때(전부 읽기)는 탭을 연 것처럼 잔여량도 한 번 물어요 — 창이 안 보이면 다시 보일 때로 미뤄요
+      if (!this.#usageVisible) this.#usageStale = true;
+      else if (!includeAutostart) jobs.push(this.refreshUsage());
+      else if (this.#page.visible()) jobs.push(this.openUsage());
+      else {
+        this.#usagePollMissed = true;
+        jobs.push(this.refreshUsage());
+      }
     }
     if (includeAutostart) jobs.push(this.#loadAutostart());
     if (includeAutostart) jobs.push(this.#loadUpdate());
@@ -242,11 +279,47 @@ export class HubStore {
 
   // ---- 사용량(D57) ----
 
-  /** 사용량 탭이 보이는지 알려 줘요. 보이게 되면 요약을 다시 읽고 잔여량을 한 번 물어요 */
+  /**
+   * 사용량 탭이 보이는지 알려 줘요(칸막이에 보이는 칸 포함). 보이게 되면 요약을 다시 읽고 잔여량을 한 번 물어요.
+   * 보이는 동안은 USAGE_QUOTA_POLL_MS마다 refreshQuota(false) — 데몬이 에이전트별 간격(Claude 5분·나머지 10분)으로 다시 걸러요. 안 보이면 멈춰요.
+   * 탭이 보여도 창이 최소화·숨김이면(document.visibilityState) 차례를 건너뛰고, 창이 다시 보이면 한 번 물어요(아무도 안 볼 때 claude.exe를 띄우지 않게)
+   */
   setUsageVisible(visible: boolean): void {
     if (this.#usageVisible === visible) return;
     this.#usageVisible = visible;
-    if (visible) void this.openUsage();
+    this.#usagePollMissed = false;
+    if (visible) {
+      void this.openUsage();
+      this.#scheduleUsagePoll();
+    } else this.#stopUsagePoll();
+  }
+
+  #scheduleUsagePoll(): void {
+    this.#stopUsagePoll();
+    const timers = this.#opts.timers ?? defaultTimers;
+    this.#usagePoll = timers.setTimeout(() => {
+      this.#usagePoll = undefined;
+      if (!this.#usageVisible) return;
+      // 창이 안 보이면 건너뛰고 표시만(다시 보이면 한 번). 끊긴 동안도 묻지 않아요(다시 연결되면 refresh가 탭을 연 것처럼 한 번 물어요)
+      if (!this.#page.visible()) this.#usagePollMissed = true;
+      else if (this.#conn.connected) void this.refreshQuota(false);
+      this.#scheduleUsagePoll();
+    }, USAGE_QUOTA_POLL_MS);
+  }
+
+  /** 창이 다시 보이면 — 안 보이는 동안 건너뛴 차례가 있었을 때만 지금 한 번 묻고 5분을 거기서 다시 세요 */
+  #onPageVisibility(): void {
+    if (!this.#usageVisible || !this.#usagePollMissed || !this.#page.visible()) return;
+    if (!this.#conn.connected) return;
+    this.#usagePollMissed = false;
+    void this.refreshQuota(false);
+    this.#scheduleUsagePoll();
+  }
+
+  #stopUsagePoll(): void {
+    if (this.#usagePoll === undefined) return;
+    (this.#opts.timers ?? defaultTimers).clearTimeout(this.#usagePoll);
+    this.#usagePoll = undefined;
   }
 
   /** 안 보일 때 'usage' 알림이 와서 미룬 읽기가 있는지 */
@@ -254,9 +327,10 @@ export class HubStore {
     return this.#usageStale;
   }
 
-  /** 탭을 열 때 — 요약을 다시 읽고 refreshQuota({force:false}) 한 번(데몬이 10분 간격으로 걸러요) */
+  /** 탭을 열 때 — 요약을 다시 읽고 refreshQuota({force:false}) 한 번(데몬이 에이전트별 간격으로 걸러요) */
   async openUsage(): Promise<void> {
     if (!this.#conn.connected) return;
+    this.#usagePollMissed = false;
     await Promise.all([this.refreshUsage(), this.refreshQuota(false)]);
   }
 
@@ -330,7 +404,7 @@ export class HubStore {
   }
 
   /**
-   * 한도를 에이전트 자체 로그인으로 다시 물어요(usage.refreshQuota). Claude는 물을 길이 없어 데몬이 마지막 값만 다시 읽어요. force는 단추, 탭 열기는 false(데몬이 간격으로 걸러요).
+   * 한도를 에이전트 자체 로그인으로 다시 물어요(usage.refreshQuota — Claude는 Claude Code CLI). force는 단추, 탭 열기·보이는 동안 5분마다는 false(데몬이 간격으로 걸러요).
    * 결과는 지금 요약에 바로 끼워요. 단추로 누른 것만 결과를 알리고, 탭 열기 때의 실패는 조용히(카드의 error 줄로 보여요).
    */
   async refreshQuota(force: boolean): Promise<void> {
@@ -346,12 +420,9 @@ export class HubStore {
         const refreshed = Array.isArray(r?.refreshed) ? r.refreshed : [];
         const names = (list: readonly string[]) => list.map((a) => AGENT_LABEL[a as keyof typeof AGENT_LABEL] ?? a).join(', ');
         const failed = quotas.filter((q) => refreshed.includes(q.agent) && q.error).map((q) => q.agent);
-        // Claude는 서버에 물을 길이 없어요(refreshed에 안 들어요) — «확인했다»고 하지 않고 그대로 알려요
-        const askable = filterAgents(agent).filter((a) => a !== 'claude');
         if (failed.length) this.#opts.onError?.(t('usage.info.refreshFailed', names(failed)));
         else if (refreshed.length) this.#opts.onInfo?.(t('usage.info.refreshed', names(refreshed)));
-        else if (askable.length === 0) this.#opts.onInfo?.(t('usage.info.claudeReread'));
-        else this.#opts.onInfo?.(t('usage.info.refreshSkipped', names(askable)));
+        else this.#opts.onInfo?.(t('usage.info.refreshSkipped', names(filterAgents(agent))));
       }
     } catch (e) {
       const code = typeof e === 'object' && e !== null ? (e as { code?: unknown }).code : undefined;

@@ -2,9 +2,11 @@
 // 데몬이 역할 워크스페이스에 쓰는 window.title(daemon/src/workspaces.ts roleWindowTitle)의 ${mark42Session}을 채워요:
 // VS Code 기본 명령 registerWindowTitleVariable로 변수를 컨텍스트 키에 묶고, setContext로 값을 넣어요(앱 패치 없이).
 // 세션은 이 창에 묶인 것(Mark42가 열어 준 세션 — window.sessionBound)이에요. 창을 다시 불러 확장이 잊었으면 데몬의 창 목록에서 찾아요.
+// 같은 값 뒤에 잠깐 보이지 않는 표식(폭 없는 글자)을 붙여 OS 키 전송기가 이 창 HWND를 찾게 해요(withMarker — sender.ts FIND).
 import * as vscode from 'vscode';
 import type { AgentKind, SessionSummary } from '@mark42/protocol';
 import type { DaemonClient } from './daemonClient.ts';
+import { encodeTitleMarker } from './lib/sendkeys.ts';
 import type { Logger } from './log.ts';
 
 export const TITLE_VARIABLE = 'mark42Session';
@@ -39,6 +41,8 @@ export class WindowTitle implements vscode.Disposable {
   #label: string | undefined;
   #labelFor: string | undefined;
   #seq = 0;
+  /** 지금 제목에 붙어 있는 표식(폭 없는 글자) — refresh가 덮어쓰지 않게 늘 뒤에 붙여요 */
+  #marker: string | undefined;
 
   constructor(o: WindowTitleOptions) {
     this.#o = o;
@@ -65,16 +69,44 @@ export class WindowTitle implements vscode.Disposable {
     return this.#label;
   }
 
+  async #register(): Promise<void> {
+    if (this.#registered) return;
+    await vscode.commands.executeCommand('registerWindowTitleVariable', TITLE_VARIABLE, TITLE_CONTEXT_KEY);
+    this.#registered = true;
+  }
+
+  #value(): string {
+    return titleValue(this.#label ?? '') + (this.#marker ?? '');
+  }
+
+  /**
+   * 창 제목 뒤에 보이지 않는 표식(비트 → U+200B/U+200C)을 잠깐 붙여요 — 전송기가 이 창 HWND를 제목으로 찾는 동안만(1.5초 남짓).
+   * 되돌리는 함수를 돌려줘요. 그사이 refresh가 와도 이름만 바꾸고 표식은 지켜요(되돌릴 때 새 이름으로 다시 써요).
+   * 에이전트 창이 아니면(역할 워크스페이스의 ${mark42Session} 틀이 없어요) undefined.
+   */
+  async withMarker(bits: string): Promise<(() => Promise<void>) | undefined> {
+    if (!this.#o.agent()) return undefined;
+    const marker = encodeTitleMarker(bits);
+    await this.#register();
+    this.#marker = marker;
+    await vscode.commands.executeCommand('setContext', TITLE_CONTEXT_KEY, this.#value());
+    let restored = false;
+    return async () => {
+      if (restored) return;
+      restored = true;
+      if (this.#marker !== marker) return; // 더 새 표식이 있어요
+      this.#marker = undefined;
+      await vscode.commands.executeCommand('setContext', TITLE_CONTEXT_KEY, this.#value());
+    };
+  }
+
   /** 세션이 묶였을 때·세션 목록이 바뀌었을 때·데몬에 다시 붙었을 때 불러요. 실패해도 창에는 영향 없어요(제목만 그대로). */
   async refresh(): Promise<void> {
     const agent = this.#o.agent();
     if (!agent) return;
     const seq = ++this.#seq;
     try {
-      if (!this.#registered) {
-        await vscode.commands.executeCommand('registerWindowTitleVariable', TITLE_VARIABLE, TITLE_CONTEXT_KEY);
-        this.#registered = true;
-      }
+      await this.#register();
       const api = this.#o.daemon.api;
       if (!api) return; // 끊긴 동안은 마지막 이름을 그대로
       let id = this.#o.sessionId();
@@ -95,8 +127,8 @@ export class WindowTitle implements vscode.Disposable {
       this.#labelFor = id;
       if (label === this.#label) return;
       this.#label = label;
-      // 창 제목 틀은 «[Mk42 Claude${mark42Session}] …» — 이름이 있을 때만 «: 이름»
-      await vscode.commands.executeCommand('setContext', TITLE_CONTEXT_KEY, titleValue(label));
+      // 창 제목 틀은 «[Mk42 Claude${mark42Session}] …» — 이름이 있을 때만 «: 이름»(표식을 붙이는 중이면 그 뒤에 표식)
+      await vscode.commands.executeCommand('setContext', TITLE_CONTEXT_KEY, this.#value());
     } catch (e) {
       this.#o.log.debug(`window title: ${e instanceof Error ? e.message : String(e)}`);
     }

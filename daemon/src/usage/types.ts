@@ -107,8 +107,8 @@ export interface QuotaReader {
   /** 네트워크 없이 마지막으로 남은 값(Claude ~/.claude.json, Codex 기록 파일). 없으면 undefined */
   passive(): Promise<AgentQuota | undefined>;
   /**
-   * 에이전트 자체 로그인으로 서버에 다시 묻기(Codex app-server account/rateLimits/read, `agy usage --json`) — 사용자가 허용한 2단계(D57).
-   * 조회 경로가 없는 에이전트(Claude)는 없음. 리셋권을 쓰는 요청은 절대 보내지 않아요.
+   * 에이전트 자체 로그인으로 서버에 다시 묻기(Claude Code CLI get_usage 제어 요청, Codex app-server account/rateLimits/read, `agy usage --json`)
+   * — 사용자가 허용한 2단계(D57). 조회 경로가 없는 에이전트는 없음. 리셋권을 쓰는 요청은 절대 보내지 않아요.
    */
   refresh?(): Promise<AgentQuota>;
 }

@@ -6,11 +6,13 @@ import { basename, join } from 'node:path';
 import {
   AGENT_KINDS,
   agentOfRole,
+  CAPABILITY_OPEN_PIPELINE,
   CAPABILITY_QUIT_FOR_UPDATE,
   ErrorCode,
   isAgentKind,
   isAgentRole,
   isWindowRole,
+  OPEN_PROGRESS_STAGES,
   PROTOCOL_VERSION,
   RpcError,
   RpcPeer,
@@ -38,6 +40,7 @@ import {
   type HelloResult,
   type HubTheme,
   type Mk42UpdateInstallResult,
+  type OpenProgressStage,
   type Mk42UpdateStatus,
   type ParamsOf,
   type PinnedSession,
@@ -65,6 +68,7 @@ import { folderIdFor, normalizePath, pathKey, samePath } from '@mark42/protocol/
 import type { LiveSession, SessionIndexer } from './indexers/types.ts';
 import { LaunchError, type AppLauncherLike, type LaunchOutcome, type Mark42AppState } from './launcher.ts';
 import { compareVersions } from './extensions.ts';
+import { FOCUS_HOLD_MS, FOCUS_RELAUNCH_MAX_MS, FOREGROUND_TURN_WAIT_MS, ForegroundLane, KEYS_HOLD_MAX_MS } from './foregroundLane.ts';
 import { atomicWriteFile } from './fsutil.ts';
 import { GitCloneError, removePartialClone, runGitClone, type GitCloneFn } from './gitClone.ts';
 import { createMemoryLogger, errMsg, type Logger } from './log.ts';
@@ -80,7 +84,9 @@ import {
   type OpenOutcome,
   type ResumeDeps,
   type ResumeOutcome,
+  type ResumeProgress,
   type ResumeRun,
+  type ResumeSkip,
   type SessionResumeItem,
 } from './resume.ts';
 import { DAEMON_VERSION } from './version.ts';
@@ -151,6 +157,15 @@ export interface ReportedResult {
   windowId?: string;
 }
 
+/** 진행 창 목록에 넣을 재개 항목 하나(launchProgress.ts beginBatch) */
+export interface ResumeBatchItem {
+  pinId: string;
+  folderPath: string;
+  agent: AgentKind;
+  title?: string;
+  skip?: { reason: ResumeSkip['reason']; detail?: string };
+}
+
 export interface DaemonCoreOptions {
   home: string;
   registry: Registry;
@@ -207,8 +222,16 @@ export interface DaemonCoreOptions {
     summary(p: UsageSummaryParams): Promise<UsageSummary>;
     refreshQuota(p: UsageRefreshParams): Promise<UsageRefreshResult>;
   };
-  /** 창이 hello했어요 — C3 준비 진행의 «창 여는 중»을 끝내요(launchProgress.ts) */
+  /** 창이 hello했어요 — C3 준비 진행의 «창 여는 중»을 끝내고 진행 창 목록의 그 창을 «세션 여는 중»으로(launchProgress.ts) */
   onWindowHello?: (w: WindowInfo & { windowId: string }) => void;
+  /** 재개 진행 창 목록(launchProgress.ts beginBatch, 2026-12-11) — 재개 한 번마다 사전 확인 직후 */
+  resumeProgress?: { beginBatch(items: ResumeBatchItem[], o?: { resultTimeoutMs?: number }): ResumeProgress };
+  /** 창이 알린 재개 열기 단계(window.openProgress, 검사한 값) — 진행 창 목록에 */
+  onOpenProgress?: (p: { requestId: string; stage: OpenProgressStage; detail?: string }) => void;
+  /** 전경 차례(시험에서 바꿔 끼워요). 기본은 코어마다 새로 */
+  foregroundLane?: ForegroundLane;
+  /** window.foregroundTurn을 기다려 주는 시간(기본 FOREGROUND_TURN_WAIT_MS, 시험용) */
+  foregroundTurnWaitMs?: number;
   /** update.* — Mk42 자체 업데이트(updater.ts, 계약 C4). 없으면 state disabled */
   mk42Update?: {
     status(): Mk42UpdateStatus;
@@ -291,6 +314,9 @@ function windowCapabilities(v: unknown): string[] | undefined {
 }
 
 const sleepMs = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/** window.openProgress detail 상한(설정 명령 등) */
+const OPEN_PROGRESS_DETAIL_MAX = 40;
 
 /** 받는 에이전트 이름 — 오류 문구에 쓰는 목록(claude|codex|antigravity) */
 const AGENT_KIND_LIST = AGENT_KINDS.join('|');
@@ -476,6 +502,15 @@ export class DaemonCore {
   #pendingEditor = new Map<string, PendingEditor>();
   #results = new Map<string, ReportedResult>();
   #resultListeners: ((r: ReportedResult) => void)[] = [];
+  /** 요청마다 창이 마지막으로 알린 재개 열기 단계(window.openProgress, 최대 500개) */
+  #openStages = new Map<string, { stage: OpenProgressStage; detail?: string; at: number }>();
+  /** 단계·결과 보고가 바뀐 요청을 알려 줘요(waitForOpenStage) */
+  #stageListeners = new Set<(requestId: string) => void>();
+  /** slotId → 그 슬롯 창의 hello를 기다리는 쪽(waitForWindowHello) */
+  #helloWaiters = new Map<string, Set<(capabilities: string[] | undefined) => void>>();
+  /** 전경 차례(foregroundLane.ts) — 재개의 창 띄우기·앞으로 가져오기·창의 키 입력 묶음 */
+  #lane: ForegroundLane;
+  #focusSeq = 0;
   #topics = new Set<StateTopic>();
   #stateTimer: ReturnType<typeof setTimeout> | undefined;
   #handlers: HandlerTable;
@@ -508,6 +543,7 @@ export class DaemonCore {
     this.#newId = opts.newId ?? defaultIdGenerator();
     this.#now = opts.now ?? Date.now;
     this.#hubPrefs = new HubPrefsStore(this.home, this.#log.child('hub-prefs'));
+    this.#lane = opts.foregroundLane ?? new ForegroundLane({ log: this.#log.child('lane') });
     this.#handlers = this.#buildHandlers();
   }
 
@@ -591,6 +627,76 @@ export class DaemonCore {
     });
   }
 
+  /** 전경 차례(시험·진단용) */
+  get foregroundLane(): ForegroundLane {
+    return this.#lane;
+  }
+
+  /**
+   * 그 슬롯 창의 hello를 기다려요 — 이미 붙어 있으면 바로. 창 기능(capabilities)을 주고, 시간 초과면 undefined.
+   * 재개가 창마다 파이프라인(CAPABILITY_OPEN_PIPELINE)인지 옛 창인지 정해요.
+   */
+  waitForWindowHello(slotId: string, timeoutMs: number): Promise<{ capabilities?: string[] } | undefined> {
+    const of = (caps: string[] | undefined) => (caps ? { capabilities: [...caps] } : {});
+    const c = this.#findClients((x) => x.window !== undefined && isAgentRole(x.window.role) && x.window.slotId === slotId)[0];
+    if (c?.window) return Promise.resolve(of(c.window.capabilities));
+    return new Promise((resolve) => {
+      let set = this.#helloWaiters.get(slotId);
+      if (!set) {
+        set = new Set();
+        this.#helloWaiters.set(slotId, set);
+      }
+      const onHello = (caps: string[] | undefined) => {
+        clearTimeout(t);
+        resolve(of(caps));
+      };
+      const drop = () => {
+        const cur = this.#helloWaiters.get(slotId);
+        cur?.delete(onHello);
+        if (cur?.size === 0) this.#helloWaiters.delete(slotId);
+      };
+      const t = setTimeout(() => {
+        drop();
+        resolve(undefined);
+      }, timeoutMs);
+      t.unref?.();
+      set.add(onHello);
+    });
+  }
+
+  /** 그 요청이 마지막으로 알린 재개 열기 단계(window.openProgress) */
+  openStage(requestId: string): { stage: OpenProgressStage; detail?: string } | undefined {
+    const s = this.#openStages.get(requestId);
+    return s ? { stage: s.stage, ...(s.detail ? { detail: s.detail } : {}) } : undefined;
+  }
+
+  /**
+   * 그 요청의 창이 stage(또는 그 뒤 단계)를 알릴 때까지 — 결과 보고가 먼저 와도 닿은 걸로 봐요. 닿았으면 true, 시간 초과면 false.
+   * 재개는 'panel'에서 다음 창으로 넘어가요.
+   */
+  waitForOpenStage(requestId: string, stage: OpenProgressStage, timeoutMs: number): Promise<boolean> {
+    const want = OPEN_PROGRESS_STAGES.indexOf(stage);
+    const reached = () => {
+      const s = this.#openStages.get(requestId);
+      return (s !== undefined && OPEN_PROGRESS_STAGES.indexOf(s.stage) >= want) || this.#results.has(requestId);
+    };
+    if (reached()) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const onChange = (id: string) => {
+        if (id !== requestId || !reached()) return;
+        clearTimeout(t);
+        this.#stageListeners.delete(onChange);
+        resolve(true);
+      };
+      const t = setTimeout(() => {
+        this.#stageListeners.delete(onChange);
+        resolve(false);
+      }, timeoutMs);
+      t.unref?.();
+      this.#stageListeners.add(onChange);
+    });
+  }
+
   /** 연결된 Mark42 에이전트 창이 그 세션을 들고 있는지(hello·sessionBound 기준) */
   heldByWindow(agent: AgentKind, sessionId: string): boolean {
     return [...this.#clients.values()].some(
@@ -617,7 +723,8 @@ export class DaemonCore {
 
   // ---- 공개 동작 (RPC 핸들러와 재개가 같이 써요)
 
-  async openWindow(p: WindowOpenParams, extra?: OpenExtra): Promise<OpenOutcome> {
+  /** o.guardFocus = 재개에서 불러요 — 창을 앞으로 가져오기 전에 전경 차례('focus')를 받아요(다른 창의 키 입력 도중에 끼어들지 않게) */
+  async openWindow(p: WindowOpenParams, extra?: OpenExtra, o?: { guardFocus?: boolean }): Promise<OpenOutcome> {
     const role = p.role;
     if (!isWindowRole(role)) throw invalid(`unknown role ${String(role)}`);
     if (role === 'hub') {
@@ -652,12 +759,14 @@ export class DaemonCore {
         ...(extra?.prompt !== undefined ? { prompt: extra.prompt } : {}),
         autoSend: extra?.autoSend ?? false,
         ...(extra?.applySettings ? { applySettings: true } : {}),
+        foregroundLane: true,
       });
+      const focus = (c: Client) => void (o?.guardFocus ? this.#focusGuarded(c) : this.#focus(c));
       // 1) 그 세션을 든 창이 있으면 포커스만 — 이미 그 창에서 돌고 있으니 재개 프롬프트를 다시 넣지 않아요
       const bySession = this.#findClients((c) => c.window?.role === role && c.window.sessionId === sessionId)[0];
       if (bySession?.window) {
         if (extra) this.#log.info(`session ${sessionId} already held by ${bySession.window.windowId}; focus only`);
-        void this.#focus(bySession);
+        focus(bySession);
         return { status: 'focused', windowId: bySession.window.windowId, slotId: bySession.window.slotId };
       }
       // 2) 그 세션에 묶인 슬롯이 있으면 그 슬롯, 없으면 새 슬롯(다시 시작 중이면 슬롯을 만들기 전에 거절 — 빈 슬롯 기록이 남지 않게)
@@ -668,7 +777,10 @@ export class DaemonCore {
       if (bySlot?.window) {
         const op = openParams();
         bySlot.peer.notify('agent.openSession', op);
-        void this.#focus(bySlot);
+        // 옛 창(파이프라인 능력 없음)은 openSession 뒤 포커스를 10초만 기다려요 — 지킨 포커스는 앞 창의 'spawn' 차례에 밀려 그걸 넘길 수
+        // 있으니 바로 앞으로 가져와요(이번 변경 전처럼). 그 창의 키 입력은 재개 루프의 옛 창 'keys' 차례가 따로 줄 세워요
+        if (bySlot.window.capabilities?.includes(CAPABILITY_OPEN_PIPELINE)) focus(bySlot);
+        else void this.#focus(bySlot);
         return { status: 'focused', windowId: bySlot.window.windowId, slotId: slot.slotId, requestId: op.requestId };
       }
       const op = openParams();
@@ -697,6 +809,7 @@ export class DaemonCore {
       ...(extra?.prompt !== undefined ? { prompt: extra.prompt } : {}),
       autoSend: extra?.autoSend ?? false,
       ...(extra?.applySettings ? { applySettings: true } : {}),
+      foregroundLane: true,
     });
     await this.#launchSlot(slot, role);
     return { status: 'launched', slotId: slot.slotId, requestId };
@@ -747,6 +860,8 @@ export class DaemonCore {
 
   #runResume(start: (deps: ResumeDeps) => ResumeRun): ResumeRun {
     const keys: string[] = [];
+    const resultTimeoutMs = this.#opts.resumeResultTimeoutMs ?? this.registry.settings.resumeResultTimeoutMs ?? 120_000;
+    const progress = this.#opts.resumeProgress;
     const run = start({
       pinned: () => this.registry.data.pinned,
       live: (agent) => this.#live(agent),
@@ -759,10 +874,28 @@ export class DaemonCore {
         const key = `${agentOfRole(params.role) ?? params.role}:${params.sessionId ?? ''}`;
         this.#resuming.add(key);
         keys.push(key);
-        return this.openWindow(params, extra);
+        return this.openWindow(params, extra, { guardFocus: true });
       },
       waitResult: (requestId, ms) => this.waitForResult(requestId, ms),
-      resultTimeoutMs: this.#opts.resumeResultTimeoutMs ?? this.registry.settings.resumeResultTimeoutMs ?? 120_000,
+      resultTimeoutMs,
+      lane: this.#lane,
+      waitHello: (slotId, ms) => this.waitForWindowHello(slotId, ms),
+      waitStage: (requestId, stage, ms) => this.waitForOpenStage(requestId, stage, ms),
+      ...(progress
+        ? {
+            progress: (entries) =>
+              progress.beginBatch(
+                entries.map((e) => ({
+                  pinId: e.pin.id,
+                  folderPath: e.pin.folderPath,
+                  agent: e.pin.agent,
+                  ...(e.pin.label?.trim() ? { title: e.pin.label.trim() } : {}),
+                  ...(e.skip ? { skip: { reason: e.skip.reason, ...(e.skip.detail ? { detail: e.skip.detail } : {}) } } : {}),
+                })),
+                { resultTimeoutMs },
+              ),
+          }
+        : {}),
       log: this.#log.child('resume'),
       gapMs: this.#opts.resumeGapMs ?? this.registry.settings.resumeLaunchGapMs ?? 1000,
     });
@@ -776,6 +909,7 @@ export class DaemonCore {
   /**
    * 재개 차례 — 데몬 전체에서 한 번에 한 재개만 창을 띄우거나 앞으로 가져와요(2026-12-07 검토). 받은 함수를 부르면 다음 차례로.
    * 사전 확인(planned·preSkipped)은 차례와 상관없이 바로라 resume.sessions 응답은 늦어지지 않아요.
+   * 2026-12-11부터 재개는 띄우기를 다 돌면(결과 보고 전에) 돌려줘요 — 창끼리 포커스는 전경 차례(#lane)가 지켜요.
    */
   #resumeTurn(): Promise<() => void> {
     let release!: () => void;
@@ -803,11 +937,14 @@ export class DaemonCore {
     return s ? { ...(s.model ? { model: s.model } : {}), ...(s.effort ? { effort: s.effort } : {}) } : undefined;
   }
 
-  /** 그 세션을 든 Mark42 에이전트 창을 앞으로 가져와요(있었으면 true) — 프롬프트는 보내지 않아요 */
-  #focusSession(agent: AgentKind, sessionId: string): boolean {
+  /**
+   * 그 세션을 든 Mark42 에이전트 창을 앞으로 가져와요(있었으면 true) — 프롬프트는 보내지 않아요.
+   * 앞으로 가져오기(exe 다시 실행)가 끝날 때 풀려요 — 재개는 그때까지 'focus' 차례를 들어요
+   */
+  async #focusSession(agent: AgentKind, sessionId: string): Promise<boolean> {
     const c = this.#findClients((x) => x.window !== undefined && agentOfRole(x.window.role) === agent && x.window.sessionId === sessionId)[0];
     if (!c) return false;
-    void this.#focus(c);
+    await this.#focus(c);
     return true;
   }
 
@@ -983,6 +1120,24 @@ export class DaemonCore {
     } catch (e) {
       // 같은 버전 설치본이 없으면 다른 버전으로 열면 창이 하나 더 떠요 — 포커스는 포기해요
       this.#log.warn(`focus ${w.windowId} skipped: ${errMsg(e)}`);
+    }
+  }
+
+  /**
+   * 재개가 창을 앞으로 가져올 때 — 독점 'focus' 차례를 먼저 받아요(다른 창이 키를 보내는 중이면 끝날 때까지). 앞으로 가져오기(exe 다시 실행 —
+   * 준비·Code.exe CLI까지 몇 초)가 끝날 때까지 들고, 그 뒤 FOCUS_HOLD_MS 더 들다가 풀어요(그 창이 앞으로 나오는 동안 다른 창의 띄우기·키 입력을
+   * 미뤄요). 다시 실행이 FOCUS_RELAUNCH_MAX_MS를 넘기면 상한에서 풀려요.
+   */
+  async #focusGuarded(c: Client): Promise<void> {
+    const hold = await this.#lane.acquireExclusive('focus', { requestId: `focus:${c.id}:${++this.#focusSeq}` }, FOCUS_RELAUNCH_MAX_MS);
+    if (!this.#clients.has(c.id)) {
+      hold();
+      return;
+    }
+    try {
+      await this.#focus(c);
+    } finally {
+      setTimeout(hold, FOCUS_HOLD_MS).unref?.();
     }
   }
 
@@ -1338,7 +1493,7 @@ export class DaemonCore {
       const rec = this.registry.data.slots.find((s) => s.slotId === w.slotId);
       const slot = { slotId: w.slotId, folderPath: rec?.folderPath ?? w.folderPath };
       const sessionId = w.sessionId ?? rec?.sessionId;
-      if (sessionId) this.#queueAgent(slot.slotId, { requestId: this.#newId('request'), agent, sessionId, autoSend: false });
+      if (sessionId) this.#queueAgent(slot.slotId, { requestId: this.#newId('request'), agent, sessionId, autoSend: false, foregroundLane: true });
       await this.#launchSlot(slot, w.role, appVersion, 'mark42');
       return;
     }
@@ -1423,6 +1578,8 @@ export class DaemonCore {
 
   #detach(client: Client): void {
     if (!this.#clients.delete(client.id)) return;
+    // 그 창이 들었거나 기다리던 전경 차례(키 입력 묶음)를 풀어요
+    this.#lane.releaseClient(client.id);
     if (client.window) {
       this.#log.info(`window ${client.window.windowId} (${client.window.role}) disconnected`);
       this.markChanged('windows');
@@ -1482,7 +1639,40 @@ export class DaemonCore {
       this.markChanged('windows');
       return;
     }
+    if (method === 'window.openProgress') {
+      this.#openProgress(client, params);
+      return;
+    }
+    if (method === 'window.foregroundRelease') {
+      const requestId = params.requestId;
+      if (!client.window || typeof requestId !== 'string' || !requestId || requestId.length > 64) return;
+      // 그 창이 든(기다리던) 차례만 — 다른 창의 키 차례나 재개 루프의 띄우기 차례는 결과 보고·재개 루프가 풀어요
+      this.#lane.releaseFor(requestId, { clientId: client.id });
+      return;
+    }
     this.#log.debug(`ignored notification ${method}`);
+  }
+
+  /** window.openProgress — 값을 검사해 기록하고(다음 창으로 넘어가는 때) 진행 창 목록에 알려요 */
+  #openProgress(client: Client, params: Record<string, unknown>): void {
+    const w = client.window;
+    const requestId = params.requestId;
+    const stage = params.stage;
+    if (!w || typeof requestId !== 'string' || !requestId || requestId.length > 64) return;
+    if (typeof stage !== 'string' || !(OPEN_PROGRESS_STAGES as readonly string[]).includes(stage)) return;
+    const raw = typeof params.detail === 'string' ? params.detail.replace(/[\x00-\x1f\x7f]+/g, ' ').trim() : '';
+    const detail = raw ? raw.slice(0, OPEN_PROGRESS_DETAIL_MAX) : undefined;
+    const st = stage as OpenProgressStage;
+    this.#openStages.delete(requestId);
+    this.#openStages.set(requestId, { stage: st, ...(detail ? { detail } : {}), at: this.#now() });
+    if (this.#openStages.size > 500) this.#openStages.delete(this.#openStages.keys().next().value!);
+    this.#log.info(`open ${requestId} stage=${st}${detail ? ` (${detail})` : ''} ${w.windowId}`);
+    for (const cb of [...this.#stageListeners]) cb(requestId);
+    try {
+      this.#opts.onOpenProgress?.({ requestId, stage: st, ...(detail ? { detail } : {}) });
+    } catch (e) {
+      this.#log.warn(`onOpenProgress failed: ${errMsg(e)}`);
+    }
   }
 
   /**
@@ -1643,6 +1833,14 @@ export class DaemonCore {
       this.#opts.onWindowHello?.({ ...info });
     } catch (e) {
       this.#log.warn(`onWindowHello failed: ${errMsg(e)}`);
+    }
+    // 재개가 이 슬롯 창의 hello를 기다리고 있으면(파이프라인 창인지 정해요)
+    if (agent && info.slotId) {
+      const waiters = this.#helloWaiters.get(info.slotId);
+      if (waiters) {
+        this.#helloWaiters.delete(info.slotId);
+        for (const cb of waiters) cb(info.capabilities);
+      }
     }
     const result: HelloResult = { protocolVersion: PROTOCOL_VERSION, daemonVersion: DAEMON_VERSION, windowId };
     // 확장 호스트만 다시 시작한 창은 자기 세션을 몰라요 — 슬롯에 기록된 세션을 알려 줘요(창이 실어 보낸 게 있으면 그대로)
@@ -1953,8 +2151,36 @@ export class DaemonCore {
         const line = `result ${requestId} ok=${r.ok} ${r.detail ?? ''}`;
         if (r.ok) this.#log.info(line);
         else this.#log.warn(line);
+        // 그 요청의 전경 차례(키 입력 묶음·띄우기)를 풀고, 단계를 기다리던 재개도 넘어가요
+        this.#lane.releaseFor(requestId);
         for (const cb of this.#resultListeners) cb(r);
+        for (const cb of [...this.#stageListeners]) cb(requestId);
         return {};
+      },
+      'window.foregroundTurn': async (p, c) => {
+        const requestId = reqString(p.requestId, 'requestId');
+        if (requestId.length > 64) throw invalid('requestId too long');
+        if (!c.window) throw invalid('only a window may ask for the foreground turn');
+        // 차례만 줄 세워요 — 창을 앞으로 가져오는 건 창(키 보내는 쪽)이 스스로 해요(데몬은 #focus·다시 실행을 하지 않아요)
+        const started = this.#now();
+        // 확장은 45초에 포기하고 차례 없이 보내요 — 그보다 먼저 줄에서 빼고 거절해요(포기한 창에 차례가 늦게 가 30초 동안 줄을 막지 않게)
+        const ac = new AbortController();
+        const waitMs = this.#opts.foregroundTurnWaitMs ?? FOREGROUND_TURN_WAIT_MS;
+        const timer = setTimeout(() => ac.abort(), waitMs);
+        timer.unref?.();
+        let hold;
+        try {
+          hold = await this.#lane.acquireExclusive('keys', { requestId, clientId: c.id }, KEYS_HOLD_MAX_MS, { signal: ac.signal });
+        } finally {
+          clearTimeout(timer);
+        }
+        if (hold.cancelled || !this.#clients.has(c.id)) {
+          hold();
+          if (ac.signal.aborted && this.#clients.has(c.id)) this.#log.warn(`foreground turn ${requestId} not granted within ${waitMs} ms`);
+          return { granted: false };
+        }
+        this.#log.info(`foreground turn ${requestId} → ${c.window.windowId} after ${this.#now() - started} ms (focused=${p.focused === true})`);
+        return { granted: true };
       },
     };
   }

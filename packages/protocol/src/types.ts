@@ -91,6 +91,12 @@ export interface WindowInfo {
 /** 창 기능: `app.quitForUpdate`를 받으면 앱을 끝내요(«다시 시작해서 적용», 2026-11-17 확장부터) */
 export const CAPABILITY_QUIT_FOR_UPDATE = 'app.quitForUpdate';
 
+/**
+ * 창 기능: 재개 열기 파이프라인(2026-12-11 확장부터) — agent.openSession의 foregroundLane을 알아듣고 단계(window.openProgress)를 알리며,
+ * 키 입력 전에 window.foregroundTurn으로 차례를 받아요. 이 기능을 알린 창은 데몬이 'panel' 단계에서 다음 창으로 넘어가요(옛 창은 결과 보고까지 기다림)
+ */
+export const CAPABILITY_OPEN_PIPELINE = 'agent.openPipeline';
+
 export type SessionStatus = 'idle' | 'busy' | 'waiting' | 'stopped';
 
 export interface SessionSummary {

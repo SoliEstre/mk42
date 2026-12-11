@@ -33,6 +33,7 @@
   "command.agentUpdate.apply": "Apply Agent Extension Update (Reload Extensions)",
   "command.agentUpdate.unverified": "Unverified New Agent Extension Version — Confirm Whether to Install",
   "command.update.check": "Check for Mk42 Updates",
+  "command.applyPendingSteps": "Apply Auto-Sent Commands That Were Not Applied",
   "view.sessions": "Sessions",
   "view.tasks": "Tasks",
   "view.runs": "Runs"

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
-import { ErrorCode, PINNED_PROMPT_MAX, PINNED_SESSION_PROMPTS_MAX, PROTOCOL_VERSION, RpcError } from '@mark42/protocol';
+import { CAPABILITY_OPEN_PIPELINE, ErrorCode, PINNED_PROMPT_MAX, PINNED_SESSION_PROMPTS_MAX, PROTOCOL_VERSION, RpcError, RpcPeer } from '@mark42/protocol';
 import { normalizePath } from '@mark42/protocol/paths';
 import { Registry } from '../src/registry.ts';
 import { DaemonCore, HUB_THEME_FILE, PipeServer } from '../src/server.ts';
@@ -12,10 +12,12 @@ import {
   delay,
   fakeLauncher,
   FakeIndexer,
+  memoryChannelPair,
   sequenceIds,
   tempDir,
   uniquePipeName,
   until,
+  wrapPeer,
   type SpawnCall,
   type TestClient,
 } from './helpers.ts';
@@ -653,4 +655,315 @@ test('extensions: checkUpdates without an updater is empty; an installed update 
   const got = w.waitFor('extensions.updated', (p) => p.ids.includes('openai.chatgpt'));
   ctx.core.notifyExtensionsUpdated(['openai.chatgpt']);
   assert.deepEqual(await got, { ids: ['openai.chatgpt'] });
+});
+
+// ---- 재개 열기 파이프라인(2026-12-11): 전경 차례·단계 알림·hello 기다리기
+
+/** 옵션을 바꾼 코어(메모리 채널) */
+async function laneCore(extra: Partial<ConstructorParameters<typeof DaemonCore>[0]> = {}, o: { tweakLauncher?: (l: ReturnType<typeof fakeLauncher>) => void } = {}) {
+  const t = tempDir();
+  const home = join(t.dir, 'home');
+  const project = join(t.dir, 'proj');
+  mkdirSync(project, { recursive: true });
+  const registry = await Registry.load(home);
+  const calls: SpawnCall[] = [];
+  const launcher = fakeLauncher(home, () => registry.settings, calls);
+  o.tweakLauncher?.(launcher);
+  const core = new DaemonCore({
+    home,
+    registry,
+    indexers: [new FakeIndexer('claude'), new FakeIndexer('codex')],
+    launcher,
+    newId: sequenceIds(),
+    stateDebounceMs: 20,
+    resumeGapMs: 0,
+    ...extra,
+  });
+  const clients: TestClient[] = [];
+  const attach = () => {
+    const [a, b] = memoryChannelPair();
+    core.attach(new RpcPeer(a), 'pipe');
+    const c = wrapPeer(new RpcPeer(b));
+    clients.push(c);
+    return c;
+  };
+  return {
+    core,
+    registry,
+    project,
+    calls,
+    attach,
+    async close() {
+      for (const c of clients) c.close();
+      await core.close();
+      t.cleanup();
+    },
+  };
+}
+
+test('window.foregroundTurn: granted at once when free, serialized between windows, never focuses; release / report / disconnect free it', async () => {
+  const c = await laneCore();
+  try {
+    const a = c.attach();
+    await a.hello({ role: 'agent-claude', slotId: 'sa', folderPath: c.project });
+    const b = c.attach();
+    await b.hello({ role: 'agent-claude', slotId: 'sb', folderPath: c.project });
+    const d = c.attach();
+    await d.hello({ role: 'agent-claude', slotId: 'sd', folderPath: c.project });
+    const before = c.calls.length;
+    assert.deepEqual(await a.request('window.foregroundTurn', { requestId: 'ra', focused: false }), { granted: true });
+    let bGot: unknown;
+    const bTurn = b.request('window.foregroundTurn', { requestId: 'rb', focused: true }).then((r) => (bGot = r));
+    await delay(30);
+    assert.equal(bGot, undefined, 'b waits while a types');
+    a.peer.notify('window.foregroundRelease', { requestId: 'ra' });
+    await bTurn;
+    assert.deepEqual(bGot, { granted: true });
+    // 결과 보고가 b의 차례를 풀어요
+    let dGot: unknown;
+    const dTurn = d.request('window.foregroundTurn', { requestId: 'rd', focused: true }).then((r) => (dGot = r));
+    await delay(20);
+    assert.equal(dGot, undefined);
+    await b.request('window.reportResult', { requestId: 'rb', ok: true, detail: 'send; steps 1, sent 1; verified 1' });
+    await dTurn;
+    assert.deepEqual(dGot, { granted: true });
+    // 연결이 끊기면 d의 차례가 풀려요
+    d.close();
+    await until(() => c.core.foregroundLane.snapshot().holds.length === 0, 2000, 'released on disconnect');
+    assert.equal(c.calls.length, before, 'the daemon never relaunches/focuses for a turn');
+    await assert.rejects(a.request('window.foregroundTurn', { requestId: 'x'.repeat(65), focused: true }), (e: RpcError) => e.code === ErrorCode.InvalidParams);
+  } finally {
+    await c.close();
+  }
+});
+
+test('window.foregroundTurn: a turn not granted within the server wait is withdrawn ({granted:false}, no phantom hold later)', async () => {
+  const c = await laneCore({ foregroundTurnWaitMs: 40 });
+  try {
+    const a = c.attach();
+    await a.hello({ role: 'agent-claude', slotId: 'sa', folderPath: c.project });
+    const b = c.attach();
+    await b.hello({ role: 'agent-claude', slotId: 'sb', folderPath: c.project });
+    assert.deepEqual(await a.request('window.foregroundTurn', { requestId: 'ra', focused: true }), { granted: true });
+    assert.deepEqual(await b.request('window.foregroundTurn', { requestId: 'rb', focused: true }), { granted: false });
+    assert.deepEqual(c.core.foregroundLane.snapshot().waiting, [], 'the waiter left the queue');
+    a.peer.notify('window.foregroundRelease', { requestId: 'ra' });
+    await until(() => c.core.foregroundLane.snapshot().holds.length === 0, 2000, 'released');
+    await delay(20);
+    assert.deepEqual(c.core.foregroundLane.snapshot(), { holds: [], waiting: [] }, 'b never gets a late hold');
+  } finally {
+    await c.close();
+  }
+});
+
+test('window.foregroundRelease only drops the sender’s own holds (another window or the resume loop keeps theirs)', async () => {
+  const c = await laneCore();
+  try {
+    const a = c.attach();
+    await a.hello({ role: 'agent-claude', slotId: 'sa', folderPath: c.project });
+    const b = c.attach();
+    await b.hello({ role: 'agent-claude', slotId: 'sb', folderPath: c.project });
+    const spawn = await c.core.foregroundLane.acquireShared('spawn', { requestId: 'rb' }, 10_000); // 재개 루프의 띄우기 차례
+    assert.deepEqual(await b.request('window.foregroundTurn', { requestId: 'rb', focused: true }), { granted: true });
+    a.peer.notify('window.foregroundRelease', { requestId: 'rb' }); // 다른 창이 b의 requestId로
+    await delay(20);
+    assert.equal(c.core.foregroundLane.snapshot().holds.length, 2, 'b’s key turn and the spawn hold stay');
+    b.peer.notify('window.foregroundRelease', { requestId: 'rb' });
+    await until(() => c.core.foregroundLane.snapshot().holds.length === 1, 2000, 'b released its own turn');
+    assert.deepEqual(c.core.foregroundLane.snapshot().holds, [{ kind: 'spawn', requestId: 'rb' }]);
+    spawn();
+  } finally {
+    await c.close();
+  }
+});
+
+test('resume focus: the focus hold lasts until the slow focus relaunch finishes (past FOCUS_HOLD_MS), then the grace', async () => {
+  const gate: { open?: () => void } = {};
+  const opened = new Promise<void>((r) => (gate.open = r));
+  let focusLaunches = 0;
+  const c = await laneCore(
+    { resumeResultTimeoutMs: 50 },
+    {
+      tweakLauncher: (l) => {
+        const realLaunch = l.launch.bind(l);
+        l.launch = async (req) => {
+          if (req.exactVersion) {
+            focusLaunches++;
+            await opened; // 다시 실행 준비가 오래 걸려요
+          }
+          return realLaunch(req);
+        };
+      },
+    },
+  );
+  try {
+    const ctl = c.attach();
+    const pin = await ctl.request('pinned.upsert', { folderPath: c.project, agent: 'claude', sessionId: 'held-1', settings: {} } as never);
+    const holder = c.attach();
+    await holder.hello({ role: 'agent-claude', slotId: 'sx', folderPath: c.project, sessionId: 'held-1' });
+    const other = c.attach();
+    await other.hello({ role: 'agent-claude', slotId: 'sy', folderPath: c.project });
+    await ctl.request('resume.sessions', { items: [{ pinnedId: pin.id, prompt: 'none' }] });
+    await until(() => focusLaunches === 1, 2000, 'focus relaunch started');
+    let got: unknown;
+    const turn = other.request('window.foregroundTurn', { requestId: 'ro', focused: true }).then((r) => (got = r));
+    await delay(1_700); // FOCUS_HOLD_MS(1.5초)를 넘겨도
+    assert.equal(got, undefined, 'no key turn while the focus relaunch is still running');
+    gate.open!();
+    await delay(200);
+    assert.equal(got, undefined, 'the grace after the relaunch still holds');
+    await turn;
+    assert.deepEqual(got, { granted: true });
+  } finally {
+    await c.close();
+  }
+});
+
+test('resume focus on a slot-bound window: an old window (no pipeline capability) is focused at once, a pipeline window waits for the focus turn', async () => {
+  let focusLaunches = 0;
+  const c = await laneCore(
+    {},
+    {
+      tweakLauncher: (l) => {
+        const realLaunch = l.launch.bind(l);
+        l.launch = async (req) => {
+          if (req.exactVersion) focusLaunches++;
+          return realLaunch(req);
+        };
+      },
+    },
+  );
+  try {
+    const hub = c.attach();
+    await hub.hello({ role: 'hub' });
+    // 슬롯 둘을 띄우고 창이 붙은 뒤에 슬롯을 세션에 묶어요 — 창은 그 세션을 안 들었으니 슬롯으로 찾아요(bySlot 갈래)
+    const r1 = await hub.request('window.open', { folderPath: c.project, role: 'agent-claude', newSession: true });
+    const r2 = await hub.request('window.open', { folderPath: c.project, role: 'agent-claude', newSession: true });
+    const oldWin = c.attach();
+    await oldWin.hello({ role: 'agent-claude', slotId: r1.slotId!, folderPath: c.project });
+    const newWin = c.attach();
+    await newWin.hello({ role: 'agent-claude', slotId: r2.slotId!, folderPath: c.project, capabilities: [CAPABILITY_OPEN_PIPELINE] });
+    await c.registry.update((d) => {
+      for (const s of d.slots) {
+        if (s.slotId === r1.slotId) s.sessionId = 'bound-old';
+        if (s.slotId === r2.slotId) s.sessionId = 'bound-new';
+      }
+    });
+    // 앞 핀의 띄우기 차례가 아직 들려 있어요(첫 띄우기가 hello까지 오래 걸리는 경우)
+    const spawn = await c.core.foregroundLane.acquireShared('spawn', { requestId: 'r-prev' }, 10_000);
+    // 옛 창: openSession 뒤 10초만 포커스를 기다리니 차례를 기다리지 않고 바로 앞으로 가져와요
+    const oldOut = await c.core.openWindow({ folderPath: c.project, role: 'agent-claude', sessionId: 'bound-old' }, undefined, { guardFocus: true });
+    assert.equal(oldOut.status, 'focused');
+    await oldWin.waitFor('agent.openSession', (p) => p.sessionId === 'bound-old');
+    await until(() => focusLaunches === 1, 2000, 'old window focused while the spawn turn is still held');
+    // 파이프라인 창: 지킨 포커스 — 띄우기 차례가 풀릴 때까지 기다려요
+    const newOut = await c.core.openWindow({ folderPath: c.project, role: 'agent-claude', sessionId: 'bound-new' }, undefined, { guardFocus: true });
+    assert.equal(newOut.status, 'focused');
+    await newWin.waitFor('agent.openSession', (p) => p.sessionId === 'bound-new');
+    await delay(100);
+    assert.equal(focusLaunches, 1, 'the pipeline window waits for the focus turn');
+    spawn();
+    await until(() => focusLaunches === 2, 2000, 'pipeline window focused after the spawn turn');
+  } finally {
+    await c.close();
+  }
+});
+
+test('window.openProgress: validated, stored, forwarded; waitForOpenStage resolves on the stage (or a later one) and on an early report', async () => {
+  const seen: unknown[] = [];
+  const c = await laneCore({ onOpenProgress: (p) => void seen.push(p) });
+  try {
+    const w = c.attach();
+    await w.hello({ role: 'agent-claude', slotId: 'sp', folderPath: c.project });
+    const panel = c.core.waitForOpenStage('r1', 'panel', 2000);
+    w.peer.notify('window.openProgress', { requestId: 'r1', stage: 'agent' });
+    w.peer.notify('window.openProgress', { requestId: 'r1', stage: 'bogus' } as never);
+    w.peer.notify('window.openProgress', { requestId: 42, stage: 'panel' } as never);
+    w.peer.notify('window.openProgress', { requestId: 'r1', stage: 'settings', detail: `/effort ${'x'.repeat(60)}\n` });
+    assert.equal(await panel, true, 'a later stage also counts');
+    assert.deepEqual(seen.map((p) => (p as { stage: string }).stage), ['agent', 'settings']);
+    const last = seen[1] as { requestId: string; detail: string };
+    assert.equal(last.requestId, 'r1');
+    assert.equal(last.detail.length, 40, 'detail clipped');
+    assert.equal(c.core.openStage('r1')?.stage, 'settings');
+    assert.equal(await c.core.waitForOpenStage('r1', 'panel', 10), true, 'already reached');
+    assert.equal(await c.core.waitForOpenStage('r2', 'panel', 20), false, 'timeout');
+    const viaReport = c.core.waitForOpenStage('r3', 'panel', 2000);
+    await w.request('window.reportResult', { requestId: 'r3', ok: true });
+    assert.equal(await viaReport, true, 'a report that comes first also advances');
+    // hello 전 연결의 알림은 무시
+    const anon = c.attach();
+    anon.peer.notify('window.openProgress', { requestId: 'r9', stage: 'panel' });
+    await delay(20);
+    assert.equal(c.core.openStage('r9'), undefined);
+  } finally {
+    await c.close();
+  }
+});
+
+test('waitForWindowHello: an attached slot at once, a later hello with its capabilities, undefined on timeout; onWindowHello gets the slotId', async () => {
+  const hellos: (string | undefined)[] = [];
+  const c = await laneCore({ onWindowHello: (w) => void hellos.push(w.slotId) });
+  try {
+    const a = c.attach();
+    await a.hello({ role: 'agent-claude', slotId: 's1', folderPath: c.project });
+    assert.deepEqual(await c.core.waitForWindowHello('s1', 10), {});
+    const later = c.core.waitForWindowHello('s2', 2000);
+    const b = c.attach();
+    await b.hello({ role: 'agent-codex', slotId: 's2', folderPath: c.project, capabilities: [CAPABILITY_OPEN_PIPELINE] });
+    assert.deepEqual(await later, { capabilities: [CAPABILITY_OPEN_PIPELINE] });
+    assert.equal(await c.core.waitForWindowHello('s3', 20), undefined);
+    assert.deepEqual(hellos, ['s1', 's2']);
+  } finally {
+    await c.close();
+  }
+});
+
+test('agent.openSession from this daemon always carries foregroundLane: true', async () => {
+  const c = await laneCore();
+  try {
+    const hub = c.attach();
+    await hub.hello({ role: 'hub' });
+    const r = await hub.request('window.open', { folderPath: c.project, role: 'agent-claude', newSession: true });
+    const w = c.attach();
+    await w.hello({ role: 'agent-claude', slotId: r.slotId!, folderPath: c.project });
+    assert.equal((await w.waitFor('agent.openSession')).foregroundLane, true);
+    const r2 = await hub.request('window.open', { folderPath: c.project, role: 'agent-codex', sessionId: 'thread-1' });
+    const w2 = c.attach();
+    await w2.hello({ role: 'agent-codex', slotId: r2.slotId!, folderPath: c.project });
+    assert.equal((await w2.waitFor('agent.openSession')).foregroundLane, true);
+  } finally {
+    await c.close();
+  }
+});
+
+test('resume.sessions hands the progress list folder / agent / label per pin, with pre-skips', async () => {
+  const batches: unknown[] = [];
+  const c = await laneCore({
+    resumeResultTimeoutMs: 50,
+    resumeProgress: {
+      beginBatch: (items, o) => {
+        batches.push({ items, o });
+        return { launching: () => undefined, launched: () => undefined, failed: () => undefined, skipped: () => undefined, end: () => undefined };
+      },
+    },
+  });
+  try {
+    const ctl = c.attach();
+    const p1 = await ctl.request('pinned.upsert', { folderPath: c.project, agent: 'claude', sessionId: 'sess-1', settings: {}, label: ' My task ' } as never);
+    const p2 = await ctl.request('pinned.upsert', { folderPath: c.project, agent: 'codex', sessionId: 'thread-2', settings: {} } as never);
+    const holder = c.attach();
+    await holder.hello({ role: 'agent-codex', slotId: 'sx', folderPath: c.project, sessionId: 'thread-2' });
+    await ctl.request('resume.sessions', { items: [{ pinnedId: p1.id, prompt: 'none' }, { pinnedId: p2.id, prompt: 'none' }] });
+    await until(() => batches.length === 1, 2000, 'beginBatch');
+    assert.deepEqual(batches[0], {
+      items: [
+        { pinId: p1.id, folderPath: c.project, agent: 'claude', title: 'My task' },
+        { pinId: p2.id, folderPath: c.project, agent: 'codex', skip: { reason: 'open' } },
+      ],
+      o: { resultTimeoutMs: 50 },
+    });
+  } finally {
+    await c.close();
+  }
 });

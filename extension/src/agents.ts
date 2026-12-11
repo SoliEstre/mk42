@@ -11,7 +11,7 @@ import { ANTIGRAVITY_EXTENSION_ID, CLAUDE_EXTENSION_ID, CODEX_EXTENSION_ID } fro
 import { normalizeViewType } from './lib/routing.ts';
 import type { SendVia } from './lib/smoke.ts';
 import type { Logger } from './log.ts';
-import type { OsKeySender, SendResult } from './sender.ts';
+import type { KeyOptions, OsKeySender, SendResult } from './sender.ts';
 
 export interface FillResult {
   /** 입력창에 채웠는지(또는 채울 텍스트가 없었는지) */
@@ -62,7 +62,7 @@ export interface AgentAdapter {
   /** 입력창에 포커스 — OS 키 입력 직전 */
   focusInput(): Promise<void>;
   /** 채운 내용을 보내요(Enter). Codex는 채우기 공식 경로가 없어 붙여 넣기까지 여기서 해요 */
-  send(sender: OsKeySender, pendingText: string | undefined): Promise<SendResult>;
+  send(sender: OsKeySender, pendingText: string | undefined, o?: SendOptions): Promise<SendResult>;
   /**
    * 설정 명령 하나를 적용해요(2026-12-07) — 입력창에 채워 Enter로 보내는 길이 아닌 에이전트만(Codex: 슬래시 메뉴 고르기).
    * 없으면 Claude처럼 설정 명령도 프롬프트처럼 채우고 보내요.
@@ -72,7 +72,17 @@ export interface AgentAdapter {
   vetSettings?(commands: readonly string[]): Promise<{ keep: string[]; dropped: string[] }>;
 }
 
+/** send() 옵션 — 키 옵션(다시 치기면 requireIdle) + 보낸 뒤 입력창 확인(Codex: 비었는지 다시 읽어요) */
+export interface SendOptions extends KeyOptions {
+  confirm?: boolean;
+}
+
 export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/** 보내기 옵션 중 손 뗌 조건(requireIdle·quietSince)만 키 옵션으로 */
+function idleOptions(o: SendOptions): KeyOptions {
+  return { ...(o.requireIdle ? { requireIdle: true } : {}), ...(o.quietSince !== undefined ? { quietSince: o.quietSince } : {}) };
+}
 
 async function ensureActive(id: string): Promise<vscode.Extension<unknown> | undefined> {
   const ext = vscode.extensions.getExtension(id);
@@ -142,10 +152,10 @@ export class ClaudeAdapter implements AgentAdapter {
     }
   }
 
-  async send(sender: OsKeySender): Promise<SendResult> {
+  async send(sender: OsKeySender, _pendingText?: string, o: SendOptions = {}): Promise<SendResult> {
     await this.focusInput();
     await sleep(300);
-    return sender.enter();
+    return sender.enter(idleOptions(o));
   }
 }
 
@@ -194,24 +204,74 @@ export class CodexAdapter implements AgentAdapter {
     await vscode.commands.executeCommand('chatgpt.openSidebar');
   }
 
-  async send(sender: OsKeySender, pendingText: string | undefined): Promise<SendResult> {
+  /**
+   * 붙여 넣고(pendingText) Enter. confirm이면 보낸 뒤 입력창을 다시 읽어요(2026-12-11, ITEM 1): 비었으면 verified, 글이 남았으면 600ms 뒤
+   * Enter 한 번 더, 그래도 남았으면 «채웠지만 안 보냄»(leftInInput — 다시 붙여 넣으면 겹쳐서 Enter만 다시 쳐야 해요).
+   * requireIdle이면 붙여 넣기는 사용자가 손을 떼고 있을 때만, Enter는 붙여 넣은 뒤로 입력이 하나도 없을 때만 쳐요(quietSince) —
+   * 붙여 넣기 키(^v)도 OS에는 «입력»이라 Enter에 requireIdle(1.5초)을 걸면 우리 키 때문에 멈출 수 있어요.
+   */
+  async send(sender: OsKeySender, pendingText: string | undefined, o: SendOptions = {}): Promise<SendResult> {
     await this.focusInput();
     await sleep(300);
+    let enterOpts: KeyOptions = idleOptions(o);
     if (pendingText !== undefined) {
-      const r = await this.#paste(sender, pendingText);
-      if (!r.ok) return r;
+      const r = await this.#paste(sender, pendingText, idleOptions(o));
+      // ^v가 이 창에 갔으면(그 뒤 포커스만 바뀜) 글은 입력창에 있어요 — 다시 붙여 넣지 말고 Enter만
+      if (!r.ok) return r.sent ? { ...r, leftInInput: true } : r;
+      if (o.requireIdle || o.quietSince !== undefined) enterOpts = { quietSince: r.sentAt };
     }
-    return sender.enter();
+    const e = await sender.enter(enterOpts);
+    if (!e.ok) {
+      // Enter가 이 창에 갔어요(그 뒤 포커스만 바뀜) — 보냈어요. 다시 읽기는 포커스가 없어서 못 해요 — «확인 못 함»
+      if (e.sent) return { ok: true, detail: e.detail, verified: false };
+      // 붙여 넣은 글(또는 이미 채워 둔 글)이 입력창에 남았어요 — 다시 하기는 Enter만(다시 붙여 넣으면 두 번 들어가요)
+      return { ...e, leftInInput: true };
+    }
+    if (!o.confirm) return e;
+    await sleep(CODEX_SENT_CHECK_MS);
+    // 보낸 뒤 Codex가 포커스를 입력창 밖(대화·멈춤 버튼)으로 옮길 수 있어요 — 다시 읽기·다시 치기 전마다 입력창에 포커스를 줘요
+    let c = await this.#readBack(sender);
+    if (!c.ok) return { ok: true, detail: e.detail, verified: false };
+    if (c.text.trim() === '') return { ok: true, detail: e.detail, verified: true };
+    // 붙여 넣은 프롬프트보다 길면 입력창이 아닌 곳(대화 글)을 읽었을 수 있어요 — Enter를 더 치지 않고 «확인 못 함»
+    if (pendingText !== undefined && c.text.trim().length > pendingText.trim().length) {
+      this.#log.info('codex input box read-back is longer than the pasted prompt — not pressing Enter again (unverified)');
+      return { ok: true, detail: e.detail, verified: false };
+    }
+    this.#log.info('codex prompt still in the input box after Enter — pressing Enter once more');
+    await sleep(CODEX_SENT_CHECK_MS);
+    await this.focusInput();
+    await sleep(300);
+    // 다시 치기는 사용자가 손을 떼고 있을 때만(사용자가 쓰는 글을 보내지 않게)
+    const again = await sender.enter({ requireIdle: true });
+    // 키가 갔으면(sent) 아래 다시 읽기로 확인해요
+    if (!again.ok && !again.sent) return { ok: false, detail: `filled but not sent (${again.detail})`, leftInInput: true };
+    await sleep(CODEX_SENT_CHECK_MS);
+    c = await this.#readBack(sender);
+    if (!c.ok) return { ok: true, detail: again.detail, verified: false };
+    if (c.text.trim() === '') return { ok: true, detail: again.detail, verified: true };
+    return { ok: false, detail: 'filled but not sent (prompt left in the Codex input box)', leftInInput: true };
   }
 
-  /** 클립보드로 붙여 넣고 원래 클립보드를 되돌려요(한글 입력기 상태와 상관없이 글자 그대로 들어가요 — SendKeys로 치지 않아요) */
-  async #paste(sender: OsKeySender, text: string): Promise<SendResult> {
+  /** 입력창에 포커스를 준 뒤 그 글을 읽어요(보낸 뒤 확인) */
+  async #readBack(sender: OsKeySender): Promise<{ ok: true; text: string } | { ok: false; detail: string }> {
+    await this.focusInput();
+    await sleep(300);
+    return this.#composerText(sender);
+  }
+
+  /**
+   * 클립보드로 붙여 넣고 원래 클립보드를 되돌려요(한글 입력기 상태와 상관없이 글자 그대로 들어가요 — SendKeys로 치지 않아요).
+   * sentAt = 붙여 넣기 키가 끝난 시각(그 뒤 사용자 입력이 없어야 Enter를 쳐요)
+   */
+  async #paste(sender: OsKeySender, text: string, o?: KeyOptions): Promise<SendResult & { sentAt: number }> {
     const prev = await vscode.env.clipboard.readText();
     await vscode.env.clipboard.writeText(text);
     try {
-      const r = await sender.paste(false);
+      const r = await sender.paste(false, o);
+      const sentAt = Date.now();
       if (r.ok) await sleep(400);
-      return r;
+      return { ...r, sentAt };
     } finally {
       await sleep(200);
       await vscode.env.clipboard.writeText(prev);
@@ -306,6 +366,8 @@ export class CodexAdapter implements AgentAdapter {
 const CODEX_MENU_SETTLE_MS = 700;
 /** 복사(^c) 뒤 클립보드에 내려앉을 시간 */
 const COMPOSER_COPY_SETTLE_MS = 150;
+/** 프롬프트를 보낸 뒤 입력창을 다시 읽기 전(보내면 입력창이 비어요) */
+const CODEX_SENT_CHECK_MS = 600;
 
 /**
  * Antigravity(Google, Gemini) 확장 명령 — 번들 1.14.0. openConversation·addContext·triggerSend는 package.json에 없는 숨은 명령이라

@@ -19,6 +19,8 @@ import {
 const KEY_STEP = 0.05;
 /** 이만큼(px) 움직여야 끌기가 시작돼요 — 그냥 누르기(클릭)와 가르려고 */
 const DRAG_THRESHOLD = 6;
+/** 칸 머리 이름 앞 끌기 손잡이 점 — 가만히 있을 때도 «끌 수 있어요»가 보이게 */
+const GRIP_GLYPH = '⠿'; // U+283F BRAILLE PATTERN DOTS-123456
 /** 칸 가장자리로 보는 비율(그 안쪽은 가운데 = 자리 바꾸기) */
 const EDGE_FRACTION = 0.25;
 /** 아래 영역 바깥 가장자리 띠(px) — 여기에 놓으면 전체 폭·높이로 붙어요 */
@@ -195,28 +197,33 @@ export class SplitView {
   #paneHead(tab: HubPaneTab): HTMLElement {
     const name = this.#deps.label(tab);
     // 칸 이름 = 끌기 손잡이(누르고 움직이면 끌기, 그냥 누르면 그 칸으로). 키보드는 Alt+방향키로 한 칸씩
-    const grip = el('span', {
-      cls: 'pane-title pane-grip',
-      attrs: {
-        tabindex: 0,
-        role: 'button',
-        'aria-roledescription': t('pane.gripRole'),
-        'aria-label': t('pane.gripLabel', name),
-        title: t('pane.gripTitle'),
-        'data-focus-key': `pgrip:${tab}`,
-      },
-      text: name,
-      on: {
-        keydown: (e) => {
-          if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
-          const step: StepDir | undefined =
-            e.key === 'ArrowLeft' ? 'left' : e.key === 'ArrowRight' ? 'right' : e.key === 'ArrowUp' ? 'up' : e.key === 'ArrowDown' ? 'down' : undefined;
-          if (!step) return;
-          e.preventDefault();
-          this.#deps.onMoveStep(tab, step);
+    // el()은 text를 자식보다 먼저 넣어서 text 대신 자식 둘(⠿·이름)로 넣어요. 둘 다 inline이어야 .pane-title 말줄임이 그대로예요
+    const grip = el(
+      'span',
+      {
+        cls: 'pane-title pane-grip',
+        attrs: {
+          tabindex: 0,
+          role: 'button',
+          'aria-roledescription': t('pane.gripRole'),
+          'aria-label': t('pane.gripLabel', name),
+          title: t('pane.gripTitle'),
+          'data-focus-key': `pgrip:${tab}`,
+        },
+        on: {
+          keydown: (e) => {
+            if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+            const step: StepDir | undefined =
+              e.key === 'ArrowLeft' ? 'left' : e.key === 'ArrowRight' ? 'right' : e.key === 'ArrowUp' ? 'up' : e.key === 'ArrowDown' ? 'down' : undefined;
+            if (!step) return;
+            e.preventDefault();
+            this.#deps.onMoveStep(tab, step);
+          },
         },
       },
-    });
+      el('span', { cls: 'pane-grip-dots', attrs: { 'aria-hidden': 'true' }, text: GRIP_GLYPH }),
+      el('span', { cls: 'pane-grip-name', text: name }),
+    );
     grip.addEventListener('pointerdown', (e) => this.beginDrag(tab, e, grip));
     return el(
       'div',

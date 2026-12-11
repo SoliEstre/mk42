@@ -182,5 +182,10 @@
   "Commands Codex runs in the terminal appear here with the first line of the command and run time.": "Codex가 터미널에서 실행하는 명령이 명령 첫 줄·실행 시간과 함께 여기에 나와요.",
   "background": "백그라운드",
   "effort {0}": "effort {0}",
-  "Waiting for the {0} extension to finish installing…": "{0} 확장 설치가 끝나기를 기다리고 있어요…"
+  "Waiting for the {0} extension to finish installing…": "{0} 확장 설치가 끝나기를 기다리고 있어요…",
+  "Mk42 auto-send not applied": "Mk42 자동 전송 적용 안 됨",
+  "Mk42: {0} not applied — click to apply": "Mk42: {0} 적용 안 됨 — 눌러서 적용",
+  "Mk42 could not send this to the agent input box by itself (this window was not in front). Click to apply it now.": "Mk42가 에이전트 입력창에 스스로 보내지 못했어요(이 창이 앞에 없었어요). 누르면 지금 적용해요.",
+  "Mk42 applied: {0}": "Mk42가 적용했어요: {0}",
+  "Mk42 could not apply {0}. ({1})": "Mk42가 {0}을(를) 적용하지 못했어요. ({1})"
 }

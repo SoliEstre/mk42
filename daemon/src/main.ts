@@ -278,11 +278,11 @@ async function main(): Promise<number> {
     log: (m) => taskLog.info(m),
   });
 
-  // 사용량 탭(D57) — 에이전트 기록을 읽기 전용으로 훑어 <home>/usage/usage-index.db에 모아요. 잔여량 서버 조회는 에이전트 자체 로그인(codex app-server·agy)
+  // 사용량 탭(D57) — 에이전트 기록을 읽기 전용으로 훑어 <home>/usage/usage-index.db에 모아요. 잔여량 서버 조회는 에이전트 자체 로그인(claude get_usage·codex app-server·agy)
   const usageLog = log.child('usage');
   const usageLogFn = (m: string) => usageLog.info(m);
-  // Codex 실행 파일을 찾을 확장 폴더 — 등록된 Mk42 앱의 확장 폴더 + 기본 Mk42(~/.mk42/extensions)·VS Code 확장 폴더
-  const codexExtensionsDirs = [
+  // Claude·Codex 실행 파일을 찾을 확장 폴더 — 등록된 Mk42 앱의 확장 폴더 + 기본 Mk42(~/.mk42/extensions)·VS Code 확장 폴더
+  const agentExtensionsDirs = [
     ...new Set([
       ...registry.settings.apps.filter((a) => a.product === 'mark42' && a.extensionsDir).map((a) => a.extensionsDir!),
       join(homedir(), '.mk42', 'extensions'),
@@ -300,11 +300,13 @@ async function main(): Promise<number> {
   };
   usagePart('claude', () => {
     usageScanners.push(createClaudeUsageScanner({ claudeDir: claudeConfigDir(), log: usageLogFn }));
-    quotaReaders.push(createClaudeQuotaReader({ claudeDir: claudeConfigDir(), log: usageLogFn }));
+    quotaReaders.push(
+      createClaudeQuotaReader({ claudeDir: claudeConfigDir(), extensionsDirs: agentExtensionsDirs, claudeCwd: join(args.home, 'usage', 'claude-cwd'), log: usageLogFn }),
+    );
   });
   usagePart('codex', () => {
-    usageScanners.push(createCodexUsageScanner({ codexHome: codexHome(), extensionsDirs: codexExtensionsDirs, log: usageLogFn }));
-    quotaReaders.push(createCodexQuotaReader({ codexHome: codexHome(), extensionsDirs: codexExtensionsDirs, log: usageLogFn }));
+    usageScanners.push(createCodexUsageScanner({ codexHome: codexHome(), extensionsDirs: agentExtensionsDirs, log: usageLogFn }));
+    quotaReaders.push(createCodexQuotaReader({ codexHome: codexHome(), extensionsDirs: agentExtensionsDirs, log: usageLogFn }));
   });
   usagePart('antigravity', () => {
     usageScanners.push(createAntigravityUsageScanner({ log: usageLogFn }));
@@ -362,11 +364,15 @@ async function main(): Promise<number> {
     tasks,
     usage,
     mk42Update,
-    onWindowHello: (w) => launchProgress.windowHello(w.workspaceFile),
+    // C3 준비 진행 + 재개 창 목록(창마다 hello·단계·결과)
+    onWindowHello: (w) => launchProgress.windowHello({ workspaceFile: w.workspaceFile, slotId: w.slotId }),
+    resumeProgress: launchProgress,
+    onOpenProgress: (p) => launchProgress.windowStage(p.requestId, p.stage, p.detail),
     defaults,
     resolveAppProduct: overlay.resolveAppProduct,
     appProductOfName: overlay.appProductOfName,
   });
+  core.onReportResult((r) => launchProgress.windowResult(r.requestId, r.ok, r.detail));
   pipeServer.attachCore(core);
   await core.start();
   tasks.start(() => core.notifyTasksChanged());

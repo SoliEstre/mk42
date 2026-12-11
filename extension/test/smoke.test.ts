@@ -63,3 +63,11 @@ test('applySettings is gated apart from the prompt but keeps the same key-sendin
   assert.deepEqual(gateSendAndSettings({ ...rest, windowFocused: false, autoSend: true, applySettings: true }).settings, { send: false, reason: 'not-focused' });
   assert.deepEqual(gateSendAndSettings({ ...rest, autoSend: true, applySettings: false }).settings, { send: false, reason: 'not-requested' });
 });
+
+test('resume pipeline (foregroundLane): planned with windowFocused true — keys allowed, focus is checked per key burst later', () => {
+  const { requested: _r, ...rest } = base;
+  // 파이프라인: 처음 포커스 확인을 미뤄요 — 계획은 포커스가 있다고 보고 세워요
+  assert.deepEqual(gateSendAndSettings({ ...rest, windowFocused: true, autoSend: false, applySettings: true }).settings, { send: true, sender: 'osKeys' });
+  // 옛 길(포커스 없음)은 그대로 not-focused
+  assert.deepEqual(gateSendAndSettings({ ...rest, windowFocused: false, autoSend: false, applySettings: true }).settings, { send: false, reason: 'not-focused' });
+});

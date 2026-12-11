@@ -17,9 +17,11 @@ import {
   roleLabel,
   roleOfWorkspaceFile,
   TRACKED_EXTENSION_IDS,
+  WINDOW_CAPABILITIES,
   type HostEnv,
   type TrustOptions,
 } from '../src/lib/role.ts';
+import { CAPABILITY_OPEN_PIPELINE, CAPABILITY_QUIT_FOR_UPDATE } from '@mark42/protocol';
 
 function cfg(values: Record<string, unknown>) {
   return readRoleConfig((k) => values[k]);
@@ -74,8 +76,13 @@ test('agent window info carries slot, folder, session', () => {
     slotId: 's1',
     sessionId: 'sess-1',
     workspaceFile: env.workspaceFile,
-    capabilities: ['app.quitForUpdate'],
+    capabilities: ['app.quitForUpdate', 'agent.openPipeline'],
   });
+});
+
+test('hello advertises the resume open pipeline (foregroundLane, window.openProgress, window.foregroundTurn)', () => {
+  assert.ok(WINDOW_CAPABILITIES.includes(CAPABILITY_OPEN_PIPELINE));
+  assert.ok(WINDOW_CAPABILITIES.includes(CAPABILITY_QUIT_FOR_UPDATE));
 });
 
 test('role workspace detection: only <trusted home>\\roles\\<dir>\\<role>[.<slot>].code-workspace', () => {

@@ -5,16 +5,20 @@
 //   한 응답이 content block마다 같은 usage로 여러 줄이고, 긴 세션은 이어 붙인·다시 쓴 대화로 같은 응답이 수천 줄 뒤에 또 나와요 —
 //   message.id로 중복을 지워요(커서 state: 늘어난 값을 맞추는 최근 id 링, 저장소 seen_ids 표: 이 파일에서 센 id 전부의 48비트 해시).
 //   줄 단위로 덧붙은 부분만 읽고, 표지 문자열이 없는 줄(큰 도구 결과 등)은 JSON.parse하지 않아요.
-// 잔여량: Claude Code가 ~/.claude.json에 남긴 마지막 사용량 조회 결과(cachedUsageUtilization)에서 정해진 키만 뽑아요 — 서버에 묻지 않아요.
+// 잔여량 passive: Claude Code가 ~/.claude.json에 남긴 마지막 사용량 조회 결과(cachedUsageUtilization)에서 정해진 키만 뽑아요.
+// 잔여량 refresh: Claude Code CLI(번들 claude.exe)를 빈 cwd에서 -p stream-json으로 띄워 제어 요청 initialize·get_usage만 보내요 —
+//   CLI 자체 로그인으로 서버에 물어요(턴 없음, 세션 기록 없음). Mk42는 토큰을 읽지 않고, reset_rate_limits는 보내지 않아요.
 // 읽기 전용이에요. 대화 본문은 파싱만 하고 남기지 않아요(수·id·경로·모델 이름·제목 앞 120자만).
 // 자격 증명 파일(.credentials.json·sessions/*.key)은 열지 않아요. 계정 식별자(이메일·이름·uuid)는 꺼내지 않아요.
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import type { Stats } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, type Stats } from 'node:fs';
 import { open, readdir, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { AgentQuota, UsageResetCredits, UsageTokens, UsageWindow, UsageWindowKind } from '@mark42/protocol';
-import { claudeConfigDir, normalizePath } from '@mark42/protocol/paths';
+import { claudeConfigDir, defaultMark42Home, normalizePath } from '@mark42/protocol/paths';
+import { compareVersions } from '../extensions.ts';
 import { parseWorkflowRun } from '../tasks/claudeTasks.ts';
 import { clipText, isRec, num, str, type Rec } from '../tasks/common.ts';
 import { cleanModel, cursorKeyPages, hourOf, type QuotaReader, type UsageHourRow, type UsageLimitHit, type UsageScanContext, type UsageScanner } from './types.ts';
@@ -26,6 +30,14 @@ export interface ClaudeUsageOptions {
   claudeJson?: string;
   /** 기본 경로 계산에 쓰는 환경 변수(시험용) */
   env?: NodeJS.ProcessEnv;
+  /** Claude Code 확장 폴더들(번들 CLI를 찾을 곳, 기본: ~/.mk42/extensions·~/.vscode/extensions) */
+  extensionsDirs?: string[];
+  /** 확장 번들 CLI가 없을 때 쓸 claude 실행 파일(시험: .mjs 가짜 CLI) */
+  claudeBin?: string;
+  /** get_usage를 물을 때 CLI의 cwd(빈 폴더, 기본 <MARK42_HOME>/usage/claude-cwd) */
+  claudeCwd?: string;
+  /** get_usage 한 번의 한도(기본 CLAUDE_USAGE_TUNING.refreshTimeoutMs) */
+  refreshTimeoutMs?: number;
   now?: () => number;
   log?: (m: string) => void;
 }
@@ -52,6 +64,12 @@ export const CLAUDE_USAGE_TUNING = {
   runningWorkflowMs: 15 * 60_000,
   /** ~/.claude.json이 이보다 크면 읽지 않아요 */
   maxClaudeJsonBytes: 64 * 1024 * 1024,
+  /** get_usage 한 번의 한도 — 서비스 한도(45초)보다 짧게 */
+  refreshTimeoutMs: 30_000,
+  /** CLI 표준 출력을 이만큼까지만 읽어요 */
+  maxStdoutBytes: 1024 * 1024,
+  /** 답을 받고 stdin을 닫은 뒤 이만큼 안에 안 끝나면 끝내요 */
+  closeGraceMs: 2_000,
 };
 
 /** 잔여량 값이 이보다 오래되면 stale */
@@ -920,15 +938,8 @@ export function claudeQuotaStale(q: Pick<AgentQuota, 'observedAt' | 'windows'>, 
   return false;
 }
 
-/**
- * ~/.claude.json(파싱한 값)에서 잔여량에 필요한 키만 뽑아요. 이메일·이름·org uuid·accountUuid 같은 계정 값은 읽지 않아요.
- * 사용량 조회 결과가 없으면 undefined.
- */
-export function extractClaudeQuota(o: unknown, nowMs: number = Date.now()): AgentQuota | undefined {
-  if (!isRec(o)) return undefined;
-  const cu = isRec(o.cachedUsageUtilization) ? o.cachedUsageUtilization : undefined;
-  const u = cu && isRec(cu.utilization) ? cu.utilization : undefined;
-  if (!cu || !u) return undefined;
+/** 사용량 조회 결과의 utilization 부분(캐시 cachedUsageUtilization.utilization·get_usage rate_limits가 같은 모양)에서 창만 뽑아요 */
+export function windowsFromUtilization(u: Rec): UsageWindow[] {
   const windows: UsageWindow[] = [];
   const five = windowOf('fiveHour', u.five_hour, 300);
   if (five) windows.push(five);
@@ -949,6 +960,16 @@ export function extractClaudeQuota(o: unknown, nowMs: number = Date.now()): Agen
       if (r) w.resetsAt = r;
       windows.push(w);
     }
+  } else if (Array.isArray(u.model_scoped)) {
+    // limits[]가 없는 get_usage 응답 — 모델 이름이 있는 항목만(이름 없는 항목은 모델별 창인지 알 수 없어요). scope는 passive와 같은 display_name
+    for (const m of u.model_scoped) {
+      if (!isRec(m)) continue;
+      const modelObj = isRec(m.scope) && isRec(m.scope.model) ? m.scope.model : undefined;
+      const name = str(m.display_name) ?? str(modelObj?.display_name);
+      if (!name) continue;
+      const w = windowOf('weeklyScoped', m, 7 * 24 * 60, clipText(name, 40));
+      if (w) windows.push(w);
+    }
   } else {
     // limits[]가 없는 옛 응답 — 모델별 주간 창(있을 때만)
     const opus = windowOf('weeklyScoped', u.seven_day_opus, 7 * 24 * 60, 'Opus');
@@ -956,61 +977,354 @@ export function extractClaudeQuota(o: unknown, nowMs: number = Date.now()): Agen
     const sonnet = windowOf('weeklyScoped', u.seven_day_sonnet, 7 * 24 * 60, 'Sonnet');
     if (sonnet) windows.push(sonnet);
   }
-  const q: AgentQuota = { agent: 'claude', source: 'claudeCache', windows, stale: false };
-  const fetched = epochMs(cu.fetchedAtMs);
-  if (fetched !== undefined) q.observedAt = new Date(fetched).toISOString();
+  return windows;
+}
+
+/** utilization 부분의 extra_usage(한도 밖 결제) */
+function extraOf(u: Rec): AgentQuota['extra'] | undefined {
+  const ex = isRec(u.extra_usage) ? u.extra_usage : undefined;
+  if (!ex) return undefined;
+  const extra: NonNullable<AgentQuota['extra']> = { kind: 'extraUsage' };
+  if (typeof ex.is_enabled === 'boolean') extra.enabled = ex.is_enabled;
+  const used = pct(ex.utilization);
+  if (used !== undefined) extra.usedPercent = used;
+  return extra;
+}
+
+/** ~/.claude.json의 계정 쪽 값 — 플랜(organizationRateLimitTier)·리셋권 캐시. 사용량 조회 결과(cachedUsageUtilization)가 없어도 읽어요 */
+export interface ClaudeAccountPart {
+  plan?: string;
+  resetCredits?: UsageResetCredits;
+}
+
+/** ~/.claude.json(파싱한 값)에서 플랜·리셋권만 뽑아요. 이메일·이름·org uuid·accountUuid 같은 계정 값은 읽지 않아요 */
+export function extractClaudeAccount(o: unknown): ClaudeAccountPart {
+  const a: ClaudeAccountPart = {};
+  if (!isRec(o)) return a;
   const oa = isRec(o.oauthAccount) ? o.oauthAccount : undefined;
   const tier = str(oa?.organizationRateLimitTier) ?? str(o.organizationRateLimitTier);
-  if (tier) q.plan = clipText(tier, 60);
-  const ex = isRec(u.extra_usage) ? u.extra_usage : undefined;
-  if (ex) {
-    const extra: NonNullable<AgentQuota['extra']> = { kind: 'extraUsage' };
-    if (typeof ex.is_enabled === 'boolean') extra.enabled = ex.is_enabled;
-    const used = pct(ex.utilization);
-    if (used !== undefined) extra.usedPercent = used;
-    q.extra = extra;
-  }
+  if (tier) a.plan = clipText(tier, 60);
   const rc = resetCreditsOf(o.unusedLimitResetStatusCache);
-  if (rc) q.resetCredits = rc;
+  if (rc) a.resetCredits = rc;
+  return a;
+}
+
+/**
+ * ~/.claude.json(파싱한 값)에서 잔여량에 필요한 키만 뽑아요. 이메일·이름·org uuid·accountUuid 같은 계정 값은 읽지 않아요.
+ * 사용량 조회 결과가 없으면 undefined(플랜·리셋권만 따로 필요하면 extractClaudeAccount).
+ */
+export function extractClaudeQuota(o: unknown, nowMs: number = Date.now(), account: ClaudeAccountPart = extractClaudeAccount(o)): AgentQuota | undefined {
+  if (!isRec(o)) return undefined;
+  const cu = isRec(o.cachedUsageUtilization) ? o.cachedUsageUtilization : undefined;
+  const u = cu && isRec(cu.utilization) ? cu.utilization : undefined;
+  if (!cu || !u) return undefined;
+  const q: AgentQuota = { agent: 'claude', source: 'claudeCache', windows: windowsFromUtilization(u), stale: false };
+  const fetched = epochMs(cu.fetchedAtMs);
+  if (fetched !== undefined) q.observedAt = new Date(fetched).toISOString();
+  if (account.plan) q.plan = account.plan;
+  const extra = extraOf(u);
+  if (extra) q.extra = extra;
+  if (account.resetCredits) q.resetCredits = structuredClone(account.resetCredits);
   q.stale = claudeQuotaStale(q, nowMs);
   return q;
 }
 
+// ---- 잔여량(refresh) — Claude Code CLI의 get_usage 제어 요청
+
+/** CLI 인자 — 이것만 써요. 프롬프트 인자는 주지 않고(턴 없음), 세션 기록·사용자 설정·MCP를 켜지 않아요 */
+export const CLAUDE_USAGE_ARGS: readonly string[] = Object.freeze([
+  '-p',
+  '--input-format',
+  'stream-json',
+  '--output-format',
+  'stream-json',
+  '--verbose',
+  '--no-session-persistence',
+  '--setting-sources',
+  'project',
+  '--strict-mcp-config',
+]);
+
+/** stdin으로 보내도 되는 제어 요청 — 이것뿐이에요(사용자 메시지 type:'user'는 보내지 않아요) */
+export const CLAUDE_USAGE_SUBTYPES: ReadonlySet<string> = new Set(['initialize', 'get_usage']);
+/** 리셋권을 쓰는 요청 — 허용 목록과 따로 한 번 더 막아요(D57(3)) */
+const CLAUDE_DENIED_SUBTYPES: ReadonlySet<string> = new Set(['reset_rate_limits']);
+const INIT_REQUEST_ID = 'mk42-init';
+const USAGE_REQUEST_ID = 'mk42-usage';
+/** get_usage 답이 있는 줄에만 있는 표지 — 이 줄만 JSON.parse해요(initialize 답은 명령·모델 목록이라 커요) */
+const MARK_USAGE_RESPONSE = Buffer.from(`"${USAGE_REQUEST_ID}"`);
+
+export interface FindClaudeOptions {
+  /** Claude Code 확장 폴더들(기본: ~/.mk42/extensions·~/.vscode/extensions) */
+  extensionsDirs?: string[];
+  /** 확장 번들이 없을 때 쓸 실행 파일 */
+  claudeBin?: string;
+  /** ~/.local/bin/claude를 찾을 홈(기본 os.homedir()) */
+  home?: string;
+  platform?: NodeJS.Platform;
+}
+
+function listDir(dir: string): string[] {
+  try {
+    return readdirSync(dir);
+  } catch {
+    return [];
+  }
+}
+
+function defaultClaudeExtensionsDirs(): string[] {
+  return [join(homedir(), '.mk42', 'extensions'), join(homedir(), '.vscode', 'extensions')];
+}
+
 /**
- * Claude 잔여량 리더 — passive만이에요(Claude는 서버 조회 경로를 쓰지 않아요, refresh 없음).
- * ~/.claude.json을 mtime·size가 바뀔 때만 다시 읽어요. 리셋권을 쓰는 요청(reset_rate_limits)은 어디에서도 보내지 않아요.
+ * claude 실행 파일: 확장 폴더들의 가장 높은 버전 `anthropic.claude-code-<ver>[-<platform>]/resources/native-binary/claude(.exe)`
+ * (패널과 같은 판) → claudeBin → ~/.local/bin/claude(.exe) 중 있는 것. 없으면 undefined
+ */
+export function findClaudeBinary(o: FindClaudeOptions = {}): string | undefined {
+  const exe = (o.platform ?? process.platform) === 'win32' ? 'claude.exe' : 'claude';
+  let best: { version: string; path: string } | undefined;
+  for (const dir of o.extensionsDirs ?? defaultClaudeExtensionsDirs()) {
+    for (const name of listDir(dir)) {
+      const m = /^anthropic\.claude-code-(\d+\.\d+\.\d+)(?:-.+)?$/.exec(name);
+      if (!m) continue;
+      const p = join(dir, name, 'resources', 'native-binary', exe);
+      if (!existsSync(p)) continue;
+      if (!best || compareVersions(m[1]!, best.version) > 0) best = { version: m[1]!, path: p };
+    }
+  }
+  if (best) return best.path;
+  for (const c of [o.claudeBin, join(o.home ?? homedir(), '.local', 'bin', exe)]) if (c && existsSync(c)) return c;
+  return undefined;
+}
+
+/** 스크립트 경로(.js/.mjs/.ts)면 현재 node로 실행해요 — 시험용 가짜 CLI(agy와 같은 방식) */
+function claudeCommand(bin: string): { file: string; args: string[] } {
+  if (/\.(?:m?js|ts)$/i.test(bin)) return { file: process.execPath, args: [bin, ...CLAUDE_USAGE_ARGS] };
+  return { file: bin, args: [...CLAUDE_USAGE_ARGS] };
+}
+
+/**
+ * CLI를 한 번 띄워 initialize → get_usage 제어 요청만 보내고 get_usage 답(response.response)을 돌려줘요.
+ * 답을 받으면 stdin을 닫아요(턴이 없으니 CLI가 스스로 끝나요) — closeGraceMs 안에 안 끝나면 끝내요. 한도를 넘으면 끝내고 실패.
+ * CLI가 끝난 뒤에 돌려줘요(조회가 끝났는데 프로세스가 남지 않게). 표준 출력은 남기거나 로그에 쓰지 않아요 — 실패 메시지에는 CLI가 준 오류 한 줄만.
+ */
+export function runClaudeGetUsage(bin: string, cwd: string, timeoutMs: number): Promise<unknown> {
+  const { file, args } = claudeCommand(bin);
+  mkdirSync(cwd, { recursive: true });
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    /** 먼저 정해진 결과(답·오류·한도 초과) — CLI가 끝나면 이걸로 끝내요 */
+    let outcome: { err?: Error; value?: unknown } | undefined;
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+    // CLAUDE_CONFIG_DIR는 그대로 넘겨요(같은 로그인) — 자동 업데이트만 꺼요
+    const child = spawn(file, args, {
+      cwd,
+      stdio: ['pipe', 'pipe', 'ignore'],
+      windowsHide: true,
+      shell: false,
+      env: { ...process.env, DISABLE_AUTOUPDATER: '1' },
+    });
+    const kill = (): void => {
+      try {
+        child.kill();
+      } catch {
+        // 이미 끝남
+      }
+    };
+    const closeInput = (): void => {
+      try {
+        child.stdin?.end();
+      } catch {
+        // 이미 닫힘
+      }
+    };
+    const finish = (): void => {
+      if (settled || !outcome) return;
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(graceTimer);
+      if (outcome.err) reject(outcome.err);
+      else resolve(outcome.value);
+    };
+    /** 결과를 정하고 CLI를 끝내러 가요 — stdin을 닫고, closeGraceMs 뒤에도 살아 있으면 끝내요. 그 뒤로도 close가 안 오면 그냥 돌려줘요 */
+    const decide = (o: { err?: Error; value?: unknown }, killNow = false): void => {
+      if (outcome) return;
+      outcome = o;
+      closeInput();
+      if (killNow) kill();
+      if (child.exitCode !== null || child.signalCode !== null) {
+        finish();
+        return;
+      }
+      graceTimer = setTimeout(() => {
+        kill();
+        graceTimer = setTimeout(finish, CLAUDE_USAGE_TUNING.closeGraceMs);
+      }, killNow ? 0 : CLAUDE_USAGE_TUNING.closeGraceMs);
+    };
+    /** 제어 요청 한 줄 — 허용 목록 밖(사용자 메시지·리셋권 사용 등)은 보내지 않아요 */
+    const send = (requestId: string, request: { subtype: string } & Rec): void => {
+      if (!CLAUDE_USAGE_SUBTYPES.has(request.subtype) || CLAUDE_DENIED_SUBTYPES.has(request.subtype)) {
+        throw new Error(`claude usage: refusing to send ${request.subtype}`);
+      }
+      child.stdin?.write(`${JSON.stringify({ type: 'control_request', request_id: requestId, request })}\n`);
+    };
+    const timer = setTimeout(() => decide({ err: new Error(`claude get_usage timed out after ${Math.round(timeoutMs / 1000)}s`) }, true), timeoutMs);
+    let pending: Buffer[] = [];
+    let pendingBytes = 0;
+    let skipping = false;
+    const onLine = (line: Buffer): void => {
+      if (outcome || line.indexOf(MARK_USAGE_RESPONSE) < 0) return;
+      let m: unknown;
+      try {
+        m = JSON.parse(line.toString('utf8'));
+      } catch {
+        return;
+      }
+      if (!isRec(m) || m.type !== 'control_response' || !isRec(m.response) || m.response.request_id !== USAGE_REQUEST_ID) return;
+      const r = m.response;
+      if (r.subtype === 'error') decide({ err: new Error(`claude get_usage failed: ${clipText(str(r.error) ?? 'unknown error', 160)}`) });
+      else decide({ value: r.response });
+    };
+    child.stdout?.on('data', (b: Buffer) => {
+      let from = 0;
+      while (from < b.length) {
+        const nl = b.indexOf(10, from);
+        const end = nl < 0 ? b.length : nl;
+        if (!skipping) {
+          pending.push(b.subarray(from, end));
+          pendingBytes += end - from;
+          // 너무 긴 줄(명령·모델 목록 등)은 버려요 — get_usage 답은 수십 KB예요
+          if (pendingBytes > CLAUDE_USAGE_TUNING.maxStdoutBytes) {
+            skipping = true;
+            pending = [];
+            pendingBytes = 0;
+          }
+        }
+        if (nl < 0) break;
+        if (!skipping) onLine(Buffer.concat(pending));
+        skipping = false;
+        pending = [];
+        pendingBytes = 0;
+        from = nl + 1;
+      }
+    });
+    child.stdin?.on('error', () => {
+      // CLI가 먼저 끝나 파이프가 닫힘 — close에서 실패로 끝나요
+    });
+    child.once('error', (e) => {
+      decide({ err: new Error(`claude CLI spawn failed (${(e as NodeJS.ErrnoException).code ?? 'error'})`) });
+      finish();
+    });
+    child.once('close', (code) => {
+      if (!outcome) outcome = { err: new Error(`claude CLI exited with code ${code} before answering get_usage`) };
+      finish();
+    });
+    try {
+      // SDK처럼 늘 initialize 먼저, 그다음 get_usage(skip_behaviors — 화면 안내 문구는 받지 않아요)
+      send(INIT_REQUEST_ID, { subtype: 'initialize' });
+      send(USAGE_REQUEST_ID, { subtype: 'get_usage', skip_behaviors: true });
+    } catch (e) {
+      decide({ err: e instanceof Error ? e : new Error(String(e)) }, true);
+    }
+  });
+}
+
+/** get_usage 답의 subscription_type(passive에 플랜이 없을 때만 플랜으로 써요) */
+export function claudeSubscriptionType(res: unknown): string | undefined {
+  return isRec(res) ? str(res.subscription_type) : undefined;
+}
+
+/**
+ * get_usage 답 → AgentQuota(source claudeAccount, observedAt = 지금). 모양(Claude Code 2.1.345 실측):
+ * `{subscription_type, rate_limits_available, rate_limits:{five_hour, seven_day:{utilization(0~100), utilization_precise, resets_at(ISO)},
+ *   limits:[{kind, percent, percent_precise, resets_at, scope:{model:{display_name}}}], extra_usage, model_scoped:[{display_name, utilization, resets_at}], …}}`.
+ * rate_limits는 ~/.claude.json 캐시(cachedUsageUtilization.utilization)와 같은 모양이라 캐시 모양도 받아요. 플랜은 넣지 않아요(리더가 passive에서 이어 받아요).
+ * 실험 단계 API라 모양이 다르면 던져요 — 서비스가 지난 값에 오류를 붙여 보여요.
+ */
+export function parseClaudeUsageResponse(res: unknown, nowMs: number): AgentQuota {
+  if (!isRec(res)) throw new Error('claude usage: unexpected response');
+  if (res.rate_limits_available === false) throw new Error('claude usage: limits not available for this sign-in');
+  let u: Rec | undefined;
+  if (isRec(res.rate_limits)) u = res.rate_limits;
+  else if (isRec(res.cachedUsageUtilization) && isRec(res.cachedUsageUtilization.utilization)) u = res.cachedUsageUtilization.utilization;
+  else if (isRec(res.utilization)) u = res.utilization;
+  else if ('five_hour' in res || 'seven_day' in res) u = res;
+  if (!u) throw new Error('claude usage: limits not available for this sign-in');
+  const windows = windowsFromUtilization(u);
+  if (windows.length === 0) throw new Error('claude usage: no limit windows in response');
+  const q: AgentQuota = { agent: 'claude', source: 'claudeAccount', observedAt: new Date(nowMs).toISOString(), windows, stale: false };
+  const extra = extraOf(u);
+  if (extra) q.extra = extra;
+  return q;
+}
+
+/**
+ * Claude 잔여량 리더.
+ * passive: ~/.claude.json을 mtime·size가 바뀔 때만 다시 읽어요.
+ * refresh: Claude Code CLI의 get_usage(CLI 자체 로그인, 턴 없음 — D57(2) 개정). 서버 답에 없는 리셋권·플랜(·결제)은 passive에서 이어 받아요.
+ * 리셋권을 쓰는 요청(reset_rate_limits)은 어디에서도 보내지 않아요.
  */
 export function createClaudeQuotaReader(opts: ClaudeUsageOptions = {}): QuotaReader {
   const file = opts.claudeJson ?? defaultClaudeJson(opts.env);
   const now = opts.now ?? Date.now;
-  let cache: { mtimeMs: number; size: number; quota: AgentQuota | undefined } | undefined;
+  let cache: { mtimeMs: number; size: number; quota: AgentQuota | undefined; account: ClaudeAccountPart } | undefined;
+  /** ~/.claude.json을 mtime·size가 바뀔 때만 다시 읽어 cache를 맞춰요. 못 읽으면 undefined(쓰는 중이면 지난 cache) */
+  async function load(): Promise<typeof cache> {
+    const s = await statSafe(file);
+    if (!s || !s.isFile()) return undefined;
+    if (!cache || cache.mtimeMs !== s.mtimeMs || cache.size !== s.size) {
+      if (s.size > CLAUDE_USAGE_TUNING.maxClaudeJsonBytes) return undefined;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(await readFile(file, 'utf8'));
+      } catch {
+        // Claude Code가 쓰는 중 — 지난 값(있으면)을 그대로, 다음 번에 다시 읽어요
+        parsed = undefined;
+      }
+      if (parsed !== undefined) {
+        const account = extractClaudeAccount(parsed);
+        cache = { mtimeMs: s.mtimeMs, size: s.size, quota: extractClaudeQuota(parsed, now(), account), account };
+        parsed = undefined;
+      }
+    }
+    return cache;
+  }
+  async function passive(): Promise<AgentQuota | undefined> {
+    const q = (await load())?.quota;
+    if (!q) return undefined;
+    // 캐시를 바깥에서 고치지 못하게 복사해서 줘요
+    const out = structuredClone(q);
+    out.stale = claudeQuotaStale(out, now());
+    return out;
+  }
   return {
     agent: 'claude',
-    async passive() {
-      const s = await statSafe(file);
-      if (!s || !s.isFile()) return undefined;
-      if (!cache || cache.mtimeMs !== s.mtimeMs || cache.size !== s.size) {
-        if (s.size > CLAUDE_USAGE_TUNING.maxClaudeJsonBytes) return undefined;
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(await readFile(file, 'utf8'));
-        } catch {
-          // Claude Code가 쓰는 중 — 지난 값(있으면)을 그대로, 다음 번에 다시 읽어요
-          parsed = undefined;
-        }
-        if (parsed === undefined) {
-          if (!cache?.quota) return undefined;
-        } else {
-          cache = { mtimeMs: s.mtimeMs, size: s.size, quota: extractClaudeQuota(parsed, now()) };
-          parsed = undefined;
-        }
+    passive,
+    async refresh() {
+      const bin = findClaudeBinary({
+        ...(opts.extensionsDirs ? { extensionsDirs: opts.extensionsDirs } : {}),
+        ...(opts.claudeBin ? { claudeBin: opts.claudeBin } : {}),
+        ...(opts.env ? { home: opts.env.USERPROFILE || opts.env.HOME || homedir() } : {}),
+      });
+      if (!bin) throw new Error('claude executable not found');
+      const cwd = opts.claudeCwd ?? join(defaultMark42Home(), 'usage', 'claude-cwd');
+      const res = await runClaudeGetUsage(bin, cwd, opts.refreshTimeoutMs ?? CLAUDE_USAGE_TUNING.refreshTimeoutMs);
+      const q = parseClaudeUsageResponse(res, now());
+      // 리셋권·결제·플랜은 서버 답에 없거나 다른 이름이에요 — ~/.claude.json에서 이어 받아요.
+      // 플랜·리셋권은 계정 쪽(사용량 캐시가 아직 없어도 있어요), 결제는 사용량 캐시(passive)에서.
+      // 플랜은 organizationRateLimitTier를 그대로(subscription_type과 섞이면 플랜 이력이 번갈아 바뀌어요), 그게 없을 때만 subscription_type
+      let c: typeof cache;
+      try {
+        c = await load();
+      } catch {
+        c = undefined;
       }
-      const q = cache?.quota;
-      if (!q) return undefined;
-      // 캐시를 바깥에서 고치지 못하게 복사해서 줘요
-      const out = structuredClone(q);
-      out.stale = claudeQuotaStale(out, now());
-      return out;
+      const account = c?.account;
+      if (account?.resetCredits && q.resetCredits === undefined) q.resetCredits = structuredClone(account.resetCredits);
+      if (c?.quota?.extra && q.extra === undefined) q.extra = structuredClone(c.quota.extra);
+      const plan = account?.plan ?? claudeSubscriptionType(res);
+      if (plan) q.plan = clipText(plan, 60);
+      return q;
     },
   };
 }

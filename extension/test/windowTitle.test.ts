@@ -15,6 +15,7 @@ registerHooks({
 });
 const stub = (await import(stubUrl)) as typeof import('./helpers/vscode-stub.ts');
 const { sessionTitleLabel, titleValue, WindowTitle, TITLE_CONTEXT_KEY, TITLE_VARIABLE } = (await import('../src/windowTitle.ts')) as typeof import('../src/windowTitle.ts');
+const { decodeTitleMarker } = await import('../src/lib/sendkeys.ts');
 
 const log = { debug() {}, info() {}, warn() {}, error() {} } as never;
 
@@ -95,4 +96,42 @@ test('WindowTitle: not an agent window → nothing; disconnected → keeps the n
   assert.equal(t.label, '처음 이름', 'same session, not in this page of the list');
   assert.equal(contexts().length, 1);
   t.dispose();
+});
+
+test('WindowTitle.withMarker: puts the zero-width marker after the title value and restores it', async () => {
+  stub.reset();
+  const { daemon } = fakeDaemon({ sessions: [session('s1', { title: '이름' })] });
+  const t = new WindowTitle({ daemon, log, agent: () => 'claude' as AgentKind, folder: () => 'C:\\p', sessionId: () => 's1' });
+  await t.refresh();
+  const restore = await t.withMarker('1011');
+  assert.deepEqual(contexts().at(-1), [TITLE_CONTEXT_KEY, ': 이름\u200C\u200B\u200C\u200C']);
+  assert.equal(decodeTitleMarker(String(contexts().at(-1)![1])), '1011');
+  await restore!();
+  assert.deepEqual(contexts().at(-1), [TITLE_CONTEXT_KEY, ': 이름']);
+  await restore!(); // 두 번 불러도 한 번만
+  assert.equal(contexts().length, 3);
+  t.dispose();
+});
+
+test('WindowTitle.withMarker: a refresh during marking keeps the marker, and the restore re-applies the new name', async () => {
+  stub.reset();
+  const p = { sessions: [session('s1', { title: '처음' })] };
+  const { daemon } = fakeDaemon(p);
+  const t = new WindowTitle({ daemon, log, agent: () => 'claude' as AgentKind, folder: () => 'C:\\p', sessionId: () => 's1' });
+  const restore = await t.withMarker('10');
+  assert.equal(stub.state.executed.filter((e) => e.id === 'registerWindowTitleVariable').length, 1, 'registers the variable first');
+  assert.deepEqual(contexts().at(-1), [TITLE_CONTEXT_KEY, '\u200C\u200B']);
+  p.sessions = [session('s1', { title: '새 이름' })];
+  await t.refresh();
+  assert.deepEqual(contexts().at(-1), [TITLE_CONTEXT_KEY, ': 새 이름\u200C\u200B'], 'refresh does not clobber the marker');
+  await restore!();
+  assert.deepEqual(contexts().at(-1), [TITLE_CONTEXT_KEY, ': 새 이름']);
+  t.dispose();
+});
+
+test('WindowTitle.withMarker: not an agent window → no marker', async () => {
+  stub.reset();
+  const t = new WindowTitle({ daemon: fakeDaemon({ sessions: [] }).daemon, log, agent: () => undefined, folder: () => undefined, sessionId: () => undefined });
+  assert.equal(await t.withMarker('1'), undefined);
+  assert.equal(stub.state.executed.length, 0);
 });

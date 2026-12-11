@@ -18,6 +18,8 @@ import {
   quotaIsStale,
   REFRESH_FORCE_MIN_GAP_MS,
   REFRESH_MIN_GAP_MS,
+  REFRESH_GAP_SLACK_MS,
+  REFRESH_MIN_GAP_MS_BY_AGENT,
   SCAN_RETRY_BASE_MS,
   USAGE_INDEX_FILE,
   type UsageServiceOptions,
@@ -830,7 +832,7 @@ test('refreshQuota: min interval (10 min, force 30 s), single-flight, errors kep
   assert.deepEqual((await svc.refreshQuota({ force: true })).refreshed, ['codex']);
   assert.equal(calls, 2);
   clock.t += REFRESH_MIN_GAP_MS;
-  // Claude만 물으면 서버 조회는 없어요(마지막 값만)
+  // refresh가 없는 리더(여기 Claude)는 서버 조회 없이 마지막 값만
   const rc = await svc.refreshQuota({ agent: 'claude', force: true });
   assert.deepEqual(rc.refreshed, []);
   assert.equal(rc.quotas[0]!.agent, 'claude');
@@ -855,6 +857,123 @@ test('refreshQuota: min interval (10 min, force 30 s), single-flight, errors kep
   assert.equal(s.quotas.find((x) => x.agent === 'codex')!.windows[0]!.usedPercent, 14);
   await new Promise((r) => setTimeout(r, 20));
   assert.ok(changes >= 1, 'refresh notifies');
+  svc.stop();
+});
+
+test('Claude refresh (claudeAccount): 5-min non-force gap (less slack) vs 10 min for Codex, force 30 s; reset credits kept; one plan period and one series across sources', async () => {
+  const clock = { t: NOW };
+  const reset = new Date(NOW + 48 * H).toISOString();
+  const win = (used: number) => [{ kind: 'weekly' as const, usedPercent: used, windowMinutes: 10080, resetsAt: reset }];
+  let claudeCalls = 0;
+  let codexCalls = 0;
+  // passive(~/.claude.json): 22시간 지난 캐시 — 리셋권·결제·플랜은 여기에만 있어요
+  let passive: AgentQuota = {
+    agent: 'claude',
+    source: 'claudeCache',
+    observedAt: new Date(NOW - 22 * H).toISOString(),
+    plan: 'default_claude_max_5x',
+    windows: win(40),
+    resetCredits: { available: 1 },
+    extra: { kind: 'extraUsage', enabled: false },
+    stale: true,
+  };
+  const claude: QuotaReader = {
+    agent: 'claude',
+    passive: async () => passive,
+    async refresh() {
+      claudeCalls++;
+      // 실제 리더처럼 리셋권·결제·플랜을 passive에서 이어 받은 값
+      return {
+        agent: 'claude',
+        source: 'claudeAccount',
+        observedAt: new Date(clock.t).toISOString(),
+        plan: passive.plan,
+        windows: win(50 + claudeCalls),
+        resetCredits: { available: 1 },
+        extra: { kind: 'extraUsage', enabled: false },
+        stale: false,
+      };
+    },
+  };
+  const codex: QuotaReader = {
+    agent: 'codex',
+    passive: async () => undefined,
+    async refresh() {
+      codexCalls++;
+      return { agent: 'codex', source: 'codexAccount', observedAt: new Date(clock.t).toISOString(), windows: win(10), stale: false };
+    },
+  };
+  assert.equal(REFRESH_MIN_GAP_MS_BY_AGENT.claude, 5 * 60_000);
+  const { svc } = make({ clock, quotaReaders: [claude, codex] });
+
+  const r1 = await svc.refreshQuota({ force: false });
+  assert.deepEqual(r1.refreshed, ['claude', 'codex']);
+  const c1 = r1.quotas.find((x) => x.agent === 'claude')!;
+  assert.equal(c1.source, 'claudeAccount');
+  assert.equal(c1.stale, false);
+  assert.equal(c1.windows[0]!.usedPercent, 51);
+  assert.deepEqual(c1.resetCredits, { available: 1 }, 'the picked claudeAccount value keeps its reset credits');
+  assert.deepEqual(c1.extra, { kind: 'extraUsage', enabled: false });
+  assert.equal(c1.plan, 'default_claude_max_5x');
+
+  // force가 아니면 Claude 5분, Codex 10분(통합 창이 5분마다 물어도 몇 초 차이로 건너뛰지 않게 15초 여유)
+  clock.t += 5 * 60_000 - REFRESH_GAP_SLACK_MS - 1_000;
+  assert.deepEqual((await svc.refreshQuota({ force: false })).refreshed, []);
+  clock.t += 1_000;
+  assert.deepEqual((await svc.refreshQuota({ force: false })).refreshed, ['claude']);
+  clock.t += 5 * 60_000;
+  assert.deepEqual((await svc.refreshQuota({ force: false })).refreshed, ['claude', 'codex']);
+  // force는 30초
+  clock.t += REFRESH_FORCE_MIN_GAP_MS - 1_000;
+  assert.deepEqual((await svc.refreshQuota({ agent: 'claude', force: true })).refreshed, []);
+  clock.t += 1_000;
+  assert.deepEqual((await svc.refreshQuota({ agent: 'claude', force: true })).refreshed, ['claude']);
+  assert.equal(claudeCalls, 4);
+  assert.equal(codexCalls, 2);
+
+  // Claude Code가 그 사이 ~/.claude.json에 더 새 캐시를 남김(같은 플랜) — claudeAccount·claudeCache가 번갈아 와도 플랜 기간·시계열은 하나
+  clock.t += 60_000;
+  passive = { ...passive, observedAt: new Date(clock.t).toISOString(), windows: win(56), stale: false };
+  clock.t += 5 * 60_000;
+  await svc.refreshQuota({ agent: 'claude', force: false });
+  const s = await svc.summary();
+  const plans = s.planHistory.filter((p) => p.agent === 'claude');
+  assert.equal(plans.length, 1);
+  assert.equal(plans[0]!.plan, 'default_claude_max_5x');
+  const series = s.quotaSeries.filter((x) => x.agent === 'claude' && x.kind === 'weekly');
+  assert.equal(series.length, 1);
+  assert.ok(series[0]!.points.length >= 5);
+  svc.stop();
+});
+
+test('a failing Claude refresh keeps the old passive value, stale, with the error line', async () => {
+  const passive: AgentQuota = {
+    agent: 'claude',
+    source: 'claudeCache',
+    observedAt: new Date(NOW - 22 * H).toISOString(),
+    windows: [{ kind: 'weekly', usedPercent: 40, resetsAt: new Date(NOW + 48 * H).toISOString() }],
+    resetCredits: { available: 1 },
+    stale: true,
+  };
+  const { svc } = make({
+    quotaReaders: [
+      {
+        agent: 'claude',
+        passive: async () => passive,
+        refresh: async () => {
+          throw new Error('claude get_usage timed out after 30s');
+        },
+      },
+    ],
+  });
+  const r = await svc.refreshQuota({ agent: 'claude', force: true });
+  assert.deepEqual(r.refreshed, ['claude']);
+  const c = r.quotas[0]!;
+  assert.equal(c.source, 'claudeCache');
+  assert.equal(c.stale, true);
+  assert.equal(c.windows[0]!.usedPercent, 40);
+  assert.deepEqual(c.resetCredits, { available: 1 });
+  assert.match(c.error ?? '', /timed out/);
   svc.stop();
 });
 

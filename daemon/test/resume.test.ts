@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { ErrorCode, RpcError, RpcPeer, type PinnedSession } from '@mark42/protocol';
+import { CAPABILITY_OPEN_PIPELINE, ErrorCode, RpcError, RpcPeer, type PinnedSession } from '@mark42/protocol';
+import { ForegroundLane, KEYS_HOLD_MAX_MS } from '../src/foregroundLane.ts';
+import { createMemoryLogger } from '../src/log.ts';
 import { Registry } from '../src/registry.ts';
 import {
   createRemoteSessionProbe,
@@ -791,4 +793,397 @@ test('resume.runNow (boot set) sends applySettings with the boot prompt', async 
   } finally {
     t.cleanup();
   }
+});
+
+// ---- 재개 열기 파이프라인(2026-12-11) — 'panel' 단계에서 다음 창, 전경 차례(foregroundLane)
+
+function deferred<T = void>(): { promise: Promise<T>; resolve: (v: T) => void } {
+  let resolve!: (v: T) => void;
+  const promise = new Promise<T>((r) => (resolve = r));
+  return { promise, resolve };
+}
+
+/** 파이프라인 시험용 가짜 창들 — 단계·결과를 시험이 직접 보내요 */
+function pipelineDeps(opts: { capable?: (slotId: string) => boolean; hello?: (slotId: string) => boolean } = {}) {
+  const events: string[] = [];
+  const stages = new Map<string, ReturnType<typeof deferred<boolean>>>();
+  const results = new Map<string, ReturnType<typeof deferred<{ ok: boolean } | undefined>>>();
+  const lane = new ForegroundLane();
+  let n = 0;
+  let turns = 0;
+  let released = 0;
+  const stageOf = (id: string) => {
+    let d = stages.get(id);
+    if (!d) stages.set(id, (d = deferred<boolean>()));
+    return d;
+  };
+  const resultOf = (id: string) => {
+    let d = results.get(id);
+    if (!d) results.set(id, (d = deferred<{ ok: boolean } | undefined>()));
+    return d;
+  };
+  const deps = {
+    live: async () => [],
+    lane,
+    turn: async () => {
+      turns++;
+      return () => {
+        released++;
+        events.push('turn released');
+      };
+    },
+    open: async (p: { sessionId?: string }) => {
+      events.push(`open ${p.sessionId}`);
+      const i = ++n;
+      return { status: 'launched' as const, slotId: `slot${i}`, requestId: `r${i}` };
+    },
+    waitHello: async (slotId: string) => {
+      if (opts.hello && !opts.hello(slotId)) return undefined;
+      return opts.capable && !opts.capable(slotId) ? {} : { capabilities: [CAPABILITY_OPEN_PIPELINE] };
+    },
+    waitStage: (requestId: string) => stageOf(requestId).promise,
+    waitResult: (requestId: string) => {
+      events.push(`wait ${requestId}`);
+      return resultOf(requestId).promise;
+    },
+    panelFocusGraceMs: 0,
+    gapMs: 0,
+  };
+  return {
+    deps,
+    events,
+    lane,
+    panel: (id: string) => stageOf(id).resolve(true),
+    report: (id: string, ok = true) => resultOf(id).resolve({ ok }),
+    get turns() {
+      return turns;
+    },
+    get released() {
+      return released;
+    },
+  };
+}
+
+const effortPin = (id: string) => pin({ id, sessionId: `s-${id}`, agent: 'claude', autoSend: false, settings: { effort: 'high' } });
+const plainPin = (id: string) => pin({ id, sessionId: `s-${id}`, agent: 'claude', autoSend: false });
+
+test('pipeline: a key window advances at its panel (not its report); the run turn is released before the reports, done waits for all', async () => {
+  const t = pipelineDeps();
+  let finished = false;
+  const run = startResume({ ...t.deps, pinned: () => [effortPin('a'), effortPin('b')] });
+  void run.done.then(() => (finished = true));
+  await until(() => t.events.includes('open s-a'));
+  await delay(10);
+  assert.deepEqual(t.events, ['open s-a', 'wait r1'], 'the next window waits for the panel');
+  t.panel('r1');
+  await until(() => t.events.includes('open s-b'));
+  assert.ok(!t.events.includes('turn released'));
+  t.panel('r2');
+  await until(() => t.events.includes('turn released'));
+  assert.deepEqual(t.events, ['open s-a', 'wait r1', 'open s-b', 'wait r2', 'turn released'], 'turn released after the last panel, before any report');
+  await delay(10);
+  assert.equal(finished, false, 'done still waits for the reports');
+  t.report('r2');
+  t.report('r1');
+  const out = await run.done;
+  assert.deepEqual(out.started, ['a', 'b']);
+  assert.deepEqual(t.lane.snapshot(), { holds: [], waiting: [] }, 'boot holds released after the panels');
+});
+
+test('pipeline: no panel within the ready timeout → the next window opens; done still waits for the stuck window', async () => {
+  const t = pipelineDeps();
+  const log: string[] = [];
+  const run = startResume({
+    ...t.deps,
+    pinned: () => [effortPin('a'), effortPin('b')],
+    readyAfterHelloTimeoutMs: 20,
+    waitStage: (_id: string, _s: 'panel', ms: number) => new Promise<boolean>((r) => setTimeout(() => r(false), ms)),
+    log: createMemoryLogger(log),
+  });
+  await until(() => t.events.includes('open s-b'));
+  assert.ok(log.some((l) => l.startsWith('warn') && l.includes("no 'panel' stage")));
+  t.report('r2');
+  let finished = false;
+  void run.done.then(() => (finished = true));
+  await delay(40);
+  assert.equal(finished, false, 'r1 has not reported yet');
+  t.report('r1');
+  assert.deepEqual((await run.done).started, ['a', 'b']);
+});
+
+test('pipeline: no hello within the hello timeout → the boot hold is released, the next window opens, a warning is logged', async () => {
+  const t = pipelineDeps({ hello: (slot) => slot !== 'slot1' });
+  const log: string[] = [];
+  const run = startResume({ ...t.deps, pinned: () => [effortPin('a'), effortPin('b')], log: createMemoryLogger(log) });
+  await until(() => t.events.includes('open s-b'));
+  assert.ok(log.some((l) => l.startsWith('warn') && l.includes('no hello from slot slot1')));
+  t.panel('r2');
+  t.report('r1');
+  t.report('r2');
+  await run.done;
+  assert.deepEqual(t.lane.snapshot(), { holds: [], waiting: [] });
+});
+
+test('pipeline: a legacy window (no agent.openPipeline) with keys keeps today’s rule — next window after its report, an exclusive keys hold meanwhile', async () => {
+  const t = pipelineDeps({ capable: (slot) => slot !== 'slot1' });
+  const run = startResume({ ...t.deps, pinned: () => [effortPin('a'), effortPin('b')] });
+  await until(() => t.events.includes('wait r1'));
+  await delay(10);
+  assert.deepEqual(t.events, ['open s-a', 'wait r1']);
+  assert.deepEqual(t.lane.snapshot().holds, [{ kind: 'keys', requestId: 'r1' }], 'the daemon holds the key turn for the old window');
+  t.report('r1');
+  await until(() => t.events.includes('open s-b'));
+  t.panel('r2');
+  t.report('r2');
+  await run.done;
+  assert.deepEqual(t.lane.snapshot(), { holds: [], waiting: [] });
+});
+
+test('pipeline: windows without keys are spaced by the gap only, and a 4th boot waits until one of three reaches its panel', async () => {
+  const t = pipelineDeps();
+  const sleeps: number[] = [];
+  let clock = 1000;
+  const run = startResume({
+    ...t.deps,
+    pinned: () => [plainPin('a'), plainPin('b'), plainPin('c'), plainPin('d')],
+    gapMs: 50,
+    now: () => clock,
+    sleep: async (ms: number) => {
+      sleeps.push(ms);
+      clock += ms;
+    },
+  });
+  await until(() => t.events.includes('open s-c'));
+  await delay(10);
+  assert.deepEqual(
+    t.events.filter((e) => e.startsWith('open')),
+    ['open s-a', 'open s-b', 'open s-c'],
+    'not delayed until each panel',
+  );
+  assert.deepEqual(sleeps, [50, 50, 50], 'gap counted from the previous spawn');
+  assert.deepEqual(t.lane.snapshot().waiting, [{ kind: 'spawn' }], 'the 4th boot waits for a free boot slot');
+  t.panel('r2');
+  await until(() => t.events.includes('open s-d'));
+  for (const id of ['r1', 'r3', 'r4']) t.panel(id);
+  for (const id of ['r1', 'r2', 'r3', 'r4']) t.report(id);
+  assert.deepEqual((await run.done).started, ['a', 'b', 'c', 'd']);
+  assert.deepEqual(t.lane.snapshot(), { holds: [], waiting: [] });
+});
+
+test('pipeline: a boot waits while another window holds the exclusive key turn', async () => {
+  const t = pipelineDeps();
+  const keys = await t.lane.acquireExclusive('keys', { requestId: 'earlier-run', clientId: 'c9' }, 10_000);
+  const run = startResume({ ...t.deps, pinned: () => [plainPin('a')] });
+  await delay(20);
+  assert.deepEqual(t.events, [], 'no spawn during a key burst');
+  keys();
+  await until(() => t.events.includes('open s-a'));
+  t.panel('r1');
+  t.report('r1');
+  await run.done;
+});
+
+test('pipeline: a focusLater focus in a second run waits for an in-flight key turn (exclusive focus hold)', async () => {
+  const t = pipelineDeps();
+  const focused: string[] = [];
+  const keys = await t.lane.acquireExclusive('keys', { requestId: 'first-run-window', clientId: 'c1' }, 10_000);
+  const run = startSessionResume(
+    {
+      ...t.deps,
+      pinned: () => [plainPin('c')],
+      windowHolds: () => true,
+      focus: (_a, sid) => {
+        focused.push(sid);
+        return true;
+      },
+    },
+    [{ pinnedId: 'c', prompt: 'none' }],
+  );
+  assert.deepEqual((await run.preSkipped).map((s) => [s.id, s.reason]), [['c', 'open']]);
+  await delay(20);
+  assert.deepEqual(focused, [], 'no focus while another window is typing');
+  keys();
+  await run.done;
+  assert.deepEqual(focused, ['s-c']);
+  assert.deepEqual(t.lane.snapshot().holds.map((h) => h.kind), ['focus'], 'a short focus hold stays until FOCUS_HOLD_MS');
+});
+
+test('pipeline: the focus hold lasts until a slow focus relaunch finishes, then the grace — a queued key turn waits for both', async () => {
+  const t = pipelineDeps();
+  const relaunch = deferred<boolean>();
+  let focusCalled = false;
+  const run = startSessionResume(
+    {
+      ...t.deps,
+      pinned: () => [plainPin('c')],
+      windowHolds: () => true,
+      focus: () => {
+        focusCalled = true;
+        return relaunch.promise; // exe 다시 실행이 오래 걸려요(FOCUS_HOLD_MS보다)
+      },
+      focusHoldMs: 30,
+    },
+    [{ pinnedId: 'c', prompt: 'none' }],
+  );
+  await until(() => focusCalled);
+  const keys = (async () => t.lane.acquireExclusive('keys', { requestId: 'other-window', clientId: 'c2' }, 10_000))();
+  let granted = false;
+  void keys.then(() => (granted = true));
+  await delay(80); // grace(30 ms)를 넘겨도
+  assert.equal(granted, false, 'no key turn while the focus relaunch is still running');
+  relaunch.resolve(true);
+  await delay(10);
+  assert.equal(granted, false, 'the grace after the relaunch still holds');
+  await until(() => granted);
+  (await keys)();
+  await run.done;
+  assert.deepEqual(t.lane.snapshot(), { holds: [], waiting: [] });
+});
+
+test('pipeline: a failed or throwing focus releases its hold at once', async () => {
+  const t = pipelineDeps();
+  const run = startSessionResume(
+    {
+      ...t.deps,
+      pinned: () => [plainPin('c'), plainPin('d')],
+      windowHolds: () => true,
+      focus: async (_a, sid) => {
+        if (sid === 's-d') throw new Error('relaunch broke');
+        return false;
+      },
+    },
+    ['c', 'd'].map((pinnedId) => ({ pinnedId, prompt: 'none' as const })),
+  );
+  await run.done.catch(() => undefined);
+  assert.deepEqual(t.lane.snapshot(), { holds: [], waiting: [] });
+});
+
+test('pipeline: the boot hold is re-armed after the spawn (hello + ready + grace + margin), so a slow prep does not eat it', async () => {
+  const t = pipelineDeps();
+  const extended: number[] = [];
+  const lane = t.lane;
+  const realShared = lane.acquireShared.bind(lane);
+  lane.acquireShared = async (...a: Parameters<typeof lane.acquireShared>) => {
+    const r = await realShared(...a);
+    const orig = r.extend;
+    return Object.assign(r, {
+      extend: (ms: number) => {
+        extended.push(ms);
+        orig(ms);
+      },
+    });
+  };
+  const run = startResume({ ...t.deps, pinned: () => [plainPin('a')], helloTimeoutMs: 1000, readyAfterHelloTimeoutMs: 200, panelFocusGraceMs: 0 });
+  await until(() => t.events.includes('open s-a'));
+  await until(() => extended.length > 0);
+  assert.deepEqual(extended, [1000 + 200 + 0 + 5000]);
+  t.panel('r1');
+  t.report('r1');
+  await run.done;
+});
+
+test('pipeline: the legacy keys hold is capped at KEYS_HOLD_MAX_MS while the report wait goes on to resultTimeout', async () => {
+  const t = pipelineDeps({ capable: () => false });
+  const asked: number[] = [];
+  const lane = t.lane;
+  const realExclusive = lane.acquireExclusive.bind(lane);
+  lane.acquireExclusive = (kind, owner, ms, o) => {
+    asked.push(ms);
+    return realExclusive(kind, owner, ms, o);
+  };
+  const run = startResume({ ...t.deps, pinned: () => [effortPin('a')], resultTimeoutMs: 120_000 });
+  await until(() => t.events.includes('wait r1'));
+  assert.deepEqual(asked, [KEYS_HOLD_MAX_MS]);
+  t.report('r1');
+  await run.done;
+});
+
+test('pipeline: the progress list gets the planned and pre-skipped windows before the turn, then launching/launched/failed and end()', async () => {
+  const t = pipelineDeps();
+  const calls: string[] = [];
+  let turnGiven = false;
+  const gate = deferred();
+  const pins = [effortPin('a'), plainPin('held'), plainPin('boom'), plainPin('b')];
+  const run = startSessionResume(
+    {
+      ...t.deps,
+      pinned: () => pins,
+      windowHolds: (_a, sid) => sid === 's-held',
+      focus: () => true,
+      turn: async () => {
+        await gate.promise;
+        turnGiven = true;
+        return () => calls.push('turn released');
+      },
+      open: async (p) => {
+        if (p.sessionId === 's-boom') throw new Error('boom');
+        return t.deps.open(p);
+      },
+      progress: (entries) => {
+        calls.push(`progress ${entries.map((e) => `${e.pin.id}${e.skip ? `:${e.skip.reason}` : ''}`).join(',')} turn=${turnGiven}`);
+        return {
+          launching: (id) => calls.push(`launching ${id}`),
+          launched: (id, r) => calls.push(`launched ${id} ${r.status} ${r.slotId} ${r.requestId}`),
+          failed: (id, d) => calls.push(`failed ${id} ${d}`),
+          skipped: (id, reason) => calls.push(`skipped ${id} ${reason}`),
+          end: () => calls.push('end'),
+        };
+      },
+    },
+    ['a', 'held', 'boom', 'b'].map((pinnedId) => ({ pinnedId, prompt: 'none' as const })),
+  );
+  await run.planned;
+  await delay(10);
+  assert.deepEqual(calls, ['progress a,held:open,boom,b turn=false'], 'called once, before the turn');
+  gate.resolve();
+  await until(() => t.events.includes('open s-a'));
+  t.panel('r1');
+  await until(() => calls.includes('end'));
+  t.panel('r2');
+  t.report('r1');
+  t.report('r2');
+  await run.done;
+  assert.deepEqual(calls, [
+    'progress a,held:open,boom,b turn=false',
+    'launching a',
+    'launched a launched slot1 r1',
+    'launching boom',
+    'failed boom boom',
+    'launching b',
+    'launched b launched slot2 r2',
+    'turn released',
+    'end',
+  ]);
+});
+
+test('pipeline: end() is called even when the launch loop throws', async () => {
+  const t = pipelineDeps();
+  const calls: string[] = [];
+  const run = startResume({
+    ...t.deps,
+    pinned: () => [effortPin('a')],
+    waitHello: async () => {
+      throw new Error('hello broke');
+    },
+    progress: () => ({
+      launching: () => undefined,
+      launched: () => undefined,
+      failed: () => undefined,
+      skipped: () => undefined,
+      end: () => calls.push('end'),
+    }),
+  });
+  await assert.rejects(run.done, /hello broke/);
+  assert.deepEqual(calls, ['end']);
+});
+
+test('pipeline: without a progress dep or pipeline deps the old behaviour stays (no list, report wait)', async () => {
+  // 옛 방식은 위 시험들('auto-send windows go one at a time' 등)이 지켜요 — 여기서는 progress 없이도 끝까지 가는지만
+  const out = await runResume({
+    pinned: () => [plainPin('a')],
+    live: async () => [],
+    open: async () => ({ status: 'launched', slotId: 'x', requestId: 'r' }),
+    gapMs: 0,
+  });
+  assert.deepEqual(out.started, ['a']);
 });

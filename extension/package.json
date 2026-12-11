@@ -129,7 +129,8 @@
       { "command": "mark42.agentUpdate.reload", "title": "%command.agentUpdate.reload%", "category": "Mark42", "icon": "$(debug-restart)" },
       { "command": "mark42.agentUpdate.apply", "title": "%command.agentUpdate.apply%", "category": "Mark42", "icon": "$(arrow-circle-up)" },
       { "command": "mark42.agentUpdate.unverified", "title": "%command.agentUpdate.unverified%", "category": "Mark42", "icon": "$(warning)" },
-      { "command": "mark42.update.check", "title": "%command.update.check%", "category": "Mark42", "icon": "$(cloud-download)" }
+      { "command": "mark42.update.check", "title": "%command.update.check%", "category": "Mark42", "icon": "$(cloud-download)" },
+      { "command": "mark42.applyPendingSteps", "title": "%command.applyPendingSteps%", "category": "Mark42", "icon": "$(warning)" }
     ],
     "menus": {
       "commandPalette": [

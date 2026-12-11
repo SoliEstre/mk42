@@ -7,7 +7,7 @@ import {
   type PinnedSession,
   type SessionSummary,
 } from '@mark42/protocol';
-import { CLONE_REQUEST_TIMEOUT_MS, HubStore } from '../src/store.ts';
+import { CLONE_REQUEST_TIMEOUT_MS, HubStore, USAGE_QUOTA_POLL_MS, type PageVisibility } from '../src/store.ts';
 import { TopicDebouncer, expandTopics } from '../src/refresh.ts';
 import { FakeConnection, FakeTimers, flush } from './fakes.ts';
 import { setLanguage } from '../src/i18n.ts';
@@ -370,7 +370,7 @@ test('Antigravity: 새 대화 창은 agent-antigravity 역할, 고정하면 모�
 
 // ---- 사용량(D57) ----
 
-function usageStore() {
+function usageStore(pageVisibility?: PageVisibility) {
   const conn = new FakeConnection();
   let quotaPlan = 'pro';
   conn
@@ -405,7 +405,7 @@ function usageStore() {
   const timers = new FakeTimers();
   const errors: string[] = [];
   const infos: string[] = [];
-  const store = new HubStore(conn, { timers, onError: (m) => errors.push(m), onInfo: (m) => infos.push(m) });
+  const store = new HubStore(conn, { timers, ...(pageVisibility ? { pageVisibility } : {}), onError: (m) => errors.push(m), onInfo: (m) => infos.push(m) });
   return { conn, store, timers, errors, infos, setPlan: (p: string) => (quotaPlan = p) };
 }
 
@@ -457,6 +457,143 @@ test('store 사용량: 탭이 안 보이면 읽지 않고, 열 때 요약 + 잔�
   assert.equal(conn.count('usage.summary'), 2);
   assert.deepEqual(errors, []);
   store.dispose();
+});
+
+test('store 사용량: 탭이 보이는 동안 5분마다 잔여량을 force:false로 묻고, 끊긴 동안은 건너뛰고, 안 보이면 멈춰요', async () => {
+  const { conn, store, timers } = usageStore();
+  store.start();
+  await flush(20);
+  // 안 보이면 묻지 않아요
+  timers.advance(USAGE_QUOTA_POLL_MS * 2);
+  await flush(20);
+  assert.equal(conn.count('usage.refreshQuota'), 0);
+
+  store.setUsageVisible(true);
+  await flush(20);
+  assert.equal(conn.count('usage.refreshQuota'), 1, 'opening asks once');
+  timers.advance(USAGE_QUOTA_POLL_MS - 1);
+  await flush(20);
+  assert.equal(conn.count('usage.refreshQuota'), 1);
+  timers.advance(1);
+  await flush(20);
+  assert.equal(conn.count('usage.refreshQuota'), 2);
+  assert.deepEqual(conn.requests.filter((r) => r.method === 'usage.refreshQuota').at(-1)?.params, { force: false });
+  timers.advance(USAGE_QUOTA_POLL_MS);
+  await flush(20);
+  assert.equal(conn.count('usage.refreshQuota'), 3);
+
+  // 끊긴 동안은 묻지 않고, 타이머는 계속(다시 연결되면 다음 차례에)
+  conn.setStatus('disconnected');
+  timers.advance(USAGE_QUOTA_POLL_MS);
+  await flush(20);
+  assert.equal(conn.count('usage.refreshQuota'), 3);
+  conn.status = 'connected'; // 재연결 처리(전부 다시 읽기) 없이 상태만 — 타이머 차례만 봐요
+  timers.advance(USAGE_QUOTA_POLL_MS);
+  await flush(20);
+  assert.equal(conn.count('usage.refreshQuota'), 4);
+
+  // 안 보이면 멈춰요
+  store.setUsageVisible(false);
+  timers.advance(USAGE_QUOTA_POLL_MS * 3);
+  await flush(20);
+  assert.equal(conn.count('usage.refreshQuota'), 4);
+  // 다시 보이면 처음부터(열 때 한 번 + 5분마다), 타이머는 하나만
+  store.setUsageVisible(true);
+  await flush(20);
+  assert.equal(conn.count('usage.refreshQuota'), 5);
+  timers.advance(USAGE_QUOTA_POLL_MS);
+  await flush(20);
+  assert.equal(conn.count('usage.refreshQuota'), 6);
+  store.dispose();
+  timers.advance(USAGE_QUOTA_POLL_MS * 2);
+  await flush(20);
+  assert.equal(conn.count('usage.refreshQuota'), 6, 'dispose stops the poll');
+});
+
+/** 창 보임 여부를 손으로 바꾸는 가짜 — 바꾸면 visibilitychange처럼 알려요 */
+class FakePage implements PageVisibility {
+  shown = true;
+  #cbs = new Set<() => void>();
+  visible(): boolean {
+    return this.shown;
+  }
+  onChange(cb: () => void): () => void {
+    this.#cbs.add(cb);
+    return () => this.#cbs.delete(cb);
+  }
+  set(shown: boolean): void {
+    this.shown = shown;
+    for (const cb of [...this.#cbs]) cb();
+  }
+  get listeners(): number {
+    return this.#cbs.size;
+  }
+}
+
+test('store 사용량: 탭이 보여도 창이 최소화·숨김이면 5분 차례를 건너뛰고, 다시 보이면 한 번만 물어요', async () => {
+  const page = new FakePage();
+  const { conn, store, timers } = usageStore(page);
+  store.start();
+  await flush(20);
+  store.setUsageVisible(true);
+  await flush(20);
+  assert.equal(conn.count('usage.refreshQuota'), 1, 'opening asks once');
+
+  // 창을 최소화 — 차례가 몇 번 지나도 묻지 않아요
+  page.set(false);
+  await flush(20);
+  assert.equal(conn.count('usage.refreshQuota'), 1, 'hiding does not ask');
+  timers.advance(USAGE_QUOTA_POLL_MS * 3);
+  await flush(20);
+  assert.equal(conn.count('usage.refreshQuota'), 1, 'hidden page: ticks skipped');
+
+  // 다시 보이면 건너뛴 만큼이 아니라 한 번, 5분은 거기서 다시 세요
+  page.set(true);
+  await flush(20);
+  assert.equal(conn.count('usage.refreshQuota'), 2);
+  assert.deepEqual(conn.requests.filter((r) => r.method === 'usage.refreshQuota').at(-1)?.params, { force: false });
+  page.set(true); // 건너뛴 차례가 없으면 보임 알림만으로는 묻지 않아요
+  await flush(20);
+  assert.equal(conn.count('usage.refreshQuota'), 2);
+  timers.advance(USAGE_QUOTA_POLL_MS - 1);
+  await flush(20);
+  assert.equal(conn.count('usage.refreshQuota'), 2);
+  timers.advance(1);
+  await flush(20);
+  assert.equal(conn.count('usage.refreshQuota'), 3);
+
+  // 잠깐 숨겼다가 차례 전에 돌아오면 따로 묻지 않아요
+  page.set(false);
+  page.set(true);
+  await flush(20);
+  assert.equal(conn.count('usage.refreshQuota'), 3);
+
+  // 숨긴 채 탭을 닫았다가 창만 다시 보이면 — 탭이 안 보이니 묻지 않아요
+  page.set(false);
+  timers.advance(USAGE_QUOTA_POLL_MS);
+  await flush(20);
+  store.setUsageVisible(false);
+  page.set(true);
+  await flush(20);
+  assert.equal(conn.count('usage.refreshQuota'), 3);
+
+  // 창이 숨은 채 다시 연결되면 요약만 읽고 잔여량은 창이 보일 때로
+  store.setUsageVisible(true);
+  await flush(20);
+  assert.equal(conn.count('usage.refreshQuota'), 4);
+  page.set(false);
+  const summaries = conn.count('usage.summary');
+  conn.setStatus('disconnected');
+  conn.setStatus('connected');
+  await flush(20);
+  assert.equal(conn.count('usage.summary'), summaries + 1);
+  assert.equal(conn.count('usage.refreshQuota'), 4, 'reconnect while hidden: no quota query');
+  page.set(true);
+  await flush(20);
+  assert.equal(conn.count('usage.refreshQuota'), 5);
+
+  store.dispose();
+  assert.equal(page.listeners, 0, 'dispose drops the visibility listener');
 });
 
 test('store 사용량: 필터를 바꾸면 그 기간·에이전트로, 기다리는 사이 바뀐 응답은 버려요', async () => {
@@ -557,17 +694,26 @@ test('store 사용량: 잔여량 새로고침 단추 — 기다리는 동안 ref
   assert.equal(store.data.usage!.quotas.find((q) => q.agent === 'codex')?.plan, 'pro');
   assert.deepEqual(infos, ['한도를 새로 확인했어요: Codex']);
 
-  // 간격 때문에 아무것도 안 물었으면 — 물을 수 있는 에이전트만 이름을 대요(Claude는 빼요)
+  // 간격 때문에 아무것도 안 물었으면 — 고른 에이전트 모두 이름을 대요(Claude도 CLI로 물어요)
   conn.on('usage.refreshQuota', () => ({ quotas: [], refreshed: [] }));
   await store.refreshQuota(true);
-  assert.equal(infos.at(-1), '조금 전에 확인해서 다시 묻지 않았어요: Codex, Antigravity');
+  assert.equal(infos.at(-1), '조금 전에 확인해서 다시 묻지 않았어요: Claude, Codex, Antigravity');
 
-  // Claude 필터: 서버에 물을 길이 없으니 «확인했다»고 하지 않아요
+  // Claude 필터: Claude도 물어서 결과를 그대로 알려요(성공·실패)
   store.setUsageFilter({ agent: 'claude' }, false);
+  conn.on('usage.refreshQuota', () => ({
+    quotas: [{ agent: 'claude', source: 'claudeAccount', observedAt: '2026-12-05T00:00:00Z', windows: [], stale: false }],
+    refreshed: ['claude'],
+  }));
   await store.refreshQuota(true);
   assert.deepEqual(conn.requests.at(-1)?.params, { force: true, agent: 'claude' });
-  assert.equal(infos.at(-1), 'Claude는 서버에 물을 길이 없어 Claude Code가 남긴 값만 다시 읽었어요');
-  assert.ok(!/확인했어요/.test(infos.at(-1)!));
+  assert.equal(infos.at(-1), '한도를 새로 확인했어요: Claude');
+  conn.on('usage.refreshQuota', () => ({
+    quotas: [{ agent: 'claude', source: 'claudeCache', windows: [], stale: true, error: 'claude get_usage timed out after 30s' }],
+    refreshed: ['claude'],
+  }));
+  await store.refreshQuota(true);
+  assert.equal(errors.at(-1), '한도를 새로 확인하지 못했어요: Claude');
   store.setUsageFilter({ agent: 'all' }, false);
 
   // 에이전트 쪽 실패(quota.error)는 오류로

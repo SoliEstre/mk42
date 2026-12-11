@@ -50,6 +50,7 @@ import {
   sortWindows,
   sourceText,
   stackTooltip,
+  staleReasonText,
   usageRows,
   usageSinceMs,
   windowLabel,
@@ -351,6 +352,7 @@ test('출처·리셋권·추가 사용량 문구', () => {
   assert.equal(sourceText(q('codexRollout', 12 * M), now), 'Codex 기록 · 12분 전');
   assert.equal(sourceText(q('codexAccount', M), now), '서버 확인 · 1분 전');
   assert.equal(sourceText(q('agyUsage', 10_000), now), '서버 확인 · 방금 전');
+  assert.equal(sourceText(q('claudeAccount', 2 * M), now), '서버 확인 · 2분 전');
   assert.equal(sourceText({ source: 'claudeCache' }, now), 'Claude Code가 확인한 값 · 시각 모름');
   assert.equal(resetCreditsText({ available: 2, nextExpiresAt: iso(local(2026, 12, 10, 12)) }), '리셋권 2개 · 가장 빠른 만료 12/10');
   assert.equal(resetCreditsText({ available: 0 }), '리셋권 0개');
@@ -442,13 +444,34 @@ test('카드 값 유무: 확인 시각도 창도 없으면(새로고침 실패�
   assert.equal(hasQuotaValue(quota({ windows: [{ kind: 'weekly', usedPercent: 3 }] })), true);
 });
 
-test('한도 새로고침 단추: Claude 필터면 꺼지고 까닭을 툴팁으로', () => {
-  assert.deepEqual(refreshButtonView('claude', true, false), { disabled: true, title: 'usage.refreshQuotaClaudeTitle' });
+test('한도 새로고침 단추: 어느 필터든 켜지고(Claude도 CLI로 물어요), 끊겼거나 묻는 중이면 꺼져요', () => {
+  assert.deepEqual(refreshButtonView('claude', true, false), { disabled: false, title: 'usage.refreshQuotaTitle' });
+  assert.deepEqual(refreshButtonView('claude', false, false), { disabled: true, title: 'usage.refreshQuotaTitle' });
   assert.deepEqual(refreshButtonView('all', true, false), { disabled: false, title: 'usage.refreshQuotaTitle' });
   assert.deepEqual(refreshButtonView('codex', false, false), { disabled: true, title: 'usage.refreshQuotaTitle' });
   assert.deepEqual(refreshButtonView('antigravity', true, true), { disabled: true, title: 'usage.refreshQuotaTitle' });
   assert.match(t('usage.refreshQuota'), /^한도 새로고침$/);
-  assert.match(t('usage.refreshQuotaTitle'), /Claude는 물을 길이 없어/);
+  assert.match(t('usage.refreshQuotaTitle'), /Claude Code/);
+  assert.match(t('usage.refreshQuotaTitle'), /5분마다/);
+});
+
+test('오래됨 배지 풀이: 리셋 지남·6시간 넘음·그 밖, 새로고침 실패 한 줄을 덧붙여요', () => {
+  const now = Date.parse('2026-12-05T12:00:00Z');
+  const reset = quota({ observedAt: iso(now - H), stale: true, windows: [{ kind: 'fiveHour', usedPercent: 40, resetsAt: iso(now - M) }] });
+  assert.equal(staleReasonText(reset, now), t('usage.staleTitle.reset'));
+  assert.match(staleReasonText(reset, now), /리셋됐어요/);
+  const old = quota({ observedAt: iso(now - 22 * H), stale: true, windows: [{ kind: 'weekly', usedPercent: 62, resetsAt: iso(now + 48 * H) }] });
+  assert.equal(staleReasonText(old, now), '오래됐어요 — 22시간 전 확인한 값이에요(6시간이 넘은 값은 믿지 않아요)');
+  assert.equal(
+    staleReasonText({ ...old, error: 'claude get_usage timed out after 30s' }, now),
+    '오래됐어요 — 22시간 전 확인한 값이에요(6시간이 넘은 값은 믿지 않아요)\n마지막 새로고침 실패: claude get_usage timed out after 30s',
+  );
+  assert.match(staleReasonText(quota({ stale: true }), now), /시각 모름/);
+  // 데몬과 시계가 조금 달라 이 쪽에서는 둘 다 아니면 일반 풀이
+  assert.equal(staleReasonText(quota({ observedAt: iso(now - H), stale: true }), now), t('usage.staleTitle'));
+  setLanguage('en');
+  assert.match(staleReasonText(old, now), /^Out of date — last checked 22 h ago/);
+  setLanguage('ko');
 });
 
 test('보이는 요약 상태: 고른 기간·필터와 다르면 읽는 중(loading)·못 읽음(other), 맞으면 다시 읽는 중에도 current', () => {

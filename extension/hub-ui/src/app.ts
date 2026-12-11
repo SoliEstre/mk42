@@ -11,7 +11,7 @@ import type {
 } from '@mark42/protocol';
 import { layoutTabs, modelEffortText, parseCloneUrl, type HubSharedPrefs } from '@mark42/protocol';
 import { ANCHOR_TTL_MS, anchorElement, Bubble, type Anchor } from './bubble.ts';
-import { clear, confirmButton, el, keepScroll } from './dom.ts';
+import { clear, confirmButton, el, HOLD_SELECTOR, isSelectDrag, keepScroll, SelectionHold, selectionInSelectable, selectionInside } from './dom.ts';
 import { canPickFolder, isAbsoluteWinPath, looksLikeRepoAddress, pickFolder, pushRecentFolder } from './host-bridge.ts';
 import type { HubUiCommand } from './host-messages.ts';
 import { t, t as tr } from './i18n.ts';
@@ -197,6 +197,13 @@ export class HubApp {
    */
   #pointerHeldAt = 0;
   #heldRenders = new Set<'pinned' | 'folders' | 'tasks' | 'usage'>();
+  /** 마지막으로 누른 자리 — 단추 안 이름을 끌어 고른 것(SELECT_DRAG_PX 넘게 움직임)과 그냥 누르기를 가려요 */
+  #downAt: { x: number; y: number } | undefined;
+  /**
+   * 이름(.selectable)을 고른 채인 동안도 목록을 다시 그리지 않아요 — 다시 그리면 고른 게 지워져요(데몬 알림이 잦아서 손을 떼자마자
+   * 지워졌어요). 고르기를 처음 본 때부터 SELECTION_HOLD_MS까지만 — 상태는 dom.ts SelectionHold, 다 미루면 미룬 그리기를 해요.
+   */
+  #selHold = new SelectionHold(() => this.#scheduleFlush());
   #clock: ReturnType<typeof setInterval> | undefined;
   /** 작업 탭이 보이고 실행 중인 작업이 있을 때만 도는 1초 시계(걸린 시간만 고쳐 써요) */
   #taskClock: ReturnType<typeof setInterval> | undefined;
@@ -265,6 +272,7 @@ export class HubApp {
     if (this.#clock) clearInterval(this.#clock);
     if (this.#taskClock) clearInterval(this.#taskClock);
     this.#taskClock = undefined;
+    this.#selHold.dispose();
   }
 
   /** action이 있으면(예: 고정 해제 «되돌리기») 말풍선(누를 수 없어요) 대신 위쪽 알림에 단추와 함께, 조금 더 오래 띄워요 */
@@ -318,6 +326,11 @@ export class HubApp {
     document.addEventListener(
       'pointerdown',
       (e) => {
+        this.#downAt = { x: e.clientX, y: e.clientY };
+        // 고를 수 있는 글 밖을 누르면 사용자가 다른 일을 해요 — 고른 이름 때문에 미룬 그리기를 풀어요(화면 틀을 눌러도 고른 게 남아 있어서).
+        // 글 안을 누르면 새로 고르기 시작일 수 있어서 처음부터 다시 재요(그냥 누르기였으면 아래 click에서 풀어요)
+        if (e.target instanceof Element && e.target.closest(HOLD_SELECTOR)) this.#selHold.pressInside();
+        else this.#releaseSelectionHold();
         // 칸막이 끌기는 목록 그리기와 상관없어요 — 오래 끌어도 목록이 멈추지 않게 빼요
         if (e.target instanceof Element && e.target.closest('.splitter')) return;
         const target = anchorElement(e.target);
@@ -341,6 +354,8 @@ export class HubApp {
       'keydown',
       (e) => {
         if (e.key !== 'Enter' && e.key !== ' ') return;
+        // 키보드로 단추·확인란·목록을 눌렀어요 — 고른 이름이 있어도 그 결과(펼치기 등)를 바로 그려요
+        this.#releaseSelectionHold();
         const target = anchorElement(e.target);
         if (!target) return;
         const r = target.getBoundingClientRect();
@@ -364,11 +379,56 @@ export class HubApp {
     window.addEventListener('pointerup', release, true);
     window.addEventListener('pointercancel', release, true);
     window.addEventListener('blur', release);
+    // 단추 안 이름(세션 열기·작업 머리·고정 카드 제목·묶음 머리)을 끌어 골랐으면 그 단추의 click을 삼켜요 — Chromium은 같은 단추 안에서
+    // 누르고 떼면 끌어 골라도 click을 내요. 캡처 단계라 단추에 붙은 처리보다 먼저 돌아요. 키보드(Enter·Space, detail 0)는 그대로.
+    // 삼키지 않은 포인터 클릭은 진짜 누르기예요 — 이름 위를 눌렀어도(손떨림으로 한 글자 골라졌어도) 미룬 그리기를 풀어 그 결과를 바로 그려요
+    document.addEventListener(
+      'click',
+      (e) => {
+        if (e.detail === 0) return;
+        const ctl = e.target instanceof Element ? e.target.closest('button, [role="button"], summary') : null;
+        if (!ctl) return;
+        const sel = document.getSelection();
+        if (ctl.querySelector('.selectable') && selectionInside(sel, ctl)) {
+          // 끌어 골랐거나 두 번 눌러 낱말을 골랐어요(두 번째 click은 다시 누르기가 아니라 고르기) — 단추 처리를 건너뛰고 고른 걸 지켜요
+          if (isSelectDrag(this.#downAt, { x: e.clientX, y: e.clientY }) || e.detail >= 2) {
+            e.preventDefault();
+            e.stopPropagation();
+            return;
+          }
+          // 그냥 누르기 중 손떨림으로 골라진 한두 글자는 지워요(남아 있으면 다시 그리기가 또 미뤄져요)
+          sel?.removeAllRanges();
+        }
+        this.#releaseSelectionHold();
+      },
+      true,
+    );
+    // 값을 바꿨어요(묶음 고르기·확인란·입력칸) — 사용자가 다른 일로 넘어갔어요. 초점을 옮겨도 고른 건 안 풀려서 따로 풀어요
+    document.addEventListener('change', () => this.#releaseSelectionHold(), true);
+    document.addEventListener('input', () => this.#releaseSelectionHold(), true);
+    // 고른 이름이 풀리면(접힘·다른 곳으로) 미뤄 둔 그리기를 해요
+    document.addEventListener('selectionchange', () => {
+      if (this.#selectionHolding()) return;
+      if (this.#heldRenders.size > 0) this.#scheduleFlush();
+    });
+  }
+
+  /** 이름(.selectable)을 고른 채라 그리기를 미뤄야 하면 true — 처음 본 때부터 SELECTION_HOLD_MS까지만(dom.ts SelectionHold) */
+  #selectionHolding(): boolean {
+    return this.#selHold.seen(selectionInSelectable(document.getSelection()));
+  }
+
+  /** 이번 고르기는 더 지키지 않아요(다른 걸 눌렀어요) — 고르기가 풀리면 SelectionHold가 «없음»으로 돌려요 */
+  #releaseSelectionHold(): void {
+    this.#selHold.release();
+    if (this.#heldRenders.size > 0) this.#scheduleFlush();
   }
 
   /** 누르고 있는 중이면 미뤄 두고 true(창 밖에서 떼어 pointerup을 못 받는 경우를 생각해 1.5초 넘게 누르고 있으면 그냥 그려요) */
   #holdRender(region: 'pinned' | 'folders' | 'tasks' | 'usage'): boolean {
-    if (!this.#pointerHeldAt || Date.now() - this.#pointerHeldAt > 1500) return false;
+    const pressed = !!this.#pointerHeldAt && Date.now() - this.#pointerHeldAt <= 1500;
+    // 이름을 고른 채여도 미뤄요(고른 게 지워지지 않게, 최대 SELECTION_HOLD_MS)
+    if (!pressed && !this.#selectionHolding()) return false;
     this.#heldRenders.add(region);
     return true;
   }
@@ -376,6 +436,8 @@ export class HubApp {
   #flushHeldRenders(): void {
     // 아직 누르고 있으면 손을 뗄 때 다시
     if (this.#pointerHeldAt && Date.now() - this.#pointerHeldAt <= 1500) return;
+    // 이름을 고른 채면 고르기가 풀릴 때(selectionchange)·다 미룬 때(타이머) 다시
+    if (this.#selectionHolding()) return;
     const regions = [...this.#heldRenders];
     this.#heldRenders.clear();
     for (const r of regions) {
@@ -1233,8 +1295,8 @@ export class HubApp {
       el(
         'div',
         { cls: 'folder-name' },
-        el('span', { cls: 'label', text: folderLabel(f) }),
-        el('span', { cls: 'path muted', attrs: { title: f.path }, text: f.path }),
+        el('span', { cls: 'label selectable', text: folderLabel(f) }),
+        el('span', { cls: 'path muted selectable', attrs: { title: f.path }, text: f.path }),
       ),
       count && total > 0
         ? el('span', {
@@ -1366,7 +1428,7 @@ export class HubApp {
         attrs: { type: 'button', title: `${s.id}${s.lastPrompt ? `\n${s.lastPrompt}` : ''}` },
         on: { click: () => void store.openSession(f, s) },
       },
-      el('span', { cls: 'title', text: sessionTitle(s) }),
+      el('span', { cls: 'title selectable', text: sessionTitle(s) }),
       el(
         'span',
         { cls: 'meta' },
@@ -1523,9 +1585,9 @@ export class HubApp {
         on: { click: () => this.#toggleTask(key, defaultOpen) },
       },
       el('span', { cls: 'task-twisty', attrs: { 'aria-hidden': 'true' }, text: open ? '▾' : '▸' }),
-      el('span', { cls: 'task-folder', text: folder ? folderLabel(folder) : cwdBasename(st.cwd) }),
+      el('span', { cls: 'task-folder selectable', text: folder ? folderLabel(folder) : cwdBasename(st.cwd) }),
       el('span', { cls: ['agent-chip', st.agent], text: AGENT_LABEL[st.agent] }),
-      title ? el('span', { cls: 'task-session-title', text: title }) : el('span', { cls: 'task-session-title' }),
+      title ? el('span', { cls: 'task-session-title selectable', text: title }) : el('span', { cls: 'task-session-title selectable' }),
       running > 0 ? el('span', { cls: 'badge task-running', text: t('tasks.running', running) }) : null,
       this.#tokens(st.tokens),
       this.#progress(sessionProgress(st), t('tasks.overallProgress')),
