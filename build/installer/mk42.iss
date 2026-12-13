@@ -2,6 +2,8 @@
 ; 실제 설치는 패키지의 설치 엔진(setup\mk42-setup.mjs)이 해요: 마법사는 패키지를 임시 폴더에 풀고 엔진을 돌려 진행을 보여 줘요.
 ; 엔진이 실패하면 «준비» 단계에서 멈춰서 제거 항목도 남지 않아요. 제거는 엔진의 uninstall(창이 떠 있으면 멈춤, 대신 닫지 않음).
 ; package.mjs가 넘기는 값: PkgDir AppVersion VersionInfo OutputDir OutputBase IconFile SourceInfo
+; 패키지에서 쓰는 파일: LICENSE.txt(라이선스 화면), setup\privacy.<en|ko>.txt(설치 전 개인정보 안내 화면 — PRIVACY*.md를 package.mjs가 일반 글로 바꾼 것),
+;   루트의 LICENSE.txt·NOTICE.txt·THIRD-PARTY-NOTICES.md·PRIVACY*.md는 <home> 바로 아래에도 놓아요
 ; 언어(2026-11-05): english·korean — Windows 표시 언어로 골라요. 우리 문구는 모두 [CustomMessages], 엔진에는 --lang으로 같은 언어를 넘겨요
 
 #ifndef PkgDir
@@ -23,11 +25,17 @@ AppName={#AppNameValue}
 AppVersion={#AppVersion}
 AppVerName={#AppNameValue} {#AppVersion}
 AppPublisher=SoliEstre
+AppPublisherURL=https://mk42.estre.so
+AppSupportURL=https://github.com/SoliEstre/mk42/issues
+AppCopyright=Copyright (c) 2026 SoliEstre
 AppComments={#SourceInfo}
 VersionInfoVersion={#VersionInfo}
 VersionInfoProductName=Mk42
 VersionInfoDescription=Mk42 Setup
 VersionInfoCompany=SoliEstre
+VersionInfoCopyright=Copyright (c) 2026 SoliEstre
+; 라이선스(Apache-2.0) 화면 — 조용한 설치(자체 업데이트 /SILENT)에서는 보이지 않아요
+LicenseFile={#PkgDir}\LICENSE.txt
 ; 설치 위치는 Mark42 home으로 정해져 있어요(데몬·창·통합 창이 모두 이 자리를 써요)
 DefaultDirName={param:MK42HOME|{localappdata}\Mark42}
 DisableDirPage=yes
@@ -47,7 +55,7 @@ OutputBaseFilename={#OutputBase}
 #ifdef Test
 Compression=none
 #else
-; 공식 VS Code 설치기처럼 lzma 솔리드 — 앱 1.1GB가 100MB대로 줄어요(zip은 420MB)
+; 업스트림 공식 설치기처럼 lzma 솔리드 — 앱 1.1GB가 100MB대로 줄어요(zip은 420MB)
 Compression=lzma2/max
 SolidCompression=yes
 LZMAUseSeparateProcess=yes
@@ -66,8 +74,9 @@ SetupLogging=yes
 
 [Languages]
 ; english가 첫 항목이어야 해요 — 표시 언어가 둘 다 아니면 첫 항목을 써요
-Name: "english"; MessagesFile: "compiler:Default.isl"
-Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
+; InfoBeforeFile: 설치 전 개인정보 안내(무엇을 읽고, 무엇이 네트워크로 나가는지) — 언어마다
+Name: "english"; MessagesFile: "compiler:Default.isl"; InfoBeforeFile: "{#PkgDir}\setup\privacy.en.txt"
+Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"; InfoBeforeFile: "{#PkgDir}\setup\privacy.ko.txt"
 
 [CustomMessages]
 ; 우리 문구(마법사 기본 문구는 위 .isl). %1… 은 FmtMessage 자리, %n은 줄 바꿈
@@ -115,6 +124,12 @@ Name: "autostart"; Description: "{cm:AutostartTask}"
 [Files]
 ; 마법사가 직접 복사하지 않아요(dontcopy) — PrepareToInstall에서 임시 폴더로 풀어 엔진에 넘겨요
 Source: "{#PkgDir}\*"; DestDir: "{tmp}\pkg"; Flags: dontcopy noencryption recursesubdirs createallsubdirs ignoreversion
+; 라이선스·고지·개인정보 안내는 <home> 바로 아래에도(엔진은 daemon\<버전>\legal\에 깔아요). 제거하면 마법사가 지워요
+Source: "{#PkgDir}\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#PkgDir}\NOTICE.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#PkgDir}\THIRD-PARTY-NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#PkgDir}\PRIVACY.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#PkgDir}\PRIVACY.ko.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Run]
 Filename: "{app}\hub\mk42-hub.exe"; Description: "{cm:OpenHub}"; Flags: postinstall nowait skipifsilent

@@ -372,7 +372,7 @@ const CODEX_SENT_CHECK_MS = 600;
 /**
  * Antigravity(Google, Gemini) 확장 명령 — 번들 1.14.0. openConversation·addContext·triggerSend는 package.json에 없는 숨은 명령이라
  * 쓰기 전에 getCommands(true)로 있는지 보고, 없으면 «antigravity-no-<명령>»으로 물러나요.
- * 확장이 activate()에서 내보내는 {csrfToken, port}는 쓰지 않아요(AGENTS.md §5.11 — 토큰은 읽지 않아요). hub RPC·agy 실행도 없어요.
+ * 확장이 activate()에서 내보내는 {csrfToken, port}는 쓰지 않아요(토큰은 읽지 않아요). hub RPC·agy 실행도 없어요.
  */
 export const ANTIGRAVITY_COMMANDS = {
   /** (workspaceUri?: string) → 새 대화 */

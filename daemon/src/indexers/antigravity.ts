@@ -1,6 +1,6 @@
 // Antigravity(Gemini) 대화 인덱서 — 확장이 띄우는 hub(`agy --hub --app_data_dir=antigravity`)가 쓰는
 // `<데이터 폴더>/conversation_summaries.db`(SQLite, WAL)를 읽기 전용으로 읽어요(D56).
-// hub RPC·확장이 내보내는 토큰은 쓰지 않아요(AGENTS.md §5.11). ~/.gemini의 계정·토큰 파일은 열지 않아요 — 이 파일은
+// hub RPC·확장이 내보내는 토큰은 쓰지 않아요(자격 증명은 읽지 않아요). ~/.gemini의 계정·토큰 파일은 열지 않아요 — 이 파일은
 // conversation_summaries.db와 conversations/ 폴더(<id>.db가 있는지·그 시각)만 봐요.
 // 스키마는 agy 판마다 바뀔 수 있어서 열을 런타임에 확인해요(codex-sqlite.ts와 같은 방식) — 없는 열은 기본값으로 버텨요.
 import { existsSync, watch, type FSWatcher } from 'node:fs';

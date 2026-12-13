@@ -1,4 +1,4 @@
-// Mark42 확장 .vsix 묶기 — 새 의존성 없이 Node zlib로 ZIP을 써요(공개 배포하지 않는 개인용, AGENTS §5.12).
+// Mark42 확장 .vsix 묶기 — 새 의존성 없이 Node zlib로 ZIP을 써요.
 // 담는 것: package.json, dist/extension.cjs, dist/hub-ui.js·hub-ui.css(있으면), 언어 파일(package.nls*.json, l10n/*.json), media/eg.svg. 소스맵·소스·시험은 넣지 않아요.
 // 사용: npm run package  →  extension/out/mark42-<버전>.vsix  (먼저 npm run build)
 import { deflateRawSync, crc32 } from 'node:zlib';

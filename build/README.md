@@ -4,7 +4,7 @@
 
 | 파일 | 내용 |
 |---|---|
-| `upstream.json` | 고정한 업스트림 태그·커밋, 작업 폴더(기본 repo 옆 `../mk42-build/vscode` — 공백 없는 경로로. `MK42_UPSTREAM_DIR`로 바꿔요, 규칙은 `scripts/paths.mjs`) |
+| `upstream.json` | 고정한 업스트림 태그·커밋·Electron 판(THIRD-PARTY-NOTICES의 Electron 항목, 작업 폴더 `package.json`의 `nativeBuild.target`과 맞춰 봐요), 작업 폴더(기본 repo 옆 `../mk42-build/vscode` — 공백 없는 경로로. `MK42_UPSTREAM_DIR`로 바꿔요, 규칙은 `scripts/paths.mjs`) |
 | `product.overlay.json` | `product.json`에 합치는 값 — 이름(`Mk42.exe`·«Mark42»), 데이터 폴더 `.mk42`, `mark42://`, Open VSX, Codex API 제안 허용, `quality: stable`, 내장 Copilot 계정 무력화. `null`은 키 지우기 |
 | `patches/*.patch` | 업스트림 소스 패치(아래) |
 | `scripts/apply.mjs` | 작업 폴더 확인 → 패치 적용(이미 적용된 건 건너뜀) → overlay 합치기 → Mk42 아이콘. `--check`는 상태만 |
@@ -12,6 +12,7 @@
 | `scripts/install.ps1` | (개발용) 빌드한 앱을 `%LOCALAPPDATA%\Mark42\app\Mk42-<태그>-<커밋>`에 복사만 |
 | `scripts/package.mjs` | **설치 패키지** — 아래 «설치 패키지» |
 | `installer/mk42.iss` | 설치 마법사(Inno Setup 6) — `package.mjs --exe`가 컴파일 |
+| `scripts/third-party-notices.mjs` | repo 루트 `THIRD-PARTY-NOTICES.md` 만들기(`--check`는 확인만) — 번들된 npm 패키지(esbuild metafile)·Node.js·통합 창의 .NET 런타임·WebView2 SDK 라이선스 전문, Code - OSS·Electron·Chromium 고지 위치. 의존성이나 Node·.NET 판이 바뀌면 다시 돌려 커밋해요 |
 
 ## 패치 `0001-mark42-core.patch`
 
@@ -44,6 +45,7 @@ node build\scripts\package.mjs [--app <Mk42 앱 폴더>] [--app-version <태그-
 
 - 앱은 기본으로 **이 PC 데몬이 지금 쓰는 Mark42 앱 폴더**(registry.json)를 넣어요. 새 빌드를 넣으려면 `build.ps1` → `install.ps1` 뒤 그 폴더를 `--app`으로.
 - 데몬·확장은 빌드해서(`npm run build`, `npm run package -w extension`), 통합 창 exe는 임시 폴더로 `dotnet publish`해서 넣어요. Node 실행기는 이 스크립트를 돌리는 `node.exe`(24 이상)예요.
+- 법적 고지·개인정보 안내: 패키지 루트와 `daemon\legal\`(설치 엔진이 `<home>\daemon\<버전>\legal\`에)에 `LICENSE.txt`·`NOTICE.txt`·`THIRD-PARTY-NOTICES.md`(지금 담는 Node·.NET 판으로 다시 만들어요 — 커밋된 파일과 다르면 경고)·`PRIVACY.md`·`PRIVACY.ko.md`. 설치 마법사는 LICENSE를 라이선스 화면으로, PRIVACY를 일반 글로 바꾼 `setup\privacy.<en|ko>.txt`를 설치 전 안내 화면(InfoBeforeFile)으로 보여 주고, 같은 파일을 `<home>` 바로 아래에도 놓아요(제거하면 마법사가 지워요).
 - 패키지: `Setup.cmd`, `manifest.json`(구성 요소별 버전·트리 해시), `files\<구성 요소>.json`(파일별 sha256), `runtime\`·`daemon\`·`app\`·`hub\`·`extension\`, `setup\mk42-setup.mjs`(설치 엔진 — `daemon/src/setup/`).
 - 설치 엔진: 해시 확인 → `%LOCALAPPDATA%\Mark42`의 버전 폴더(`runtime\node-<v>`·`daemon\<v>`·`app\Mk42-<v>`)와 한 자리(`hub\mk42-hub.exe`·`extension\`)에 복사(같은 버전은 건너뜀) → 데몬 끄기(`$/shutdown`, 옛 데몬은 파이프로 찾아 프로세스 종료 — Mk42 창은 그대로) → registry.json 백업·반영 → 로그온 작업(이 home 것일 때만) → 시작 메뉴 «Mk42»(기본 home만) → `install.json` → 데몬 다시 띄우기. `Setup.cmd --dry-run`은 검사·계획만, `node setup\mk42-setup.mjs status|stop`. 엔진 사본은 `home\setup\mk42-setup.mjs`에도 둬요(제거·나중 업데이트용).
 - 제거 엔진(`uninstall [--check] [--purge]`): Mk42 home인지(설치 기록) 확인 → 관리자 권한 거절 → home 아래 실행 중인 Mk42 창·통합 창이 있으면 종료 코드 3으로 멈춤(창을 대신 닫지 않아요) → 데몬 끄기(설치 기록의 파이프) → 로그온 작업(이 home 것일 때만)·시작 메뉴 지우기 → registry.json에서 이 home 앱 항목만 빼기 → 프로그램 폴더(`runtime·daemon·app·hub·extension·setup`)·`install.json` 지우기. 설정·기록은 남겨요. `--purge`는 아는 파일(설정·로그·roles 등)도 지워요. Mk42 앱 데이터(`.mk42`)는 늘 남아요. 마법사는 home 밖에 node·엔진을 복사해 돌리고(자기 자신을 지울 수 없어서), 엔진이 멈추면 제거 항목을 남겨 둬요. 로그는 `%TEMP%\mk42-uninstall.log`.

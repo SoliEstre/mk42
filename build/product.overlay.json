@@ -22,7 +22,10 @@
   "serverDataFolderName": ".mk42-server",
   "tunnelApplicationName": "mk42-tunnel",
   "urlProtocol": "mark42",
-  "reportIssueUrl": "",
+  "licenseName": "Apache-2.0",
+  "licenseUrl": "https://github.com/SoliEstre/mk42/blob/main/LICENSE",
+  "serverLicenseUrl": "https://github.com/SoliEstre/mk42/blob/main/LICENSE",
+  "reportIssueUrl": "https://github.com/SoliEstre/mk42/issues",
   "builtInExtensions": [],
   "extensionsGallery": {
     "serviceUrl": "https://open-vsx.org/vscode/gallery",
@@ -49,6 +52,7 @@
   },
   "trustedExtensionAuthAccess": null,
   "builtInExtensionsEnabledWithAutoUpdates": [],
+  "onboardingKeymaps": null,
   "voiceWsUrl": null,
   "agentsTelemetryAppName": null
 }

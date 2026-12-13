@@ -3,5 +3,6 @@
   "tag": "1.146.0",
   "commit": "69047191fc427f2f92828279aae1d90d8eeda7ab",
   "node": "24.22.1",
+  "electron": "43.8.6",
   "workdir": "../mk42-build/vscode"
 }

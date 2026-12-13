@@ -21,6 +21,11 @@ const silent = { info() {}, warn() {}, error() {}, debug() {}, show() {} };
 const SID = '0b6c4f7e-1111-2222-3333-444455556666';
 const NOW = Date.parse('2026-10-30T10:10:00Z');
 const settle = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+/** 조건이 맞을 때까지 기다려요(느린 CI에서 고정 대기 시간이 모자라지 않게) — 시간을 넘기면 마지막 상태로 단언하게 그냥 돌아와요 */
+async function waitFor(cond: () => boolean, ms = 5000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!cond() && Date.now() < end) await settle(5);
+}
 
 function tasksFor(sessionId: string, running = 2): SessionTasks {
   const tokens = { input: 1000, output: 2000, cacheRead: 400_000, cacheCreation: 9_345, total: 412_345 };
@@ -741,7 +746,8 @@ test('agent CLI blocks: Runs shows a hint when its only commands moved to Tasks'
 
 test('tasks: one failed load (the daemon was busy) keeps the list and retries; failing again clears it and says so; then it recovers', async () => {
   const saved = { ...TASKS_VIEW_TUNING };
-  Object.assign(TASKS_VIEW_TUNING, { retryMs: [30, 30, 30] });
+  // 둘째 실패 뒤 대기(retryMs[1])는 길게 — «불러오지 못했어요» 상태를 느린 러너에서도 놓치지 않게
+  Object.assign(TASKS_VIEW_TUNING, { retryMs: [30, 400, 30] });
   let fail = 0;
   const { m, daemon, status } = monitor({
     agent: 'claude',
@@ -767,18 +773,18 @@ test('tasks: one failed load (the daemon was busy) keeps the list and retries; f
     assert.doesNotMatch(view.webview.html, /작업 목록을 불러오지 못했어요/);
     assert.deepEqual(view.badge, { value: 2, tooltip: '2 실행 중' });
     assert.equal(status.visible, true);
-    await settle(120);
+    await waitFor(() => daemon.calls.length >= calls + 2);
     assert.equal(daemon.calls.length, calls + 2, 'retried by itself');
     assert.match(view.webview.html, /lane A/);
 
     // 이어서 두 번 실패: 비우고 알려요(옛 «실행 중»을 붙들지 않게), 그 뒤 다시 읽어 돌아와요
     fail = 2;
     await m.reload();
-    await settle(60);
+    await waitFor(() => /작업 목록을 불러오지 못했어요/.test(view.webview.html));
     assert.match(view.webview.html, /작업 목록을 불러오지 못했어요/);
     assert.equal(status.visible, false);
     assert.equal(view.badge, undefined);
-    await settle(120);
+    await waitFor(() => /lane A/.test(view.webview.html));
     assert.match(view.webview.html, /lane A/, 'recovered without a daemon notification');
     assert.equal(status.visible, true);
   } finally {

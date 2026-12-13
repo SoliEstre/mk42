@@ -3,7 +3,7 @@
 //   - 설정 명령: {"type":"system","subtype":"local_command",…,"commandRun":{"command":"effort","args":"ultracode"}}
 //                또는 {"type":"user",…"<command-name>/effort</command-name>…<command-args>ultracode</command-args>…"}
 //   - 프롬프트: {"type":"user",…} 안에 JSON으로 이스케이프된 프롬프트 글(queue-operation 줄은 슬래시 명령에도 붙어서 세지 않아요)
-// 기록에 NUL·이진 바이트가 섞일 수 있어서 읽은 조각을 문자열로 풀어 includes로만 봐요. 내용은 로그에 남기지 않아요(AGENTS §5.11).
+// 기록에 NUL·이진 바이트가 섞일 수 있어서 읽은 조각을 문자열로 풀어 includes로만 봐요. 대화 내용은 로그에 남기지 않아요.
 import { open as openFile, readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 

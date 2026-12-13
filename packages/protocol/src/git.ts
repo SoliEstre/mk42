@@ -15,7 +15,7 @@ const RESERVED_NAME = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i;
  * git 저장소 주소면 {url, name}, 아니면 null.
  * 받는 모양: `https://` `http://` `ssh://` `git://` 주소(경로가 있어야 해요), scp 모양 `user@host:path`.
  * 막는 것: 공백·제어 문자, `-`로 시작(옵션 주입), `ext::`·`file://` 같은 다른 전송, 주소 안의 비밀번호·토큰(`user:pass@` — 로그·기록에
- * 남지 않게, AGENTS.md §5.11), 폴더 이름을 만들 수 없는 주소.
+ * 남지 않게), 폴더 이름을 만들 수 없는 주소.
  */
 export function parseCloneUrl(text: string): CloneUrl | null {
   const url = text.trim().replace(/^"(.*)"$/, '$1').trim();

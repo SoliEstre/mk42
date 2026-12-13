@@ -1,0 +1,86 @@
+# Checks for every push and pull request: typecheck, tests, bundles and the hub window tests; for pull requests also the DCO sign-off.
+# The app itself (Code - OSS) and the installer are not built here.
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    # Public repositories (and public forks) only, so a private mirror does not spend Actions minutes.
+    if: ${{ !github.event.repository.private }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      # Same Node.js as the pinned upstream build (build/upstream.json "node").
+      - name: Read Node.js version
+        id: node
+        shell: pwsh
+        run: |
+          $v = (Get-Content build/upstream.json -Raw | ConvertFrom-Json).node
+          if (-not $v) { throw 'build/upstream.json has no "node" field' }
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ steps.node.outputs.version }}
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Test
+        run: npm test
+
+      - name: Build bundles
+        run: |
+          npm run build
+          npm run package -w extension
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Hub window tests
+        run: dotnet test hub-host/Mark42.Hub.slnx
+
+  dco:
+    # Every commit in a pull request must carry a Signed-off-by line (Developer Certificate of Origin, see CONTRIBUTING.md).
+    if: ${{ github.event_name == 'pull_request' && !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check sign-off
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          missing=0
+          for c in $(git rev-list --no-merges "$BASE..$HEAD"); do
+            if ! git log -1 --format=%B "$c" | grep -qE '^Signed-off-by: .+ <.+>$'; then
+              echo "::error::commit $(git log -1 --format='%h %s' "$c") has no Signed-off-by line (use git commit -s)"
+              missing=1
+            fi
+          done
+          exit $missing
