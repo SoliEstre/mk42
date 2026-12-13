@@ -408,6 +408,20 @@ index 44dcb40eb9..297d9b4bbe 100644
  		const existingWindows = this.getWindows();
  		folderUri = await resolveAgentsWindowFolder(openConfig, folderUri, reveal === 'new' ? undefined : reveal, source, cli => this.doExtractPathsFromCLI(cli));
  
+diff --git a/src/vs/workbench/browser/parts/views/viewPaneContainer.ts b/src/vs/workbench/browser/parts/views/viewPaneContainer.ts
+index 552fe08c2b..d2e7f3625f 100644
+--- a/src/vs/workbench/browser/parts/views/viewPaneContainer.ts
++++ b/src/vs/workbench/browser/parts/views/viewPaneContainer.ts
+@@ -791,6 +791,9 @@ export class ViewPaneContainer<MementoType extends object = object> extends Comp
+ 					fromExtensionId: (viewDescriptor as Partial<ICustomViewDescriptor>).extensionId,
+ 					expanded: !collapsed,
+ 					singleViewPaneContainerTitle: viewDescriptor.singleViewPaneContainerTitle,
++					// Mk42: «EG» 띠(한 줄)의 최소 본문 높이를 창을 만들 때부터 24px로 — 처음 크기 복원(restoreViewSizes)이 기본 120px에 잘리지 않게
++					// (mark42Views.contribution.ts EG_MIN_BODY_PX와 같이 고쳐요)
++					minimumBodySize: viewDescriptor.id.startsWith('mark42.eg.') ? 24 : undefined,
+ 				});
+ 
+ 			try {
 diff --git a/src/vs/workbench/contrib/mark42/browser/mark42Extensions.contribution.ts b/src/vs/workbench/contrib/mark42/browser/mark42Extensions.contribution.ts
 new file mode 100644
 index 0000000000..d8234f441e
@@ -437,10 +451,10 @@ index 0000000000..d8234f441e
 +});
 diff --git a/src/vs/workbench/contrib/mark42/browser/mark42Views.contribution.ts b/src/vs/workbench/contrib/mark42/browser/mark42Views.contribution.ts
 new file mode 100644
-index 0000000000..0ff72c8ccd
+index 0000000000..d8bad5b25d
 --- /dev/null
 +++ b/src/vs/workbench/contrib/mark42/browser/mark42Views.contribution.ts
-@@ -0,0 +1,385 @@
+@@ -0,0 +1,660 @@
 +/*---------------------------------------------------------------------------------------------
 + *  Mark42 (Mk42) — lightweight build of Code - OSS for AI coding agents.
 + *  Helpers for the Mark42 extension's views that the extension API cannot do for a view it
@@ -457,19 +471,29 @@ index 0000000000..0ff72c8ccd
 + *    the agent views back into the agent container, the container back to the secondary side bar,
 + *    Mark42 views first (EG, tasks, runs), all shown and expanded, side bar maximized;
 + *  - `mark42.views.fitHeight(viewId, contentPx)`: size the Mark42 views of a container to their
-+ *    content, together at most half of the container (the upper view first);
++ *    content, together at most half of the container (the upper view first). Auto-fit is per view
++ *    (EG·tasks·runs of Claude·Codex·Antigravity, stored per profile, on by default): a sash drag (or
++ *    double-click) that changes a view's size turns it off, also a far view the drag pushed past a
++ *    neighbour at its minimum; the view's «…» menu «영역 자동 맞춤 / Auto-Fit Area» checkbox turns it
++ *    on and off, the layout reset turns it back on. No fitting while a sash is dragged or when the
++ *    pane view is horizontal. The «EG» strip's minimum body is 24px (instead of 120px, given at pane
++ *    creation in viewPaneContainer.ts so the restored size is not clamped) so the one-line strip can
++ *    shrink to its content;
 + *  - `mark42.views.setTitleLabel(viewId, text, tooltip, command)`: a text item at the left of the
 + *    view's title actions (the agent extension's version next to the Mark42 buttons).
 + *  Only views and commands with the `mark42.` prefix are touched.
 + *--------------------------------------------------------------------------------------------*/
 +
 +import { timeout } from '../../../../base/common/async.js';
++import { Event } from '../../../../base/common/event.js';
 +import { Disposable, DisposableMap, DisposableStore, IDisposable } from '../../../../base/common/lifecycle.js';
 +import { language } from '../../../../base/common/platform.js';
++import { getWindow, isHTMLElement } from '../../../../base/browser/dom.js';
++import { Orientation } from '../../../../base/browser/ui/sash/sash.js';
 +import { DEFAULT_PANE_HEADER_SIZE } from '../../../../base/browser/ui/splitview/paneview.js';
 +import { Action2, MenuId, MenuRegistry, registerAction2 } from '../../../../platform/actions/common/actions.js';
 +import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
-+import { ContextKeyExpr, IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
++import { ContextKeyExpr, IContextKey, IContextKeyService, RawContextKey } from '../../../../platform/contextkey/common/contextkey.js';
 +import { ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
 +import { Registry } from '../../../../platform/registry/common/platform.js';
 +import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
@@ -503,19 +527,211 @@ index 0000000000..0ff72c8ccd
 +/** 마지막으로 받은 Mark42 보기 내용 높이(mark42.views.fitHeight) — 다른 Mark42 보기를 맞출 때·배치 되돌리기 뒤에 써요 */
 +const lastContentPx = new Map<string, number>();
 +
++/** 자동 맞춤 대상 보기 — 에이전트 창의 «EG»·«작업»·«실행»(Claude·Codex·Antigravity). 새 맞춤 보기를 더하면 둘 다 고쳐요 */
++const FIT_VIEW_RE = /^mark42\.(eg|tasks|runs)\.(claude|codex|antigravity)$/;
++const FIT_VIEW_IDS: readonly string[] = ['eg', 'tasks', 'runs'].flatMap(k => ['claude', 'codex', 'antigravity'].map(a => `mark42.${k}.${a}`));
++
++/** 프로필마다 보기별 «자동 맞춤 끔» 표시 — 켜짐이 기본이라 끌 때만 저장해요 */
++const AUTO_FIT_OFF_PREFIX = 'mark42.views.autoFitOff.';
++const autoFitOffKey = (viewId: string) => `${AUTO_FIT_OFF_PREFIX}${viewId}`;
++
++function isAutoFit(storage: IStorageService, viewId: string): boolean {
++	return FIT_VIEW_RE.test(viewId) && !storage.getBoolean(autoFitOffKey(viewId), StorageScope.PROFILE, false);
++}
++
++function setAutoFit(storage: IStorageService, viewId: string, on: boolean): void {
++	if (on) {
++		storage.remove(autoFitOffKey(viewId), StorageScope.PROFILE);
++	} else {
++		storage.store(autoFitOffKey(viewId), true, StorageScope.PROFILE, StorageTarget.MACHINE);
++	}
++}
++
++/** 자동 맞춤을 끈 보기 id 배열 — «…» 메뉴 체크 표시(toggled: `view not in` 이 키)에 써요 */
++const AUTO_FIT_OFF_CONTEXT = new RawContextKey<string[]>('mark42.views.autoFitOff', []);
++
 +/**
-+ * 컨테이너의 펼친 Mark42 보기(내용 높이를 받은 것)를 함께 맞춰요: 합쳐서 컨테이너의 반까지, 위에 있는 보기부터 내용 높이만큼
-+ * (아래 보기의 최소 크기는 남겨 둬요). 각 보기는 최소 크기 이상. 다른(에이전트) 보기가 없으면 손대지 않아요.
++ * «EG» 띠 창의 최소 본문 높이 — 기본 120px이면 한 줄짜리 띠가 내용 크기로 줄지 못해요. 창을 만들 때부터 이 값이에요
++ * (viewPaneContainer.ts onDidAddViewDescriptors — 창 크기 복원이 142px로 잘리지 않게). 둘을 같이 고쳐요
 + */
-+function fitMark42Panes(paneContainer: ViewPaneContainer): void {
-+	const panes = paneContainer.panes;
-+	const ours = panes.filter(p => p.id.startsWith('mark42.') && p.isExpanded() && lastContentPx.has(p.id));
-+	if (ours.length === 0 || panes.length < 2 || panes.every(p => p.id.startsWith('mark42.'))) {
++const EG_MIN_BODY_PX = 24;
++
++/** «EG» 띠 창의 최소 크기를 낮춰요(창을 만들 때 못 넣은 경우의 대비). setter가 onDidChange를 쏴서 splitview가 바로 다시 배치해요 */
++function prepareMark42Panes(paneContainer: ViewPaneContainer): void {
++	for (const pane of paneContainer.panes) {
++		if (pane.id.startsWith('mark42.eg.') && pane.minimumBodySize !== EG_MIN_BODY_PX) {
++			pane.minimumBodySize = EG_MIN_BODY_PX;
++		}
++	}
++}
++
++/** 지켜보는 컨테이너의 sash 끌기 상태 — 끄는 동안엔 맞추지 않고(pendingFit), 끝나면 바뀐 보기만 자동 맞춤을 꺼요 */
++interface FitWatch {
++	dragging: boolean;
++	pendingFit: boolean;
++	/** 진행 중인 끌기를 끝내요(mouseup 처리) */
++	endDrag?: () => void;
++	/** DOM으로 sash 끌기·더블클릭을 마지막으로 본 때 — onDidSashChange 대비 경로가 같은 끌기를 두 번 다루지 않게 */
++	lastDomEnd: number;
++}
++
++const watchedContainers = new WeakMap<ViewPaneContainer, FitWatch>();
++
++/**
++ * 이 컨테이너 paneview의 sash인가요(.monaco-pane-view > .monaco-split-view2 > .sash-container > .monaco-sash). 창 안 내용의
++ * sash(표 열 너비 등)는 아니에요. 패널 위치가 바뀌어 paneview가 방향을 뒤집으면 SplitView는 새로 생기지만 root는 그대로라 계속 맞아요
++ */
++function ownSash(root: HTMLElement, target: EventTarget | null): boolean {
++	const sash = isHTMLElement(target) ? target.closest('.monaco-sash') : null;
++	const sashContainer = sash?.parentElement;
++	return !!sashContainer && sashContainer.classList.contains('sash-container') && sashContainer.parentElement?.parentElement === root;
++}
++
++function paneSizes(paneContainer: ViewPaneContainer): Map<ViewPane, number> {
++	return new Map(paneContainer.panes.map(p => [p, paneContainer.getPaneSize(p)]));
++}
++
++/** 끌기 전과 견줘 2px 넘게 바뀐 맞춤 보기는 자동 맞춤을 꺼요 — 옆 창이 최소 크기라 끌기가 밀어낸 먼 창도 잡혀요 */
++function turnOffResized(paneContainer: ViewPaneContainer, storage: IStorageService, before: Map<ViewPane, number>): void {
++	try {
++		for (const pane of paneContainer.panes) {
++			const was = before.get(pane);
++			if (was !== undefined && Math.abs(paneContainer.getPaneSize(pane) - was) >= 2 && isAutoFit(storage, pane.id)) {
++				setAutoFit(storage, pane.id, false);
++			}
++		}
++	} catch {
++		// 그 사이 컨테이너가 사라졌어요
++	}
++}
++
++/**
++ * 컨테이너에 한 번만 붙여요: 사용자가 sash로 크기를 바꾸면 그 끌기로 크기가 바뀐 맞춤 보기의 자동 맞춤을 끄고, 새로 들어온 창에도
++ * «EG» 최소 크기를 넣어요. sash는 paneview root의 DOM(capture)으로 봐요 — 끌기 시작 때 크기를 찍어 두고 놓을 때 견줘요(더블클릭
++ * 리셋도). 그래서 SplitView가 새로 생겨도(paneview 방향 뒤집기) 계속 잡히고, 끌지 않은 클릭으로는 꺼지지 않아요. DOM으로 못 본 끌기
++ * (터치, 다른 sash와 교차점에서 함께 끌기)는 onDidSashChange로 받아서 sash에서 바깥쪽으로 밀렸을 창까지 꺼요. 리스너는 컨테이너
++ * (paneview Emitter·root DOM)와 함께 사라져요. WeakMap이라 다시 만든 컨테이너엔 새로 붙어요.
++ */
++function watchMark42Container(paneContainer: ViewPaneContainer, storage: IStorageService): void {
++	if (watchedContainers.has(paneContainer)) {
 +		return;
++	}
++	let onSash: Event<number>;
++	try {
++		onSash = paneContainer.onDidSashChange;
++	} catch {
++		return; // 아직 그려지지 않은 컨테이너예요(paneview 없음) — 다음 기회에 붙여요
++	}
++	const root = paneContainer.panes[0]?.element.closest('.monaco-pane-view');
++	if (!isHTMLElement(root)) {
++		return; // 창이 아직 없어요 — 다음 기회에 붙여요
++	}
++	const watch: FitWatch = { dragging: false, pendingFit: false, endDrag: undefined, lastDomEnd: 0 };
++	watchedContainers.set(paneContainer, watch);
++	const win = getWindow(root);
++
++	// Sash는 mousedown으로 끌기를 시작하고 창(window)의 mouseup으로 끝내요 — 둘 다 capture라 Sash 처리보다 먼저 와요
++	root.addEventListener('mousedown', e => {
++		if (!ownSash(root, e.target)) {
++			return;
++		}
++		// 앞 끌기의 mouseup을 놓쳤으면(창 밖에서 놓기 등) 여기서 끝내요 — 끄는 중 표시가 남아 맞춤이 계속 밀리지 않게
++		watch.endDrag?.();
++		const before = paneSizes(paneContainer);
++		watch.dragging = true;
++		const end = () => {
++			win.removeEventListener('mouseup', end, true);
++			watch.endDrag = undefined;
++			watch.dragging = false;
++			watch.lastDomEnd = Date.now();
++			turnOffResized(paneContainer, storage, before);
++			if (watch.pendingFit) {
++				watch.pendingFit = false;
++				fitMark42Panes(paneContainer, storage); // 끄는 동안 미뤄 둔 맞춤 — 방금 끈 보기는 그대로예요
++			}
++		};
++		watch.endDrag = end;
++		win.addEventListener('mouseup', end, true);
++	}, true);
++	// 더블클릭 리셋(ViewPaneContainer.onDidSashReset → resizePane)은 sash의 dblclick 처리 안에서 바로 일어나요 — 그 뒤에 견줘요
++	root.addEventListener('dblclick', e => {
++		if (!ownSash(root, e.target)) {
++			return;
++		}
++		const before = paneSizes(paneContainer);
++		watch.lastDomEnd = Date.now();
++		setTimeout(() => turnOffResized(paneContainer, storage, before), 0);
++	}, true);
++
++	// 대비 경로: SplitView.onSashEnd(사용자가 sash를 놓았을 때만 — 우리 resizePane·컨테이너 크기 변화로는 오지 않아요). sash i는 i번 창과
++	// i+1번 창 사이예요(ViewPaneContainer.panes 순서 = splitview 순서). 끌기는 옆 창이 최소 크기(접힌 창 포함)에 닿으면 그 너머 창을
++	// 줄이니, 양쪽으로 최소 크기인 창을 지나 처음으로 최소가 아닌 창까지 꺼요
++	onSash(index => {
++		if (Date.now() - watch.lastDomEnd < 1000) {
++			return; // DOM 경로가 이미 다뤘어요
++		}
++		const panes = paneContainer.panes;
++		const off = (from: number, step: number) => {
++			for (let i = from; i >= 0 && i < panes.length; i += step) {
++				const pane = panes[i];
++				if (isAutoFit(storage, pane.id)) {
++					setAutoFit(storage, pane.id, false);
++				}
++				if (paneContainer.getPaneSize(pane) > pane.minimumSize + 1) {
++					break;
++				}
++			}
++		};
++		off(index, -1);
++		off(index + 1, 1);
++	});
++	paneContainer.onDidAddViews(() => prepareMark42Panes(paneContainer));
++	prepareMark42Panes(paneContainer);
++}
++
++/** 보기가 든 열린 컨테이너(ViewPaneContainer) — 없거나 아직 열리지 않았으면 undefined */
++function paneContainerOf(viewDescriptorService: IViewDescriptorService, viewsService: IViewsService, viewId: string): ViewPaneContainer | undefined {
++	const container = viewDescriptorService.getViewContainerByViewId(viewId);
++	const paneContainer = container ? viewsService.getActiveViewPaneContainerWithId(container.id) : null;
++	return paneContainer instanceof ViewPaneContainer ? paneContainer : undefined;
++}
++
++/** 보기의 컨테이너를 지켜보게 하고 Mark42 보기를 다시 맞춰요. 맞출 수 있었으면 true */
++function refitView(viewDescriptorService: IViewDescriptorService, viewsService: IViewsService, storage: IStorageService, viewId: string): boolean {
++	const paneContainer = paneContainerOf(viewDescriptorService, viewsService, viewId);
++	if (!paneContainer) {
++		return false;
++	}
++	watchMark42Container(paneContainer, storage);
++	prepareMark42Panes(paneContainer);
++	const pane = paneContainer.getView(viewId);
++	if (!(pane instanceof ViewPane) || !pane.isExpanded() || paneContainer.panes.length < 2) {
++		return false;
++	}
++	fitMark42Panes(paneContainer, storage);
++	return true;
++}
++
++/**
++ * 컨테이너의 펼친 Mark42 보기(자동 맞춤이 켜져 있고 내용 높이를 받은 것)를 함께 맞춰요: 합쳐서 컨테이너의 반까지(자동 맞춤을 끈
++ * 펼친 Mark42 보기가 차지한 만큼은 빼요), 위에 있는 보기부터 내용 높이만큼(아래 보기의 최소 크기는 남겨 둬요). 각 보기는 최소 크기
++ * 이상. 다른(에이전트) 보기가 없으면 손대지 않아요. 바뀐 크기는 맨 아래(에이전트) 창이 먼저 떠안아서 끈 보기 크기는 그대로 남아요.
++ */
++function fitMark42Panes(paneContainer: ViewPaneContainer, storage: IStorageService): void {
++	const watch = watchedContainers.get(paneContainer);
++	if (watch?.dragging) {
++		watch.pendingFit = true; // 사용자가 sash를 끄는 중이에요 — 놓은 뒤에 맞춰요(그래야 끌기로 바뀐 크기와 섞이지 않아요)
++		return;
++	}
++	const panes = paneContainer.panes;
++	const ours = panes.filter(p => isAutoFit(storage, p.id) && p.isExpanded() && lastContentPx.has(p.id));
++	if (ours.length === 0 || panes.length < 2 || panes.every(p => p.id.startsWith('mark42.')) || panes[0].orientation === Orientation.HORIZONTAL) {
++		return; // 가로로 늘어선 paneview(왼쪽·오른쪽 패널)에선 내용 높이가 너비가 돼서 맞추지 않아요
 +	}
 +	const total = panes.reduce((sum, p) => sum + paneContainer.getPaneSize(p), 0);
 +	const minOf = (p: ViewPane) => p.minimumBodySize + DEFAULT_PANE_HEADER_SIZE;
-+	let budget = total / 2;
++	const manual = panes.filter(p => FIT_VIEW_RE.test(p.id) && p.isExpanded() && !isAutoFit(storage, p.id)).reduce((sum, p) => sum + paneContainer.getPaneSize(p), 0);
++	let budget = Math.max(0, total / 2 - manual);
 +	ours.forEach((pane, i) => {
 +		const restMin = ours.slice(i + 1).reduce((sum, p) => sum + minOf(p), 0);
 +		const want = Math.round(Math.max(minOf(pane), Math.min(budget - restMin, lastContentPx.get(pane.id)! + DEFAULT_PANE_HEADER_SIZE)));
@@ -597,11 +813,13 @@ index 0000000000..0ff72c8ccd
 +	static readonly ID = 'workbench.contrib.mark42Views';
 +
 +	private placing = false;
++	private readonly autoFitOff: IContextKey<string[]>;
 +
 +	constructor(
 +		@IViewDescriptorService private readonly viewDescriptorService: IViewDescriptorService,
 +		@IStorageService private readonly storageService: IStorageService,
 +		@IViewsService private readonly viewsService: IViewsService,
++		@IContextKeyService contextKeyService: IContextKeyService,
 +	) {
 +		super();
 +		this.placeTasksViews();
@@ -610,6 +828,40 @@ index 0000000000..0ff72c8ccd
 +		this._register(this.viewDescriptorService.onDidChangeViewContainers(again));
 +		this._register(this.viewDescriptorService.onDidChangeContainer(again));
 +		this._register(this.viewsService.onDidChangeViewContainerVisibility(again));
++
++		// 자동 맞춤 끔 목록(메뉴 체크 표시) — 이 창의 토글·sash, 같은 프로필의 다른 창, 프로필 전환 모두 저장소 변경으로 와요
++		this.autoFitOff = AUTO_FIT_OFF_CONTEXT.bindTo(contextKeyService);
++		this.updateAutoFitOff();
++		this._register(this.storageService.onDidChangeValue(StorageScope.PROFILE, undefined, this._store)(e => {
++			if (e.key.startsWith(AUTO_FIT_OFF_PREFIX)) {
++				this.updateAutoFitOff();
++			}
++		}));
++		// 맞춤 보기가 든 컨테이너에 sash 감시·«EG» 최소 크기를 붙여요(그려진 뒤에만 붙어요 — 못 붙으면 다음 이벤트에)
++		this.watchFitContainers();
++		this._register(this.viewsService.onDidChangeViewVisibility(e => {
++			if (e.visible && FIT_VIEW_RE.test(e.id)) {
++				this.watchFitContainer(e.id);
++			}
++		}));
++		this._register(this.viewsService.onDidChangeViewContainerVisibility(() => this.watchFitContainers()));
++	}
++
++	private updateAutoFitOff(): void {
++		this.autoFitOff.set(FIT_VIEW_IDS.filter(id => !isAutoFit(this.storageService, id)));
++	}
++
++	private watchFitContainer(viewId: string): void {
++		const paneContainer = paneContainerOf(this.viewDescriptorService, this.viewsService, viewId);
++		if (paneContainer) {
++			watchMark42Container(paneContainer, this.storageService);
++		}
++	}
++
++	private watchFitContainers(): void {
++		for (const id of FIT_VIEW_IDS) {
++			this.watchFitContainer(id);
++		}
 +	}
 +
 +	/**
@@ -678,19 +930,38 @@ index 0000000000..0ff72c8ccd
 +	if (typeof viewId !== 'string' || !viewId.startsWith('mark42.') || typeof contentPx !== 'number' || !Number.isFinite(contentPx) || contentPx < 0) {
 +		return false;
 +	}
++	// 자동 맞춤을 끈 보기도 내용 높이는 늘 들고 있어요 — 다시 켜면 바로 맞출 수 있게
 +	lastContentPx.set(viewId, contentPx);
-+	const container = accessor.get(IViewDescriptorService).getViewContainerByViewId(viewId);
-+	const paneContainer = container ? accessor.get(IViewsService).getActiveViewPaneContainerWithId(container.id) : null;
-+	if (!(paneContainer instanceof ViewPaneContainer)) {
-+		return false;
-+	}
-+	const pane = paneContainer.getView(viewId);
-+	if (!(pane instanceof ViewPane) || !pane.isExpanded() || paneContainer.panes.length < 2) {
-+		return false;
-+	}
-+	fitMark42Panes(paneContainer);
-+	return true;
++	return refitView(accessor.get(IViewDescriptorService), accessor.get(IViewsService), accessor.get(IStorageService), viewId);
 +});
++
++const AUTO_FIT_TITLE = { value: isKorean ? '영역 자동 맞춤' : 'Auto-Fit Area', original: 'Auto-Fit Area' };
++
++/**
++ * 보기마다 «…» 메뉴의 «영역 자동 맞춤» 체크 — 보기 창은 액션 context를 넘기지 않아서(ViewPane.getActionsContext) 보기마다 액션을
++ * 따로 등록해요. 체크 표시는 창의 scoped context `view`가 «끈 목록» 컨텍스트 키에 없을 때예요. 켜면 바로 내용에 맞춰요.
++ */
++for (const viewId of FIT_VIEW_IDS) {
++	registerAction2(class ToggleAutoFitAction extends Action2 {
++		constructor() {
++			super({
++				id: `mark42.views.toggleAutoFit.${viewId}`,
++				title: AUTO_FIT_TITLE,
++				toggled: ContextKeyExpr.notIn('view', AUTO_FIT_OFF_CONTEXT.key),
++				menu: { id: MenuId.ViewTitle, group: 'z_mark42', order: 0, when: ContextKeyExpr.equals('view', viewId) },
++			});
++		}
++
++		run(accessor: ServicesAccessor): void {
++			const storage = accessor.get(IStorageService);
++			const on = !isAutoFit(storage, viewId);
++			setAutoFit(storage, viewId, on);
++			if (on) {
++				refitView(accessor.get(IViewDescriptorService), accessor.get(IViewsService), storage, viewId);
++			}
++		}
++	});
++}
 +
 +const RESET_AGENT_LAYOUT_ID = 'mark42.views.resetAgentLayout';
 +const RESET_AGENT_LAYOUT_TITLE = { value: isKorean ? '작업·에이전트 영역 기본 배치로 되돌리기' : 'Reset Tasks and Agent Layout', original: 'Reset Tasks and Agent Layout' };
@@ -731,6 +1002,13 @@ index 0000000000..0ff72c8ccd
 +		const kind = accessor.get(IContextKeyService).getContextKeyValue<string>('mark42.agentKind');
 +		const viewsRegistry = Registry.as<IViewsRegistry>(ViewExtensions.ViewsRegistry);
 +
++		// 이 창 종류(모르면 모두)의 맞춤 보기 자동 맞춤을 다시 켜요 — 다른 에이전트 창에서 정한 크기는 건드리지 않아요
++		for (const id of FIT_VIEW_IDS) {
++			if (!kind || id.endsWith(`.${kind}`)) {
++				setAutoFit(storageService, id, true);
++			}
++		}
++
 +		const layouts = AGENT_LAYOUTS.filter(l => viewDescriptorService.getViewContainerById(l.container) && (!kind || l.kind === kind));
 +		for (const layout of layouts) {
 +			const container = viewDescriptorService.getViewContainerById(layout.container);
@@ -754,6 +1032,15 @@ index 0000000000..0ff72c8ccd
 +		const layout = layouts[0];
 +		const container = layout && viewDescriptorService.getViewContainerById(layout.container);
 +		if (!layout || !container) {
++			if (kind === 'antigravity') {
++				// Antigravity 창: 배치는 확장(agentLayout.ts)이 맡아요 — 여기선 다시 켠 자동 맞춤대로 내용에 맞추기만 해요
++				await timeout(50);
++				for (const id of ['mark42.eg.antigravity', 'mark42.tasks.antigravity', 'mark42.runs.antigravity']) {
++					if (refitView(viewDescriptorService, viewsService, storageService, id)) {
++						break; // 한 번 맞추면 같은 컨테이너의 Mark42 보기가 다 맞춰져요
++					}
++				}
++			}
 +			return;
 +		}
 +
@@ -790,8 +1077,10 @@ index 0000000000..0ff72c8ccd
 +		await timeout(50);
 +		const panes = viewsService.getActiveViewPaneContainerWithId(container.id);
 +		if (panes instanceof ViewPaneContainer && panes.panes.length >= 2) {
++			watchMark42Container(panes, storageService);
++			prepareMark42Panes(panes);
 +			if (layout.views.some(id => lastContentPx.has(id))) {
-+				fitMark42Panes(panes);
++				fitMark42Panes(panes, storageService);
 +			} else {
 +				const tasksPane = panes.panes.find(p => p.id.startsWith('mark42.tasks.'));
 +				if (tasksPane instanceof ViewPane && tasksPane.isExpanded()) {
