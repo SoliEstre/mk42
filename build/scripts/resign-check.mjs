@@ -5,8 +5,10 @@
 //   2) 그 목록의 설치 파일이 여기 dist 에 남은 같은 판과 이름·크기·sha256·앱 판까지 같은지 확인하고,
 //   3) 그 판이 여기서 그 채널용으로 만든 가장 새 판이고 이미 만료되지 않았는지 확인하고(checkResignTarget — 털린 서버가 진짜 서명이 붙은 옛 판을
 //      내밀면 그 옛 판에 새 만료를 붙여 주게 돼요: 클라이언트를 옛 판에 묶고 새 판으로 못 가게 할 수 있어요. 일부러 할 때만 --allow-older·--allow-expired),
-//   4) 정해진 필드만 옮겨요(모르는 필드는 버려요).
+//   4) 정해진 필드만 옮겨요(모르는 필드는 버려요). 아키텍처별 설치 파일 files(update-files.mjs)는 형식을 검사해 그대로 옮기고,
+//      그 안의 arm64 설치 파일도 여기 dist 의 같은 파일과 맞춰 봐요(publish-update.mjs — 맨 위 x64 와 같은 검사).
 import { keyIndexForSignature } from './update-channel.mjs';
+import { checkFilesField } from './update-files.mjs';
 
 const FILE_RE = /^Mk42-Setup-(\d+(?:\.\d+)*)\.exe$/;
 const VERSION_RE = /^\d+\.\d+\.\d+$/;
@@ -60,6 +62,8 @@ export function verifyPublishedRelease({ channel, jsonBytes, sigBytes, pems }) {
   }
   if (typeof cur.version !== 'string' || !VERSION_RE.test(cur.version)) throw new Error("the server's latest.json has no valid version");
   if (FILE_RE.exec(cur.file)[1] !== cur.version) throw new Error(`the server's latest.json names ${cur.file} for version ${cur.version}`);
+  // 아키텍처별 설치 파일(있으면) — 틀린 꼴이면 다시 서명하지 않아요(버리고 서명하면 그 아키텍처 배포가 말없이 빠져요)
+  checkFilesField(cur);
   return { cur, keyIndex };
 }
 
@@ -106,7 +110,7 @@ export function checkResignTarget(cur, { localVersions, now = Date.now(), allowO
   }
 }
 
-/** 다시 서명할 때 옮기는 필드(그 밖의 필드는 버려요) */
+/** 다시 서명할 때 옮기는 필드(그 밖의 필드는 버려요 — files·minVersion·halted 는 resignBase 가 형식을 본 뒤 따로 옮겨요) */
 export const RESIGN_FIELDS = ['schema', 'product', 'channel', 'version', 'appVersion', 'publishedAt', 'file', 'size', 'sha256', 'notes'];
 
 /**
@@ -127,6 +131,9 @@ export function resignBase(cur) {
     base[k] = cur[k];
   }
   if (typeof cur.minVersion === 'string' && VERSION_RE.test(cur.minVersion)) base.minVersion = cur.minVersion;
+  // files 는 verifyPublishedRelease 가 검사한 꼴만(아는 키만 남긴 사본) — 틀린 꼴이면 여기서도 throw
+  const files = checkFilesField(cur);
+  if (files) base.files = files;
   if (cur.halted === true) base.halted = true;
   return base;
 }

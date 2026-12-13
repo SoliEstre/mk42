@@ -8,7 +8,7 @@
 //   2) Node.js 실행기 — 이 스크립트를 돌리는 node.exe 옆 LICENSE(패키지의 runtime\node.exe가 바로 그 파일이에요)
 //   3) 통합 창(mk42-hub.exe, self-contained 단일 파일) — obj/project.assets.json의 NuGet 패키지(WebView2)와 .NET 런타임 팩(NETCore·WindowsDesktop)의
 //      LICENSE·THIRD-PARTY-NOTICES를 NuGet 캐시(NUGET_PACKAGES 또는 ~/.nuget/packages)에서. 런타임 팩이 assets에 없으면(RID 없이 dotnet build한 뒤)
-//      게시 프로필로 dotnet restore를 한 번 돌려요. 그래도 없으면 실패해요
+//      게시 프로필로 dotnet restore를 한 번 돌려요. 그래도 없으면 실패해요. 런타임 팩 RID는 기본 win-x64, ARM64 패키지는 win-arm64(rid 인자, Build/010)
 //   4) Code - OSS·Chromium — 앱 폴더에 이미 들어 있는 ThirdPartyNotices.txt·LICENSES.chromium.html을 가리키기만 해요(수 MB라 복사하지 않음)
 //   5) Electron — Code - OSS 빌드가 Electron 배포본의 LICENSE를 앱 폴더에 넣지 않고 LICENSES.chromium.html에도 없어서 MIT 전문을 여기 담아요.
 //      판은 build/upstream.json electron. 업스트림 작업 폴더가 있으면 그 package.json nativeBuild.target과 같은지 확인해요(태그를 올리면 같이 올려요)
@@ -98,13 +98,14 @@ export function nugetRoot(env = process.env) {
 }
 
 /** 통합 창이 담는 NuGet 패키지·런타임 팩(project.assets.json) — WebView2, NETCore·WindowsDesktop 런타임, Windows SDK 투영 */
-export function hubComponents(repo = REPO, nuget = nugetRoot(), { restore = true } = {}) {
+export function hubComponents(repo = REPO, nuget = nugetRoot(), { restore = true, rid = 'win-x64' } = {}) {
+  if (!/^win-(x64|arm64)$/.test(rid)) throw new Error(`unsupported hub runtime id ${rid}`);
   const project = join(repo, 'hub-host', 'src', 'Mark42.Hub');
   const assetsFile = join(project, 'obj', 'project.assets.json');
-  const hasRuntimePacks = () => existsSync(assetsFile) && /Microsoft\.NETCore\.App\.Runtime\.win-x64/i.test(readFileSync(assetsFile, 'utf8'));
-  // self-contained 게시(win-x64)의 restore여야 런타임 팩 판이 assets에 있어요
-  if (restore && !hasRuntimePacks()) execFileSync('dotnet', ['restore', project, '-p:PublishProfile=win-x64'], { stdio: ['ignore', 'ignore', 'inherit'] });
-  if (!existsSync(assetsFile)) throw new Error('hub-host/src/Mark42.Hub/obj/project.assets.json not found — run dotnet restore hub-host/src/Mark42.Hub -p:PublishProfile=win-x64 first');
+  const hasRuntimePacks = () => existsSync(assetsFile) && new RegExp(`Microsoft\\.NETCore\\.App\\.Runtime\\.${rid}`, 'i').test(readFileSync(assetsFile, 'utf8'));
+  // self-contained 게시(<rid>)의 restore여야 런타임 팩 판이 assets에 있어요(게시 프로필 이름 = RID)
+  if (restore && !hasRuntimePacks()) execFileSync('dotnet', ['restore', project, `-p:PublishProfile=${rid}`], { stdio: ['ignore', 'ignore', 'inherit'] });
+  if (!existsSync(assetsFile)) throw new Error(`hub-host/src/Mark42.Hub/obj/project.assets.json not found — run dotnet restore hub-host/src/Mark42.Hub -p:PublishProfile=${rid} first`);
   const assets = JSON.parse(readFileSync(assetsFile, 'utf8'));
   const out = [];
   const pkgDir = (id, version) => {
@@ -134,11 +135,11 @@ export function hubComponents(repo = REPO, nuget = nugetRoot(), { restore = true
     const d = deps.find((x) => x.name.toLowerCase() === name.toLowerCase());
     return d ? /\[([^,\]]+)/.exec(d.version)?.[1] : undefined;
   };
-  const netcore = versionOf('Microsoft.NETCore.App.Runtime.win-x64');
-  const desktop = versionOf('Microsoft.WindowsDesktop.App.Runtime.win-x64');
-  if (!netcore || !desktop) throw new Error('project.assets.json has no win-x64 runtime packs — restore with the win-x64 publish profile (dotnet restore -p:PublishProfile=win-x64)');
-  out.push({ name: '.NET runtime (Microsoft.NETCore.App)', version: netcore, license: 'MIT', source: 'https://github.com/dotnet/runtime', texts: files(pkgDir('Microsoft.NETCore.App.Runtime.win-x64', netcore), ['LICENSE.TXT', 'THIRD-PARTY-NOTICES.TXT']) });
-  out.push({ name: 'Windows Desktop runtime / Windows Forms (Microsoft.WindowsDesktop.App)', version: desktop, license: 'MIT', source: 'https://github.com/dotnet/windowsdesktop', texts: files(pkgDir('Microsoft.WindowsDesktop.App.Runtime.win-x64', desktop), ['LICENSE']) });
+  const netcore = versionOf(`Microsoft.NETCore.App.Runtime.${rid}`);
+  const desktop = versionOf(`Microsoft.WindowsDesktop.App.Runtime.${rid}`);
+  if (!netcore || !desktop) throw new Error(`project.assets.json has no ${rid} runtime packs — restore with the ${rid} publish profile (dotnet restore -p:PublishProfile=${rid})`);
+  out.push({ name: '.NET runtime (Microsoft.NETCore.App)', version: netcore, license: 'MIT', source: 'https://github.com/dotnet/runtime', texts: files(pkgDir(`Microsoft.NETCore.App.Runtime.${rid}`, netcore), ['LICENSE.TXT', 'THIRD-PARTY-NOTICES.TXT']) });
+  out.push({ name: 'Windows Desktop runtime / Windows Forms (Microsoft.WindowsDesktop.App)', version: desktop, license: 'MIT', source: 'https://github.com/dotnet/windowsdesktop', texts: files(pkgDir(`Microsoft.WindowsDesktop.App.Runtime.${rid}`, desktop), ['LICENSE']) });
   const sdkRef = versionOf('Microsoft.Windows.SDK.NET.Ref');
   if (sdkRef) {
     out.push({
@@ -214,12 +215,12 @@ function section(c) {
 }
 
 /** THIRD-PARTY-NOTICES.md 내용 */
-export async function collectNotices({ repo = REPO, nodeExe = process.execPath, nodeVersion = process.versions.node, nuget = nugetRoot(), upstreamDir = upstreamWorkdir() } = {}) {
+export async function collectNotices({ repo = REPO, nodeExe = process.execPath, nodeVersion = process.versions.node, nuget = nugetRoot(), upstreamDir = upstreamWorkdir(), rid = 'win-x64' } = {}) {
   const electron = electronComponent(repo, upstreamDir);
   const dirs = await bundledPackageDirs(repo);
   const npm = [...dirs.entries()].map(([d, used]) => npmEntry(repo, d, used)).sort((a, b) => a.name.localeCompare(b.name));
   const node = nodeComponent(nodeExe, nodeVersion);
-  const hub = hubComponents(repo, nuget);
+  const hub = hubComponents(repo, nuget, { rid });
   const out = [
     '# Third-party notices',
     '',

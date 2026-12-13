@@ -140,7 +140,6 @@ test('resign check: only whitelisted fields carry over', () => {
       signedAt: '2026-12-01T00:00:00.000Z',
       minVersion: '2026.1201.1',
       halted: true,
-      files: { 'win32-x64': {} },
     }),
   );
   assert.deepEqual(Object.keys(base).sort(), [...rc.RESIGN_FIELDS, 'minVersion', 'halted'].sort());
@@ -166,4 +165,108 @@ test('resign: only the newest release built here for the channel, and only befor
   assert.throws(() => rc.checkResignTarget(expired, { localVersions: local, now }), /expired at 2026-12-01.*--allow-expired/);
   assert.doesNotThrow(() => rc.checkResignTarget(expired, { localVersions: local, now, allowExpired: true }));
   assert.throws(() => rc.checkResignTarget(release({ expires: 'soon' }), { localVersions: local, now }), /expired at soon/, 'an unreadable expiry is treated as expired');
+});
+
+// ---- 아키텍처별 설치 파일 files(2026-12-13, ARM64 시험판 — build/scripts/update-files.mjs) ----
+interface UpdateFilesModule {
+  parseInstallerName(name: string): { version: string; arch: string } | undefined;
+  installerName(version: string, arch?: string): string;
+  packageDirName(version: string, arch?: string): string;
+  packageArch(man: Record<string, unknown>): string;
+  buildFilesField(builds: { arch: string; version: string; file: string; size: number; sha256: string }[]): {
+    top: { version: string; file: string; size: number; sha256: string };
+    files: Record<string, unknown>[];
+  };
+  checkFilesField(cur: Record<string, unknown>): Record<string, unknown>[] | undefined;
+  carriedEntries(curFiles: Record<string, unknown>[] | undefined, given: string[], drop?: string[]): Record<string, unknown>[];
+  MIN_INSTALLER_BYTES: number;
+  MAX_INSTALLER_BYTES: number;
+}
+const uf = (await import(pathToFileURL(join(repo, 'build', 'scripts', 'update-files.mjs')).href)) as UpdateFilesModule;
+
+const ARM_SHA = 'cd'.repeat(32);
+const x64Entry = { os: 'win32', arch: 'x64', version: '2026.1213.215070', file: 'Mk42-Setup-2026.1213.215070.exe', size: 300_000_000, sha256: SHA };
+const armEntry = { os: 'win32', arch: 'arm64', version: '2026.1213.215500', file: 'Mk42-Setup-2026.1213.215500-arm64.exe', size: 290_000_000, sha256: ARM_SHA, preview: true };
+
+test('update files: installer and package names per arch', () => {
+  assert.deepEqual(uf.parseInstallerName('Mk42-Setup-2026.1213.1.exe'), { version: '2026.1213.1', arch: 'x64' });
+  assert.deepEqual(uf.parseInstallerName('Mk42-Setup-2026.1213.1-arm64.exe'), { version: '2026.1213.1', arch: 'arm64' });
+  for (const bad of ['Mk42-Setup-arm64.exe', 'Mk42-Setup.exe', 'Mk42-Setup-2026.1213.1-x64.exe', 'Mk42-Setup-2026.1213.1-arm64.exe.part', '../Mk42-Setup-1.exe']) {
+    assert.equal(uf.parseInstallerName(bad), undefined, bad);
+  }
+  assert.equal(uf.installerName('2026.1213.1'), 'Mk42-Setup-2026.1213.1.exe');
+  assert.equal(uf.installerName('2026.1213.1', 'arm64'), 'Mk42-Setup-2026.1213.1-arm64.exe');
+  assert.equal(uf.packageDirName('2026.1213.1'), 'Mk42-2026.1213.1');
+  assert.equal(uf.packageDirName('2026.1213.1', 'arm64'), 'Mk42-2026.1213.1-arm64');
+  assert.equal(uf.packageArch({}), 'x64', 'packages from before ARM64 carry no arch');
+  assert.equal(uf.packageArch({ arch: 'arm64' }), 'arm64');
+  assert.throws(() => uf.packageArch({ arch: 'ia32' }), /unknown arch/);
+});
+
+test('update files: x64 is the top level and is required; arm64 is a preview entry; names must match the arch and version', () => {
+  const x64 = { arch: 'x64', version: x64Entry.version, file: x64Entry.file, size: x64Entry.size, sha256: SHA.toUpperCase() };
+  const arm = { arch: 'arm64', version: armEntry.version, file: armEntry.file, size: armEntry.size, sha256: ARM_SHA };
+  const r = uf.buildFilesField([arm, x64]);
+  assert.deepEqual(r.top, { version: x64Entry.version, file: x64Entry.file, size: x64Entry.size, sha256: SHA });
+  assert.deepEqual(r.files, [x64Entry, armEntry], 'x64 first, sha256 lower case, arm64 marked preview');
+  assert.deepEqual(uf.buildFilesField([x64]).files, [x64Entry]);
+  assert.throws(() => uf.buildFilesField([arm]), /x64 installer is required/);
+  assert.throws(() => uf.buildFilesField([x64, { ...x64 }]), /two x64 installers/);
+  assert.throws(() => uf.buildFilesField([x64, { ...arm, file: 'Mk42-Setup-2026.1213.215500.exe' }]), /not the arm64 installer name/);
+  assert.throws(() => uf.buildFilesField([x64, { ...arm, version: '2026.1213.1' }]), /not the arm64 installer name/);
+  assert.throws(() => uf.buildFilesField([x64, { ...arm, arch: 'ia32' }]), /unknown arch/);
+  // 크기는 데몬과 같은 1MB~2GB — 벗어나면 새 데몬이 latest.json 전체를 거절해요
+  assert.equal(uf.MIN_INSTALLER_BYTES, 1024 * 1024);
+  assert.equal(uf.MAX_INSTALLER_BYTES, 2 * 1024 * 1024 * 1024);
+  assert.throws(() => uf.buildFilesField([x64, { ...arm, size: uf.MIN_INSTALLER_BYTES - 1 }]), /1 MB to 2 GB/);
+  assert.throws(() => uf.buildFilesField([{ ...x64, size: uf.MAX_INSTALLER_BYTES + 1 }]), /1 MB to 2 GB/);
+  assert.doesNotThrow(() => uf.buildFilesField([x64, { ...arm, size: uf.MIN_INSTALLER_BYTES }]));
+});
+
+test('update files: a new release carries the published ARM64 entry forward unless ARM64 is given or dropped', () => {
+  assert.deepEqual(uf.carriedEntries([x64Entry, armEntry], ['x64']), [armEntry], 'x64-only publish keeps the published arm64 installer');
+  assert.deepEqual(uf.carriedEntries([x64Entry, armEntry], ['x64', 'arm64']), [], 'a new arm64 installer replaces it');
+  assert.deepEqual(uf.carriedEntries([x64Entry, armEntry], ['x64'], ['arm64']), [], '--drop-arm64');
+  assert.deepEqual(uf.carriedEntries(undefined, ['x64']), [], 'no files in the published list');
+  assert.deepEqual(uf.carriedEntries([x64Entry], ['x64']), [], 'x64 is never carried — it is always this release');
+});
+
+test('resign check: a well-formed files list is verified and carried over; a malformed one is refused (never silently dropped)', () => {
+  const withFiles = release({ files: [x64Entry, armEntry] });
+  const body = bytesOf(withFiles);
+  const r = verifyStatus(statusOut(body, sigFile(body, primary.privateKey)));
+  const base = rc.resignBase(r.cur);
+  assert.deepEqual(base.files, [x64Entry, armEntry]);
+  // 모르는 키는 옮기지 않아요
+  const extra = rc.resignBase(release({ files: [{ ...x64Entry, url: 'https://evil.example/' }, armEntry] }));
+  assert.deepEqual(extra.files, [x64Entry, armEntry]);
+  // 형식이 틀린 files — 서명이 맞아도 다시 서명하지 않아요
+  const cases: [unknown, RegExp][] = [
+    [{ 'win32-x64': {} }, /not a list/],
+    [[], /not a list/],
+    [[x64Entry, { ...armEntry, os: 'darwin' }], /unknown os/],
+    [[x64Entry, { ...armEntry, arch: 'ia32' }], /unknown arch/],
+    [[x64Entry, armEntry, armEntry], /two arm64 entries/],
+    [[x64Entry, { ...armEntry, file: 'Mk42-Setup-2026.1213.215500.exe' }], /not an arm64 installer name/],
+    [[x64Entry, { ...armEntry, file: '../Mk42-Setup-1-arm64.exe' }], /installer name/],
+    [[x64Entry, { ...armEntry, version: '2026.1213.1' }], /named for 2026\.1213\.215500/],
+    [[x64Entry, { ...armEntry, size: 0 }], /size\/sha256/],
+    [[x64Entry, { ...armEntry, size: 1000 }], /1 MB to 2 GB/],
+    [[x64Entry, { ...armEntry, size: 3 * 1024 * 1024 * 1024 }], /1 MB to 2 GB/],
+    [[x64Entry, { ...armEntry, sha256: 'zz' }], /size\/sha256/],
+    [[x64Entry, { ...armEntry, preview: 'yes' }], /preview/],
+    [[{ ...x64Entry, sha256: ARM_SHA }, armEntry], /x64 entry differs from the top-level/],
+    [[{ ...x64Entry, file: 'Mk42-Setup-2026.1213.1.exe', version: undefined }, armEntry], /x64 entry differs/],
+  ];
+  for (const [files, re] of cases) {
+    const b = bytesOf(release({ files }));
+    assert.throws(() => verifyStatus(statusOut(b, sigFile(b, primary.privateKey))), re, JSON.stringify(files));
+    assert.throws(() => rc.resignBase(release({ files })), re);
+  }
+  // arm64만 있는 files(맨 위가 x64)도 괜찮아요
+  assert.deepEqual(rc.resignBase(release({ files: [armEntry] })).files, [armEntry]);
+  // files 항목의 arm64 설치 파일도 dist의 것과 이름·크기·sha256을 맞춰 봐요(publish-update.mjs가 matchLocalInstaller로)
+  const entry = { file: armEntry.file, size: armEntry.size, sha256: armEntry.sha256 };
+  rc.matchLocalInstaller(entry, { file: armEntry.file, size: armEntry.size, sha256: ARM_SHA.toUpperCase() });
+  assert.throws(() => rc.matchLocalInstaller(entry, { file: armEntry.file, size: armEntry.size, sha256: SHA }), /sha256 of the local/);
 });

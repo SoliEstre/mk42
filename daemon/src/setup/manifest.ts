@@ -36,6 +36,8 @@ export interface PackageManifest {
   /** `YYYY.MMDD.HHmmss`(UTC) — 숫자 자리별로 비교해요(compareVersions) */
   version: string;
   createdAt: string;
+  /** 패키지 아키텍처(`package.mjs --arch`, 2026-12-13) — 없으면 옛 패키지(x64). arm64는 시험판이에요 */
+  arch?: 'x64' | 'arm64';
   source: { mark42Commit: string; dirty: boolean; upstreamTag: string; upstreamCommit?: string };
   /** 앱 실행 파일 상대 경로(app 구성 요소 기준) */
   appExe: string;
@@ -178,6 +180,7 @@ export function validateManifest(raw: unknown): PackageManifest {
   if (m.product !== 'mark42') fail('product is not mark42');
   if (typeof m.version !== 'string' || !/^\d+\.\d+\.\d+$/.test(m.version)) fail('bad version');
   if (typeof m.appExe !== 'string' || !/^[A-Za-z0-9._-]+\.exe$/.test(m.appExe)) fail('bad appExe');
+  if (m.arch !== undefined && m.arch !== 'x64' && m.arch !== 'arm64') fail(`unsupported arch ${String(m.arch)}`);
   if (!Array.isArray(m.components)) fail('components is not an array');
   const seen = new Set<string>();
   for (const c of m.components as unknown[]) {

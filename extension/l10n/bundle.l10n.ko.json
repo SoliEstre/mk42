@@ -143,6 +143,8 @@
   "Install": "설치",
   "Later": "나중에",
   "Mk42 is up to date ({0})": "Mk42가 최신이에요 ({0})",
+  "The update server has no Mk42 {0} build yet. The installed version {1} stays as it is.": "업데이트 서버에 아직 {0}용 Mk42 판이 없어요. 설치된 판 {1}을 그대로 써요.",
+  "{0} (preview)": "{0} (시험판)",
   "Mk42 update {0} is ready": "Mk42 업데이트 {0} 준비됨",
   "Mk42 update": "Mk42 업데이트",
   "Downloading Mk42 update {0}…": "Mk42 업데이트 {0}를 받는 중이에요…",

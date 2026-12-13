@@ -1,13 +1,21 @@
 ; Mk42 설치 마법사(Inno Setup 6) — build/scripts/package.mjs --exe가 패키지 폴더를 만든 뒤 ISCC로 컴파일해요.
 ; 실제 설치는 패키지의 설치 엔진(setup\mk42-setup.mjs)이 해요: 마법사는 패키지를 임시 폴더에 풀고 엔진을 돌려 진행을 보여 줘요.
 ; 엔진이 실패하면 «준비» 단계에서 멈춰서 제거 항목도 남지 않아요. 제거는 엔진의 uninstall(창이 떠 있으면 멈춤, 대신 닫지 않음).
-; package.mjs가 넘기는 값: PkgDir AppVersion VersionInfo OutputDir OutputBase IconFile SourceInfo
+; package.mjs가 넘기는 값: PkgDir AppVersion VersionInfo OutputDir OutputBase IconFile SourceInfo Arch(x64|arm64 — 없으면 x64)
+; Arch(2026-12-13, Build/010): x64는 예전 그대로 x64compatible(ARM64 Windows의 x64 에뮬레이션에도 깔려요),
+;   arm64(시험판)는 ARM64 Windows에서만 — 다른 PC에서는 WindowsVersionNotSupported 문구를 x64 설치 파일 안내로 바꿔 보여 주고 끝내요
 ; 패키지에서 쓰는 파일: LICENSE.txt(라이선스 화면), setup\privacy.<en|ko>.txt(설치 전 개인정보 안내 화면 — PRIVACY*.md를 package.mjs가 일반 글로 바꾼 것),
 ;   루트의 LICENSE.txt·NOTICE.txt·THIRD-PARTY-NOTICES.md·PRIVACY*.md는 <home> 바로 아래에도 놓아요
 ; 언어(2026-11-05): english·korean — Windows 표시 언어로 골라요. 우리 문구는 모두 [CustomMessages], 엔진에는 --lang으로 같은 언어를 넘겨요
 
 #ifndef PkgDir
   #error PkgDir is required (run build/scripts/package.mjs --exe)
+#endif
+#ifndef Arch
+  #define Arch "x64"
+#endif
+#if Arch != "x64" && Arch != "arm64"
+  #error Arch must be x64 or arm64
 #endif
 
 ; 시험 빌드(/DTest): 제거 항목 ID·이름을 따로 쓰고 압축하지 않아요. 설치 위치는 /MK42HOME=, 엔진 인자는 /MK42ARGS=로 바꿔요
@@ -31,7 +39,11 @@ AppCopyright=Copyright (c) 2026 SoliEstre
 AppComments={#SourceInfo}
 VersionInfoVersion={#VersionInfo}
 VersionInfoProductName=Mk42
+#if Arch == "arm64"
+VersionInfoDescription=Mk42 Setup (Windows ARM64 preview)
+#else
 VersionInfoDescription=Mk42 Setup
+#endif
 VersionInfoCompany=SoliEstre
 VersionInfoCopyright=Copyright (c) 2026 SoliEstre
 ; 라이선스(Apache-2.0) 화면 — 조용한 설치(자체 업데이트 /SILENT)에서는 보이지 않아요
@@ -44,8 +56,13 @@ DisableProgramGroupPage=yes
 DirExistsWarning=no
 ; 관리자 권한 없이 사용자 계정에만 — 관리자 권한으로 띄운 데몬은 일반 창이 못 써서 엔진이 거절해요
 PrivilegesRequired=lowest
+#if Arch == "arm64"
+ArchitecturesAllowed=arm64
+ArchitecturesInstallIn64BitMode=arm64
+#else
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+#endif
 UninstallFilesDir={app}\uninstall
 UninstallDisplayName={#AppNameValue}
 UninstallDisplayIcon={app}\hub\mk42-hub.exe
@@ -78,6 +95,14 @@ SetupLogging=yes
 Name: "english"; MessagesFile: "compiler:Default.isl"; InfoBeforeFile: "{#PkgDir}\setup\privacy.en.txt"
 Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"; InfoBeforeFile: "{#PkgDir}\setup\privacy.ko.txt"
 
+#if Arch == "arm64"
+[Messages]
+; ARM64 설치 파일을 ARM64가 아닌 PC에서 띄웠을 때 — Inno(6.3+, ArchitecturesAllowed 식)는 설치 전에 WindowsVersionNotSupported로 막아요.
+; 이 판에서는 그 문구를 x64 설치 파일 안내로 바꿔요(Windows 판이 너무 낮을 때도 같은 문구지만, ARM64 Windows는 늘 10 이상이에요)
+english.WindowsVersionNotSupported=This is the Windows ARM64 (preview) installer of Mk42. It installs only on ARM64 Windows 10 or later.%n%nIf this PC is not ARM64, download the x64 installer from https://mk42.estre.so instead.
+korean.WindowsVersionNotSupported=Mk42 Windows ARM64 (시험판) 설치 파일이에요. ARM64 Windows 10 이상에서만 설치돼요.%n%n이 PC가 ARM64가 아니면 https://mk42.estre.so 에서 x64 설치 파일을 받아 주세요.
+
+#endif
 [CustomMessages]
 ; 우리 문구(마법사 기본 문구는 위 .isl). %1… 은 FmtMessage 자리, %n은 줄 바꿈
 ; 설치 엔진(mk42-setup.mjs)에 넘기는 언어 — 엔진의 MK42-ERROR 문구가 마법사와 같은 언어로 나와요
@@ -117,6 +142,12 @@ english.UninstallIncomplete=Uninstall did not finish
 korean.UninstallIncomplete=제거를 끝내지 못했어요
 english.UninstallEntryKept=The uninstall entry was kept. Fix the cause, then uninstall again from Settings > Apps.
 korean.UninstallEntryKept=제거 항목은 남겨 뒀어요. 원인을 정리한 뒤 «설정 → 앱»에서 다시 제거해 주세요.
+#if Arch == "arm64"
+english.Arm64Short=ARM64 (preview)
+korean.Arm64Short=ARM64 (시험판)
+english.Arm64Preview=This is the Windows ARM64 (preview) build. It was built without testing on an ARM64 device — please report problems at https://github.com/SoliEstre/mk42/issues.
+korean.Arm64Preview=Windows ARM64 (시험판)이에요. ARM64 기기에서 시험하지 않고 만든 판이라, 문제가 있으면 https://github.com/SoliEstre/mk42/issues 에 알려 주세요.
+#endif
 
 [Tasks]
 Name: "autostart"; Description: "{cm:AutostartTask}"
@@ -205,7 +236,23 @@ end;
 procedure InitializeWizard;
 begin
   ProgressPage := CreateOutputMarqueeProgressPage(CustomMessage('ProgressCaption'), CustomMessage('ProgressDescription'));
+#if Arch == "arm64"
+  { 시험판 표시: 창 제목 끝에 «ARM64 (시험판)», 설치 준비 화면 맨 위에 안내 한 단락(UpdateReadyMemo). 시작 화면은 꺼져 있어요(Inno 기본) }
+  WizardForm.Caption := WizardForm.Caption + ' — ' + CustomMessage('Arm64Short');
+#endif
 end;
+
+#if Arch == "arm64"
+{ 설치 준비 화면 글 — 시험판 안내 + 원래 항목(설치 위치·작업). 이 마법사가 쓰지 않는 항목(사용자·종류·구성 요소·그룹)은 늘 비어 있어요 }
+function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo, MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
+begin
+  Result := CustomMessage('Arm64Preview');
+  if MemoDirInfo <> '' then
+    Result := Result + NewLine + NewLine + MemoDirInfo;
+  if MemoTasksInfo <> '' then
+    Result := Result + NewLine + NewLine + MemoTasksInfo;
+end;
+#endif
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var

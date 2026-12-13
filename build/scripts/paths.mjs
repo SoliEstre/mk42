@@ -21,3 +21,21 @@ export function upstreamWorkdir(env = process.env) {
 export function buildRoot(env = process.env) {
   return dirname(upstreamWorkdir(env));
 }
+
+/**
+ * 아키텍처별 업스트림 작업 폴더(Build/010). x64는 upstreamWorkdir() 그대로, arm64는 그 옆 `<작업 폴더>-arm64`
+ * (같은 저장소의 git worktree — node_modules가 아키텍처마다 달라서 따로 둬요. MK42_UPSTREAM_DIR_ARM64로 바꿔요).
+ * 옆자리라 빌드 결과(VSCode-win32-arm64)도 x64와 같은 buildRoot에 생겨요.
+ */
+export function upstreamWorkdirFor(arch, env = process.env) {
+  const base = upstreamWorkdir(env);
+  if (arch === 'x64') return base;
+  if (arch !== 'arm64') throw new Error(`unsupported arch ${arch}`);
+  const dir = env.MK42_UPSTREAM_DIR_ARM64 || `${base}-arm64`;
+  return isAbsolute(dir) ? dir : resolve(repoRoot, dir);
+}
+
+/** 아키텍처별 빌드 결과 폴더(VSCode-win32-<arch>가 생기는 곳) — 기본 배치에서는 둘 다 buildRoot()와 같아요 */
+export function buildRootFor(arch, env = process.env) {
+  return dirname(upstreamWorkdirFor(arch, env));
+}

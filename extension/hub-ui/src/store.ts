@@ -41,7 +41,7 @@ import { t } from './i18n.ts';
 import { EMPTY_HUB_PREFS, samePrefs } from './layout.ts';
 import { ALL_TOPICS, defaultTimers, TopicDebouncer, type TimerApi } from './refresh.ts';
 import type { HubConnection } from './transport.ts';
-import { isMk42UpdateStatus, type UpdateBusy } from './update.ts';
+import { buildTargetLabel, isMk42UpdateStatus, type UpdateBusy } from './update.ts';
 import { filterAgents, mergeQuotas, normalizeUsageSummary, usageSinceMs, type UsageAgentFilter, type UsagePeriod, type UsageShownFor } from './usage.ts';
 
 /** folders.clone 요청 한도 — 데몬의 git clone 한도(10분)보다 조금 길게 */
@@ -1171,7 +1171,7 @@ export class HubStore {
       const s = this.#expectStatus(await this.#conn.request('update.check', {}, UPDATE_REQUEST_TIMEOUT_MS), seq);
       switch (s.state) {
         case 'idle':
-          this.#opts.onInfo?.(t('update.info.upToDate', s.current));
+          this.#opts.onInfo?.(s.noBuildFor !== undefined ? t('update.info.noBuild', buildTargetLabel(s.noBuildFor)) : t('update.info.upToDate', s.current));
           return;
         case 'available':
           this.#opts.onInfo?.(t('update.info.available', s.latest ?? '?'));

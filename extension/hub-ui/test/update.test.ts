@@ -285,3 +285,43 @@ test('store: ⚙ 체크는 누른 값이 바로 보이고(응답 전), 실패하
   assert.equal(store.data.update?.auto?.download, false);
   assert.equal(conn.requests.find((r) => r.method === 'update.setAuto')?.timeoutMs, UPDATE_REQUEST_TIMEOUT_MS);
 });
+
+test('updateView: 이 PC용 판 없음(noBuildFor — 데몬이 x64 판을 대신 깔지 않아요)은 «최신»이라 하지 않고, 시험판(preview)은 풍선에 적어요', () => {
+  const now = Date.parse('2026-11-09T12:00:00Z');
+  let v = updateView({ ...base, checkedAt: '2026-11-09T11:58:00Z', noBuildFor: 'win32-arm64' }, undefined, now);
+  assert.equal(v.label, `이 PC용 판 없음 · ${CUR}`);
+  assert.equal(v.tone, 'ok');
+  assert.match(v.title, /아직 ARM64 \(시험판\)용 판이 없어요/);
+  assert.deepEqual([v.canCheck, v.canDownload, v.canInstall], [true, false, false]);
+  // 확인 중이면 그 표시는 숨겨요(데몬도 확인을 시작할 때 지워요)
+  v = updateView({ ...base, state: 'checking', noBuildFor: 'win32-arm64' }, undefined, now);
+  assert.doesNotMatch(v.title, /이 PC/);
+  v = updateView({ ...base, state: 'ready', latest: NEW, size: 1_048_576, preview: true }, undefined, now);
+  assert.match(v.title, /시험판이에요/);
+  v = updateView({ ...base, state: 'ready', latest: NEW, size: 1_048_576 }, undefined, now);
+  assert.doesNotMatch(v.title, /시험판/);
+});
+
+test('updateView: ARM64 설치본(status.arch)은 새 판이 없어도 늘 «ARM64 (시험판)» 을 보여요 — x64는 그대로', () => {
+  const now = Date.parse('2026-11-09T12:00:00Z');
+  let v = updateView({ ...base, checkedAt: '2026-11-09T11:58:00Z', arch: 'arm64' }, undefined, now);
+  assert.equal(v.label, `최신 · ${CUR} · ARM64 (시험판)`);
+  assert.match(v.title, /^이 설치본: ARM64 \(시험판\) — 아직 실제 장치에서 시험하지 않았어요/m);
+  v = updateView({ ...base, checkedAt: '2026-11-09T11:58:00Z', arch: 'arm64', noBuildFor: 'win32-arm64' }, undefined, now);
+  assert.equal(v.label, `이 PC용 판 없음 · ${CUR} · ARM64 (시험판)`);
+  v = updateView({ ...base, state: 'ready', latest: NEW, size: 1_048_576, arch: 'arm64', preview: true }, undefined, now);
+  assert.equal(v.label, `설치 준비됨 ${NEW}`, '새 판 줄은 그대로 — 풍선에 적어요');
+  assert.match(v.title, /이 설치본: ARM64 \(시험판\)/);
+  v = updateView({ ...base, checkedAt: '2026-11-09T11:58:00Z', arch: 'x64' }, undefined, now);
+  assert.equal(v.label, `최신 · ${CUR}`);
+  assert.doesNotMatch(v.title, /이 설치본|시험판/);
+});
+
+test('store: 확인 결과가 «이 PC용 판 없음»이면 그렇게 알려요', async () => {
+  const { conn, store, infos } = makeStore();
+  store.start();
+  await flush(20);
+  conn.on('update.check', () => ({ ...base, checkedAt: '2026-11-09T12:00:00Z', noBuildFor: 'win32-arm64' }));
+  await store.checkUpdate();
+  assert.equal(infos.at(-1), '업데이트 서버에 아직 ARM64 (시험판)용 Mk42 판이 없어요');
+});

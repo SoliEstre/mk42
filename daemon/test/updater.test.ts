@@ -16,6 +16,7 @@ import {
   Mk42Updater,
   parseLatestManifest,
   parseUpdateConfig,
+  selectBuildFor,
   verifyManifestSignature,
   type Timers,
 } from '../src/updater.ts';
@@ -48,6 +49,8 @@ interface Fixture {
   status?: number;
   /** 요청마다 응답 전에(받는 도중에 서버 상태를 바꾸는 시험) */
   onRequest?: (url: string) => void;
+  /** 그 밖에 내줄 설치 파일(이름 → 바이트 — 아키텍처별 시험) */
+  extra?: Record<string, Buffer>;
   close(): Promise<void>;
 }
 
@@ -89,7 +92,14 @@ async function startServer(): Promise<Fixture> {
     } else if (req.url === `/updates/internal/${EXE}`) {
       res.writeHead(200, { 'content-length': String(f.payload.length) });
       res.end(f.payload);
-    } else res.writeHead(404).end();
+    } else {
+      const name = (req.url ?? '').replace(/^\/updates\/internal\//, '');
+      const extra = f.extra?.[name];
+      if (extra) {
+        res.writeHead(200, { 'content-length': String(extra.length) });
+        res.end(extra);
+      } else res.writeHead(404).end();
+    }
   });
   await new Promise<void>((r) => f.server.listen(0, '127.0.0.1', () => r()));
   f.base = `http://127.0.0.1:${(f.server.address() as AddressInfo).port}/updates/`;
@@ -653,7 +663,7 @@ test('parseLatestManifest + signature: strict fields', () => {
   assert.equal(manifestSignatureKeyIndex(b, sig, ['junk', PUB]), 1, 'an unreadable key is skipped');
 });
 
-test('parseLatestManifest: expires (refused once past), halted, minVersion; files and other unknown fields are ignored', () => {
+test('parseLatestManifest: expires (refused once past), halted, minVersion; unknown fields are ignored', () => {
   const good = { schema: 1, product: 'mk42', channel: 'internal', version: NEXT, file: EXE, size: 5_000_000, sha256: 'a'.repeat(64) };
   const bytes = (o: unknown) => Buffer.from(JSON.stringify(o));
   const now = Date.parse('2026-12-13T00:00:00Z');
@@ -669,10 +679,8 @@ test('parseLatestManifest: expires (refused once past), halted, minVersion; file
   }
   assert.throws(() => parseLatestManifest(bytes({ ...good, halted: 'yes' }), 'internal', undefined, now), /invalid latest\.json: bad halted/);
   assert.throws(() => parseLatestManifest(bytes({ ...good, minVersion: '1.2' }), 'internal', undefined, now), /invalid latest\.json: bad minVersion/);
-  for (const files of [{ 'win32-arm64': { file: 'x' } }, 'junk', [1, 2], null]) {
-    const r = parseLatestManifest(bytes({ ...good, files, publicKeys: [OTHER_PUB] }), 'internal', undefined, now);
-    assert.ok(!('files' in r) && !('publicKeys' in r), 'reserved/unknown fields are not carried');
-  }
+  const r = parseLatestManifest(bytes({ ...good, publicKeys: [OTHER_PUB], url: 'https://evil.example/' }), 'internal', undefined, now);
+  assert.ok(!('publicKeys' in r) && !('url' in r), 'unknown fields are not carried');
 });
 
 test('basicAuthHeader: user:password only', () => {
@@ -813,4 +821,161 @@ test('server: update.setAuto validates, saves settings.update in the registry an
     await core.close();
     t.cleanup();
   }
+});
+
+// ---- 아키텍처별 설치 파일 files(2026-12-13, Windows ARM64 시험판) ----
+const ARM_NEXT = '2026.1105.150000';
+const ARM_EXE = `Mk42-Setup-${ARM_NEXT}-arm64.exe`;
+const ARM_PAYLOAD = Buffer.alloc(150_000, 9);
+const x64File = () => ({ os: 'win32', arch: 'x64', version: NEXT, file: EXE, size: PAYLOAD.length, sha256: sha(PAYLOAD) });
+const armFile = () => ({ os: 'win32', arch: 'arm64', version: ARM_NEXT, file: ARM_EXE, size: ARM_PAYLOAD.length, sha256: sha(ARM_PAYLOAD), preview: true });
+
+test('parseLatestManifest: files — win32 x64/arm64 entries are checked strictly; other os/arch entries are skipped; the x64 entry must equal the top level', () => {
+  const good = { schema: 1, product: 'mk42', channel: 'internal', version: NEXT, file: EXE, size: 5_000_000, sha256: 'a'.repeat(64) };
+  const bytes = (o: unknown) => Buffer.from(JSON.stringify(o));
+  const x64 = { os: 'win32', arch: 'x64', version: NEXT, file: EXE, size: 5_000_000, sha256: 'A'.repeat(64) };
+  const arm = { os: 'win32', arch: 'arm64', version: ARM_NEXT, file: ARM_EXE, size: 4_000_000, sha256: 'B'.repeat(64), preview: true };
+  const m = parseLatestManifest(bytes({ ...good, files: [x64, arm, { os: 'darwin', arch: 'arm64', file: 'Mk42.dmg' }, { os: 'win32', arch: 'ia32' }] }), 'internal');
+  assert.deepEqual(m.files, [
+    { ...x64, sha256: 'a'.repeat(64) },
+    { ...arm, sha256: 'b'.repeat(64) },
+  ]);
+  // version이 없으면 파일 이름의 판
+  assert.equal(parseLatestManifest(bytes({ ...good, files: [{ ...arm, version: undefined }] }), 'internal').files?.[0]?.version, ARM_NEXT);
+  const bad: unknown[] = [
+    { 'win32-arm64': { file: 'x' } },
+    'junk',
+    [],
+    null,
+    [1],
+    [arm, arm],
+    [{ ...arm, file: `Mk42-Setup-${ARM_NEXT}.exe` }],
+    [{ ...arm, file: `..\\${ARM_EXE}` }],
+    [{ ...arm, file: `Mk42-Setup-${ARM_NEXT}-arm64.exe.bat` }],
+    [{ ...arm, version: NEXT }],
+    [{ ...arm, size: 10 }],
+    [{ ...arm, sha256: 'z'.repeat(64) }],
+    [{ ...arm, preview: 'yes' }],
+    [{ ...x64, sha256: 'c'.repeat(64) }],
+    [{ ...x64, file: `Mk42-Setup-${ARM_NEXT}.exe`, version: ARM_NEXT }],
+    [{ ...x64, file: `Mk42-Setup-${NEXT}-arm64.exe` }],
+  ];
+  for (const files of bad) assert.throws(() => parseLatestManifest(bytes({ ...good, files }), 'internal'), /invalid latest\.json/, JSON.stringify(files));
+  // 맨 위는 x64 이름만
+  assert.throws(() => parseLatestManifest(bytes({ ...good, file: ARM_EXE }), 'internal'), /bad file name/);
+});
+
+test('selectBuildFor: x64 → the top level; arm64 → only the arm64 entry (never the x64 build); other arches → none', () => {
+  const base = parseLatestManifest(
+    Buffer.from(JSON.stringify({ schema: 1, product: 'mk42', channel: 'internal', version: NEXT, appVersion: '1.146.0-x', file: EXE, size: PAYLOAD.length, sha256: sha(PAYLOAD), files: [x64File(), armFile()] })),
+    'internal',
+    { min: 1, max: 10_000_000 },
+  );
+  const x = selectBuildFor(base, 'x64')!;
+  assert.equal(x.file, EXE);
+  assert.equal(x.version, NEXT);
+  assert.ok(!('files' in x) && !('preview' in x));
+  const a = selectBuildFor(base, 'arm64')!;
+  assert.deepEqual([a.file, a.version, a.size, a.sha256, a.preview], [ARM_EXE, ARM_NEXT, ARM_PAYLOAD.length, sha(ARM_PAYLOAD), true]);
+  assert.ok(!('appVersion' in a), 'the top-level app version belongs to the x64 build');
+  const { files: _f, ...noFiles } = base;
+  assert.equal(selectBuildFor(noFiles, 'arm64'), undefined, 'an old list without files has no arm64 build');
+  assert.equal(selectBuildFor({ ...base, files: [x64File() as never] }, 'arm64'), undefined);
+  assert.equal(selectBuildFor(noFiles, 'x64')?.file, EXE, 'old lists keep working for x64');
+  assert.equal(selectBuildFor(base, 'ia32'), undefined);
+});
+
+test('updater (arm64): downloads and installs the arm64 entry, reports it as a preview', async () => {
+  await withFixture(async (f, home) => {
+    f.manifest.files = [x64File(), armFile()];
+    f.extra = { [ARM_EXE]: ARM_PAYLOAD };
+    writeInstall(home, f.base);
+    const { u, spawned } = makeUpdater(home, { arch: 'arm64' });
+    await u.start();
+    assert.equal((await u.check()).state, 'downloading');
+    await u.whenIdle();
+    const s = u.status();
+    assert.equal(s.state, 'ready');
+    assert.equal(s.latest, ARM_NEXT);
+    assert.equal(s.size, ARM_PAYLOAD.length);
+    assert.equal(s.preview, true);
+    assert.equal(s.noBuildFor, undefined);
+    assert.deepEqual(readdirSync(join(home, 'updates')), [ARM_EXE]);
+    assert.ok(!f.requests.some((r) => r.url.endsWith(EXE)), 'the x64 installer is not fetched');
+    assert.deepEqual(await u.install(), { started: true });
+    assert.equal(spawned[0]!.exe, join(home, 'updates', ARM_EXE));
+    u.close();
+  });
+});
+
+test('updater (x64): with files present, x64 still gets the top-level installer (no preview flag)', async () => {
+  await withFixture(async (f, home) => {
+    f.manifest.files = [x64File(), armFile()];
+    f.extra = { [ARM_EXE]: ARM_PAYLOAD };
+    writeInstall(home, f.base);
+    const { u } = makeUpdater(home, { arch: 'x64' });
+    await u.start();
+    await u.check();
+    await u.whenIdle();
+    const s = u.status();
+    assert.equal(s.state, 'ready');
+    assert.equal(s.latest, NEXT);
+    assert.equal(s.preview, undefined);
+    assert.deepEqual(readdirSync(join(home, 'updates')), [EXE]);
+    u.close();
+  });
+});
+
+test('updater (arm64): no arm64 entry → idle with noBuildFor, nothing downloaded, an earlier download removed; the x64 build is never installed instead', async () => {
+  await withFixture(async (f, home) => {
+    f.manifest.files = [x64File()];
+    writeInstall(home, f.base);
+    mkdirSync(join(home, 'updates'));
+    writeFileSync(join(home, 'updates', `Mk42-Setup-2026.1102.1-arm64.exe`), 'older arm64 download');
+    const lines: string[] = [];
+    const { u, spawned } = makeUpdater(home, { arch: 'arm64', log: memLog(lines), autoInstall: () => true });
+    await u.start();
+    const s = await u.check();
+    await u.whenIdle();
+    assert.equal(s.state, 'idle');
+    assert.equal(s.noBuildFor, 'win32-arm64');
+    assert.equal(s.latest, undefined);
+    assert.equal(s.preview, undefined);
+    assert.ok(s.checkedAt);
+    assert.ok(!f.requests.some((r) => r.url.endsWith('.exe')), 'nothing downloaded');
+    assert.deepEqual(readdirSync(join(home, 'updates')), []);
+    assert.equal(spawned.length, 0);
+    assert.equal((await u.install()).started, false);
+    assert.ok(lines.some((l) => /no build for win32-arm64/.test(l)));
+    // 옛 목록(files 없음)도 같아요 — 그리고 arm64 판이 나오면 noBuildFor가 사라지고 받아요
+    delete f.manifest.files;
+    assert.equal((await u.check()).noBuildFor, 'win32-arm64');
+    f.manifest.files = [x64File(), armFile()];
+    f.extra = { [ARM_EXE]: ARM_PAYLOAD };
+    const next = await u.check();
+    assert.equal(next.noBuildFor, undefined);
+    await u.whenIdle();
+    assert.equal(u.status().latest, ARM_NEXT);
+    u.close();
+  });
+});
+
+test('updater (arm64): the arm64 entry disappearing while it downloads → not installed automatically', async () => {
+  await withFixture(async (f, home) => {
+    f.manifest.files = [x64File(), armFile()];
+    f.extra = { [ARM_EXE]: ARM_PAYLOAD };
+    f.onRequest = (url) => {
+      // 받기가 시작되면 arm64 항목을 뺀 목록으로 바꿔요(다시 확인 때 보여요)
+      if (url.endsWith(ARM_EXE)) f.manifest.files = [x64File()];
+    };
+    writeInstall(home, f.base);
+    const lines: string[] = [];
+    const { u, spawned } = makeUpdater(home, { arch: 'arm64', autoInstall: () => true, log: memLog(lines) });
+    await u.start();
+    await u.check();
+    await u.whenIdle();
+    assert.equal(spawned.length, 0, 'not installed automatically');
+    assert.ok(lines.some((l) => /has no build for win32-arm64.*not installing it automatically/.test(l)), lines.join('\n'));
+    u.close();
+  });
 });

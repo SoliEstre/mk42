@@ -10,6 +10,7 @@
 // 단추는 Mk42 창(vscode.env.appName «Mark42»)에만 보여요. 옛 판 창이 모두 옛 Mark42 확장이면(appRestart.needsReload) 다시 시작하지 않고
 // 그 창 하나를 다시 로드하거나 직접 닫으라고 안내해요(옛 확장은 app.quitForUpdate를 몰라요).
 import * as vscode from 'vscode';
+import { isPreviewArch, updateTargetArch } from '@mark42/protocol';
 import type {
   AppQuitForUpdateParams,
   DaemonApi,
@@ -22,6 +23,12 @@ import type { ConnectionState } from './daemonClient.ts';
 import type { Logger } from './log.ts';
 
 export const MK42_UPDATE_CHECK_COMMAND = 'mark42.update.check';
+
+/** 'win32-arm64'·'arm64' → 'ARM64 (시험판)'(시험판 아키텍처는 늘 붙여요), 'win32-x64' → 'X64' — 통합 창 hub-ui update.ts buildTargetLabel과 같은 규칙(@mark42/protocol) */
+export function archLabel(target: string): string {
+  const arch = updateTargetArch(target).toUpperCase();
+  return isPreviewArch(target) ? vscode.l10n.t('{0} (preview)', arch) : arch;
+}
 /** 상태 표시줄 단추(내부) — 준비된 판을 설치할지 다시 물어요 */
 export const MK42_UPDATE_PROMPT_COMMAND = 'mark42.update.prompt';
 /** 상태 표시줄 단추(내부) — «다시 시작해서 적용»을 확인받고 app.restartToUpdate */
@@ -162,7 +169,17 @@ export class Mk42UpdateNotifier implements vscode.Disposable {
         void vscode.window.showInformationMessage(vscode.l10n.t('This Mk42 installation has no update channel.'));
         return;
       default:
-        void vscode.window.showInformationMessage(vscode.l10n.t('Mk42 is up to date ({0})', s.current));
+        // 서버에 이 PC 아키텍처(예: ARM64)의 판이 없어요 — 데몬은 다른 아키텍처 판을 대신 깔지 않아요(«최신»이라 하지 않아요)
+        if (s.noBuildFor !== undefined) {
+          void vscode.window.showInformationMessage(
+            vscode.l10n.t('The update server has no Mk42 {0} build yet. The installed version {1} stays as it is.', archLabel(s.noBuildFor), s.current),
+          );
+          return;
+        }
+        // 시험판 설치본(ARM64)은 늘 그렇게 알려요
+        void vscode.window.showInformationMessage(
+          vscode.l10n.t('Mk42 is up to date ({0})', isPreviewArch(s.arch) ? `${s.current} · ${archLabel(s.arch!)}` : s.current),
+        );
     }
   }
 

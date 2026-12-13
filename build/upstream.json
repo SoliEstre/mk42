@@ -3,6 +3,7 @@
   "tag": "1.146.0",
   "commit": "69047191fc427f2f92828279aae1d90d8eeda7ab",
   "node": "24.22.1",
+  "nodeWinArm64": { "version": "24.22.1", "sha256": "8bea91dc437fe01e7d92ef0efc6c9eaf654369aaba9b2d3e9841552ea7b95a00" },
   "electron": "43.8.6",
   "workdir": "../mk42-build/vscode"
 }

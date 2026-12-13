@@ -320,6 +320,37 @@ test('hash list client: a gallery without its own entry falls back to the same (
   }
 });
 
+test('hash list client: a win32-arm64 candidate resolves the win32-arm64 entry and never the win32-x64 one (platform comes from the candidate’s .vsixmanifest)', async () => {
+  const { dir, cleanup } = tempDir();
+  try {
+    const ARM_FILES: TreeHashes = { 'package.json': hex('p'), 'extension.js': hex('arm64 e'), '.vsixmanifest': hex('arm64 m'), 'resources/a b.png': hex('r') };
+    const ARM_TREE = serializeTree(ARM_FILES);
+    const ARM_DIGEST = treeDigest(ARM_TREE);
+    const armEntry = { gallery: 'marketplace', id: CLAUDE, version: '2.1.346', platform: 'win32-arm64', tree: ARM_DIGEST, files: 4, basis: 'marketplace-vsix-direct' };
+    const both = index({ entries: [...(index().entries as unknown[]), armEntry] });
+    const s = fakeServer({ ...published(both), [`trees/${ARM_DIGEST}.sha256`]: ARM_TREE });
+    const c = client(dir, s);
+    // Open VSX arm64 후보 → 같은 (ID, 버전, 플랫폼)의 Marketplace arm64 항목(갤러리 대체), x64 트리가 아니에요
+    const arm = await c.reference({ ...Q, platform: 'win32-arm64' });
+    assert.deepEqual({ ...arm.files }, { ...ARM_FILES });
+    assert.ok(!s.calls.some((x) => x.url.endsWith(`trees/${DIGEST}.sha256`)), 'the x64 tree is not even fetched');
+    assert.deepEqual({ ...(await c.reference({ ...Q, platform: 'win32-arm64', gallery: 'marketplace' })).files }, { ...ARM_FILES });
+    assert.deepEqual({ ...(await c.reference(Q)).files }, { ...FILES }, 'x64 still resolves x64');
+    assert.deepEqual(listedVersions(parseHashIndex(enc(canon(both)), NOW), CLAUDE, 'win32-arm64', 'marketplace'), ['2.1.346']);
+    // arm64 항목이 없는 버전: x64 항목이 있어도 «기준 없음»(x64 트리로 대조하지 않아요)
+    const s2 = fakeServer(published());
+    await assert.rejects(client(join(dir, 'x'), s2).reference({ ...Q, platform: 'win32-arm64' }), (e: Error) => !(e instanceof ReferenceConflictError) && /no hash-list entry for anthropic\.claude-code 2\.1\.346 win32-arm64/.test(e.message));
+    assert.deepEqual(listedVersions(parseHashIndex(enc(canon(index())), NOW), CLAUDE, 'win32-arm64'), [], 'x64 entries are not listed for arm64');
+    // arm64 항목만 회수되면 arm64 후보는 막히고 x64는 그대로
+    const s3 = fakeServer({ ...published(index({ ...both, revoked: [{ id: CLAUDE, version: '2.1.346', platform: 'win32-arm64', reason: 'bad arm64 build' }] })), [`trees/${ARM_DIGEST}.sha256`]: ARM_TREE });
+    const c3 = client(join(dir, 'r'), s3);
+    await assert.rejects(c3.reference({ ...Q, platform: 'win32-arm64' }), (e: Error) => e instanceof RevokedReferenceError && /bad arm64 build/.test(e.message));
+    assert.deepEqual({ ...(await c3.reference(Q)).files }, { ...FILES });
+  } finally {
+    cleanup();
+  }
+});
+
 test('hash list client: an oversize index is refused; a non-https base is refused unless loopback is allowed for tests', async () => {
   const { dir, cleanup } = tempDir();
   try {

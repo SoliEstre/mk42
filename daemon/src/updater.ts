@@ -5,6 +5,10 @@
 //   → 설치된 판보다 높으면 <home>\updates\<file>.partial로 받기(진행 알림) → 크기·sha256 확인 → 이름 바꾸기, updates\의 다른 파일은 지워요.
 //   → settings.update.autoDownload가 false면 받지 않고 available로 기다려요(update.download = 서명을 다시 확인하고 받기). 기본 켬(D55).
 //   → ready(창 하나가 «지금 설치할까요?»를 물어요). settings.update.autoInstall이면 묻지 않고 바로 설치해요.
+// 아키텍처(2026-12-13, ARM64 시험판): 맨 위 file·size·sha256은 늘 win32-x64예요. `files`(같은 서명 안 — [{os,arch,version,file,size,sha256,preview?}])에서
+// 이 데몬의 process.arch(= 패키지에 든 node.exe 아키텍처)에 맞는 것을 골라요 — x64는 맨 위(x64 항목은 맨 위와 같아야 해요), arm64는 arm64 항목.
+// arm64 설치본은 arm64 항목이 없으면 x64 판을 대신 깔지 않아요(에뮬레이션으로 돌긴 해도 다른 제품 빌드예요 — 사용자가 고른 ARM64 시험판을 말없이
+// x64로 바꾸지 않게): 업데이트 없이 idle + status.noBuildFor = 'win32-arm64'(창·통합 창 «이 PC용 판 없음»), 받아 둔 것도 지워요.
 // 설치 = 받은 설치 마법사를 sha256을 다시 맞춘 뒤 떨어진 프로세스로 `/SILENT /SUPPRESSMSGBOXES /NORESTART`. 마법사의 설치 엔진이
 // `$/shutdown`으로 이 데몬을 끄고 새 판을 띄워요(Mk42 창·통합 창은 닫지 않아요 — 엔진의 기존 동작).
 // 자격 증명: <home>\update.secret("user:password", 내부 채널만) → HTTP Basic. 로그·오류·알림에 내용을 쓰지 않고, 설정한 https 주소의 origin에만
@@ -32,8 +36,13 @@ export const LATEST_SIG_FILE = 'latest.json.sig';
  * 자동 설치하지 않아요(ready로 두고 «설치»는 사용자가). 더 높은 판은 다시 자동 설치해요.
  */
 export const AUTO_INSTALL_MARKER = 'auto-install.json';
-/** 서버가 알리는 설치 파일 이름 — 경로 조각이 못 들어오게 */
+/** 서버가 알리는 설치 파일 이름 — 경로 조각이 못 들어오게. 맨 위(x64)는 접미사 없이, files의 arm64는 `-arm64` */
 export const SETUP_FILE_PATTERN = /^Mk42-Setup-[0-9.]+\.exe$/;
+/** files 항목의 설치 파일 이름 — 1: 판, 2: arm64(없으면 x64) */
+const ARCH_SETUP_FILE_PATTERN = /^Mk42-Setup-(\d+\.\d+\.\d+)(?:-(arm64))?\.exe$/;
+/** files에서 아는 아키텍처(그 밖의 os·arch 항목은 앞으로를 위해 건너뛰어요) */
+export const UPDATE_ARCHES: readonly string[] = ['x64', 'arm64'];
+const MAX_FILES = 8;
 /** Inno Setup 조용한 설치 — 지난 설치의 작업 선택(로그온 자동 실행)은 Inno가 이어받아요 */
 export const INSTALLER_ARGS: readonly string[] = ['/SILENT', '/SUPPRESSMSGBOXES', '/NORESTART'];
 
@@ -63,6 +72,19 @@ export interface UpdateConfig {
   publicKeys: string[];
 }
 
+/** latest.json files 항목(win32·아는 아키텍처만 — 검사를 마친 것) */
+export interface LatestFileEntry {
+  os: 'win32';
+  arch: string;
+  /** 파일 이름의 판(아키텍처마다 따로 빌드해 판이 다를 수 있어요) */
+  version: string;
+  file: string;
+  size: number;
+  sha256: string;
+  /** 시험판(장치 시험 없이 낸 아키텍처 — arm64) */
+  preview?: boolean;
+}
+
 export interface LatestManifest {
   schema: 1;
   product: 'mk42';
@@ -80,6 +102,10 @@ export interface LatestManifest {
   minVersion?: string;
   /** 배포를 멈췄어요 — 받지 않고, 받아 둔 것도 지워요 */
   halted?: boolean;
+  /** 아키텍처별 설치 파일(parseLatestManifest만 채워요 — selectBuildFor가 이 PC 것을 골라 맨 위로 올려요) */
+  files?: LatestFileEntry[];
+  /** 고른 판이 시험판(selectBuildFor가 채워요) */
+  preview?: boolean;
 }
 
 const CHANNEL_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
@@ -201,7 +227,8 @@ export function verifyManifestSignature(bytes: Uint8Array, sigText: string, key:
 
 /**
  * 서명을 맞춘 latest.json 바이트 → 필드 엄격 확인(모르는 필드는 무시). expires가 now 이전이면 throw.
- * 맨 위 file·size·sha256은 늘 win32-x64 설치 파일이에요 — `files`(플랫폼별)는 계약에만 잡아 둔 자리라 읽지 않아요.
+ * 맨 위 file·size·sha256은 늘 win32-x64 설치 파일이에요. `files`(아키텍처별)는 win32·아는 아키텍처 항목을 엄격히 확인해요(x64 항목은 맨 위와 같아야 하고,
+ * 같은 아키텍처가 두 번이면 거절). 다른 os·arch 항목은 건너뛰어요. 이 PC 것을 고르는 건 selectBuildFor.
  * publicKeys는 이 목록에서 절대 읽지 않아요(서버가 내준 키를 신뢰 기준으로 삼지 않게 — 키 교체는 설치 파일의 update.json으로만).
  */
 export function parseLatestManifest(
@@ -236,6 +263,38 @@ export function parseLatestManifest(
   }
   if (m.minVersion !== undefined && (typeof m.minVersion !== 'string' || !PACKAGE_VERSION_PATTERN.test(m.minVersion))) fail('bad minVersion');
   if (m.halted !== undefined && typeof m.halted !== 'boolean') fail('bad halted');
+  let files: LatestFileEntry[] | undefined;
+  if (m.files !== undefined) {
+    if (!Array.isArray(m.files) || m.files.length < 1 || m.files.length > MAX_FILES) fail('bad files');
+    files = [];
+    for (const raw of m.files as unknown[]) {
+      if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) fail('bad files entry');
+      const e = raw as Record<string, unknown>;
+      // 앞으로 올 다른 OS·아키텍처 항목은 건너뛰어요(이 데몬은 쓰지 않아요)
+      if (e.os !== 'win32' || typeof e.arch !== 'string' || !UPDATE_ARCHES.includes(e.arch)) continue;
+      const arch = e.arch;
+      if (files.some((f) => f.arch === arch)) fail(`two ${arch} files`);
+      const fm = typeof e.file === 'string' ? ARCH_SETUP_FILE_PATTERN.exec(e.file) : null;
+      if (!fm || (fm[2] ?? 'x64') !== arch) fail(`bad ${arch} file name`);
+      const version = fm![1]!;
+      if (e.version !== undefined && e.version !== version) fail(`bad ${arch} version`);
+      if (typeof e.size !== 'number' || !Number.isSafeInteger(e.size) || e.size < limits.min || e.size > limits.max) fail(`bad ${arch} size`);
+      if (typeof e.sha256 !== 'string' || !/^[0-9a-fA-F]{64}$/.test(e.sha256)) fail(`bad ${arch} sha256`);
+      if (e.preview !== undefined && typeof e.preview !== 'boolean') fail(`bad ${arch} preview`);
+      const entry: LatestFileEntry = {
+        os: 'win32',
+        arch,
+        version,
+        file: e.file as string,
+        size: e.size as number,
+        sha256: (e.sha256 as string).toLowerCase(),
+        ...(e.preview === true ? { preview: true } : {}),
+      };
+      // x64 항목은 맨 위와 같아야 해요(옛 클라이언트와 새 클라이언트가 다른 파일을 받지 않게)
+      if (arch === 'x64' && (entry.file !== m.file || entry.size !== m.size || entry.sha256 !== (m.sha256 as string).toLowerCase())) fail('the x64 file differs from the top-level file');
+      files.push(entry);
+    }
+  }
   let notes: LatestManifest['notes'];
   if (m.notes !== undefined) {
     if (typeof m.notes !== 'object' || m.notes === null || Array.isArray(m.notes)) fail('bad notes');
@@ -261,7 +320,22 @@ export function parseLatestManifest(
     ...(m.expires !== undefined ? { expires: m.expires as string } : {}),
     ...(m.minVersion !== undefined ? { minVersion: m.minVersion as string } : {}),
     ...(m.halted !== undefined ? { halted: m.halted as boolean } : {}),
+    ...(files ? { files } : {}),
   };
+}
+
+/**
+ * 이 PC 아키텍처의 판 — 맨 위 version·file·size·sha256을 그 판으로 바꾼 목록(files는 빼요). 없으면 undefined(업데이트 없음).
+ * x64 = 맨 위(옛 목록도 그대로), arm64 = arm64 항목만(x64 판으로 대신하지 않아요). 그 밖의 아키텍처(ia32 등)는 판이 없어요.
+ */
+export function selectBuildFor(m: LatestManifest, arch: string): LatestManifest | undefined {
+  const { files, preview: _preview, ...base } = m;
+  if (arch === 'x64') return base;
+  const e = files?.find((f) => f.arch === arch);
+  if (!e) return undefined;
+  // appVersion은 맨 위(x64) 판의 것이라 빼요
+  const { appVersion: _app, ...rest } = base;
+  return { ...rest, version: e.version, file: e.file, size: e.size, sha256: e.sha256, ...(e.preview === true ? { preview: true } : {}) };
 }
 
 /** update.secret 내용 → Basic 헤더 값. 형식이 틀리면 undefined(내용은 어디에도 쓰지 않아요) */
@@ -321,6 +395,8 @@ export interface Mk42UpdaterOptions {
    * 새 서명과 옛 목록이 짝이 될 수 있어요(다시 서명이 잦아져서). 두 번째도 맞지 않으면 그때 거절해요
    */
   sigRetryMs?: number;
+  /** 이 설치본의 아키텍처(기본 process.arch — 패키지에 든 node.exe). 시험에서 바꿔요 */
+  arch?: string;
   firstDelayMs?: number;
   intervalMs?: number;
   downloadIdleMs?: number;
@@ -364,9 +440,11 @@ export class Mk42Updater {
   #timer: unknown;
   #closed = false;
   #lastProgressAt = 0;
+  #arch: string;
 
   constructor(opts: Mk42UpdaterOptions) {
     this.#opts = opts;
+    this.#arch = opts.arch ?? process.arch;
     this.#log = opts.log;
     this.#fetch = opts.fetch ?? ((url, init) => fetch(url, init));
     this.#timers = opts.timers ?? realTimers;
@@ -417,7 +495,9 @@ export class Mk42Updater {
 
   /** 지금 상태 + 자동 받기·자동 설치 설정(읽을 때마다 — 설정을 바꾸면 settingsChanged로 다시 알려요) */
   status(): Mk42UpdateStatus {
-    return { ...structuredClone(this.#status), auto: this.auto() };
+    // arch: 이 설치본의 아키텍처(arm64는 시험판 — 창·통합 창이 늘 «ARM64 (시험판)» 을 보여요). 모르는 값이면 싣지 않아요
+    const arch = this.#arch === 'x64' || this.#arch === 'arm64' ? { arch: this.#arch } : {};
+    return { ...structuredClone(this.#status), ...arch, auto: this.auto() } as Mk42UpdateStatus;
   }
 
   auto(): Mk42UpdateAuto {
@@ -658,7 +738,7 @@ export class Mk42Updater {
   }
 
   async #checkWith(cfg: { config: UpdateConfig; current: string }, before: Mk42UpdateStatus, download: boolean): Promise<Mk42UpdateStatus> {
-    this.#set({ state: 'checking', current: cfg.current, channel: cfg.config.channel, error: undefined, progress: undefined });
+    this.#set({ state: 'checking', current: cfg.current, channel: cfg.config.channel, error: undefined, progress: undefined, noBuildFor: undefined });
     let m: LatestManifest;
     try {
       m = await this.#fetchLatest(cfg.config);
@@ -679,9 +759,24 @@ export class Mk42Updater {
       this.#ready = undefined;
       await this.#prune(undefined);
       if (this.#installStarted()) return this.status();
-      this.#set({ state: 'idle', latest: undefined, notes: undefined, checkedAt, size: undefined, required: undefined, progress: undefined }, false);
+      this.#set({ state: 'idle', latest: undefined, notes: undefined, checkedAt, size: undefined, required: undefined, progress: undefined, preview: undefined }, false);
       return this.status();
     }
+    // 이 PC 아키텍처의 판만(arm64 설치본에 x64 판을 대신 깔지 않아요)
+    const picked = selectBuildFor(m, this.#arch);
+    if (!picked) {
+      this.#log?.info(`self-update: ${m.version} has no build for win32-${this.#arch} — not updating (no other build is installed in its place)`);
+      this.#ready = undefined;
+      await this.#prune(undefined);
+      if (this.#installStarted()) return this.status();
+      this.#set(
+        { state: 'idle', latest: undefined, notes: undefined, checkedAt, size: undefined, required: undefined, progress: undefined, preview: undefined, noBuildFor: `win32-${this.#arch}` },
+        false,
+      );
+      return this.status();
+    }
+    m = picked;
+    const preview = m.preview === true ? true : undefined;
     const notes = this.#notesFor(m);
     // 설치된 판이 서명된 minVersion보다 낮으면 표시만 해요(받기·설치 동의는 바꾸지 않아요)
     const required = m.minVersion !== undefined && compareVersions(cfg.current, m.minVersion) < 0 ? true : undefined;
@@ -689,7 +784,7 @@ export class Mk42Updater {
       this.#ready = undefined;
       await this.#prune(undefined);
       if (this.#installStarted()) return this.status();
-      this.#set({ state: 'idle', latest: m.version, notes, checkedAt, size: undefined, required }, false);
+      this.#set({ state: 'idle', latest: m.version, notes, checkedAt, size: undefined, required, preview }, false);
       return this.status();
     }
     const file = join(this.updatesDir, m.file);
@@ -700,7 +795,7 @@ export class Mk42Updater {
         await this.#becomeReady(m, this.#ready.file, notes, checkedAt, required);
         return this.status();
       }
-      this.#set({ state: 'ready', latest: m.version, notes, checkedAt, size: m.size, required, error: this.#autoBlockedError(m) });
+      this.#set({ state: 'ready', latest: m.version, notes, checkedAt, size: m.size, required, preview, error: this.#autoBlockedError(m) });
       return this.status();
     }
     // 지난 실행에서 다 받은 파일이 있으면 다시 받지 않아요(서명한 sha256과 맞을 때만)
@@ -717,11 +812,11 @@ export class Mk42Updater {
       if (this.#installStarted()) return this.status();
       // 정리하는 사이에 자동 받기를 켰으면(update.setAuto — 그때 상태는 아직 checking이라 settingsChanged가 받지 않아요) 아래로 받아요
       if (!this.#autoDownload()) {
-        this.#set({ state: 'available', latest: m.version, notes, checkedAt, size: m.size, required, progress: undefined });
+        this.#set({ state: 'available', latest: m.version, notes, checkedAt, size: m.size, required, preview, progress: undefined });
         return this.status();
       }
     }
-    this.#set({ state: 'downloading', latest: m.version, notes, checkedAt, size: m.size, required, progress: { received: 0, total: m.size } });
+    this.#set({ state: 'downloading', latest: m.version, notes, checkedAt, size: m.size, required, preview, progress: { received: 0, total: m.size } });
     this.#downloading = this.#download(m, file, cfg.config)
       .then(() => this.#becomeReady(m, file, notes, checkedAt, required, cfg.config))
       .catch((e) => {
@@ -753,7 +848,7 @@ export class Mk42Updater {
     if (this.#installStarted()) return;
     this.#log?.info(`self-update ${m.version} ready (${m.file}, ${(m.size / 1048576).toFixed(0)} MB, sha256 verified)`);
     const blocked = this.#autoBlockedError(m);
-    this.#set({ state: 'ready', latest: m.version, notes, checkedAt, size: m.size, required, progress: undefined, error: blocked });
+    this.#set({ state: 'ready', latest: m.version, notes, checkedAt, size: m.size, required, preview: m.preview === true ? true : undefined, progress: undefined, error: blocked });
     if (this.#opts.autoInstall?.() === true) {
       if (blocked) {
         this.#log?.warn(`self-update: automatic install of ${m.version} did not finish last time — waiting for a manual install`);
@@ -769,9 +864,11 @@ export class Mk42Updater {
           return;
         }
         if (this.#installStarted()) return;
-        if (again.halted === true || again.version !== m.version || again.sha256 !== m.sha256) {
+        // 이 PC 아키텍처의 판으로 다시 맞춰 봐요(그 판이 빠졌으면 바뀐 것으로)
+        const againPicked = again.halted === true ? undefined : selectBuildFor(again, this.#arch);
+        if (!againPicked || againPicked.version !== m.version || againPicked.sha256 !== m.sha256) {
           this.#log?.info(
-            `self-update: ${again.halted === true ? `rollout of ${again.version} was halted` : `the release changed to ${again.version}`} while ${m.version} was downloading — not installing it automatically`,
+            `self-update: ${again.halted === true ? `rollout of ${again.version} was halted` : againPicked ? `the release changed to ${againPicked.version}` : `the release ${again.version} has no build for win32-${this.#arch}`} while ${m.version} was downloading — not installing it automatically`,
           );
           this.#recheckAfterDownload = true;
           return;

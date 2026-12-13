@@ -293,6 +293,23 @@ export interface Mk42UpdateAuto {
   install: boolean;
 }
 
+/** Mk42 설치본 아키텍처(Windows) — arm64는 시험판 */
+export type Mk42UpdateArch = 'x64' | 'arm64';
+/** 시험판으로 내는 아키텍처(장치 시험 없이) */
+export const MK42_PREVIEW_ARCHES: readonly Mk42UpdateArch[] = ['arm64'];
+
+/**
+ * 보이는 이름의 아키텍처 부분 — status.arch('arm64') 또는 noBuildFor('win32-arm64') → 'arm64'·'x64'(모르는 값은 그 글자 그대로, 앞의 'win32-'는 떼요).
+ * 창(mk42Update.ts)과 통합 창(hub-ui update.ts)이 같은 규칙으로 «ARM64 (시험판)» 을 붙여요
+ */
+export function updateTargetArch(target: string): string {
+  return target.includes('-') ? target.slice(target.indexOf('-') + 1) : target;
+}
+/** 아키텍처가 시험판인지('arm64' 또는 'win32-arm64') */
+export function isPreviewArch(target: string | undefined): boolean {
+  return target !== undefined && (MK42_PREVIEW_ARCHES as readonly string[]).includes(updateTargetArch(target));
+}
+
 export interface Mk42UpdateStatus {
   state: Mk42UpdateState;
   /** 설치된 패키지 판(install.json package.version, `YYYY.MMDD.HHmmss`). 설치 기록이 없으면 'unknown' */
@@ -318,6 +335,18 @@ export interface Mk42UpdateStatus {
    * 창·통합 창은 올릴 새 판이 있을 때 «꼭 업데이트» 로 눈에 띄게 보여요
    */
   required?: boolean;
+  /** 최신 판이 시험판이에요(서명된 latest.json files 항목의 preview — 지금은 Windows ARM64). 표시만 해요. 옛 데몬은 없어요 */
+  preview?: boolean;
+  /**
+   * 서버에 이 PC 아키텍처의 판이 없어요(예: 'win32-arm64' — 서명된 latest.json files에 그 항목이 없음). 업데이트 없이 idle이에요 — 다른 아키텍처
+   * 판(x64)을 대신 깔지 않아요. 창·통합 창은 «이 PC용 판 없음» 으로 보여요. 옛 데몬은 없어요
+   */
+  noBuildFor?: string;
+  /**
+   * 이 설치본(데몬 = 패키지에 든 node.exe)의 아키텍처 — 'x64' | 'arm64'(2026-12-13). arm64는 기기 시험 없이 내는 시험판이라 창·통합 창이 업데이트 줄에
+   * «ARM64 (시험판)» 을 늘 보여요. 옛 데몬은 없어요
+   */
+  arch?: Mk42UpdateArch;
   /**
    * «다시 시작해서 적용»(교훈 012) — 더 새 Mk42 앱 판이 깔렸는데 같은 프로필의 열린 Mk42 창은 아직 옛 판 main에서 돌아요. 새 창도 옛 판으로
    * 열려요(다른 판이면 두 번째 main이 돼 웹뷰가 모두 깨져요). 창이 확인을 받은 뒤 app.restartToUpdate를 불러요. 해당 없음·옛 데몬이면 없어요.

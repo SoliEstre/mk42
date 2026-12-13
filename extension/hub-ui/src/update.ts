@@ -1,6 +1,6 @@
 // 통합 창 오른쪽 위 «Mk42 업데이트» — 순수 로직(DOM 없음). 상태는 데몬 updater.ts(계약 C4)의 update.status·update.changed.
 // 판(state)마다: 무엇을 보여 주고(글·색·진행), 어떤 단추를 켤지(확인·받기·설치), 설정 메뉴(자동 받기·자동 설치)를 보일지.
-import type { Mk42UpdateAuto, Mk42UpdateState, Mk42UpdateStatus } from '@mark42/protocol';
+import { isPreviewArch, updateTargetArch, type Mk42UpdateAuto, type Mk42UpdateState, type Mk42UpdateStatus } from '@mark42/protocol';
 import { t } from './i18n.ts';
 import { formatRelativeTime } from './model.ts';
 
@@ -62,6 +62,12 @@ export function compareVersions(a: string, b: string): number {
   return 0;
 }
 
+/** status.noBuildFor('win32-arm64')·status.arch('arm64') → 보이는 이름('ARM64 (시험판)' — 시험판 아키텍처는 늘 그렇게 붙여요, x64는 'X64') */
+export function buildTargetLabel(target: string): string {
+  const arch = updateTargetArch(target).toUpperCase();
+  return isPreviewArch(target) ? t('update.arch.preview', arch) : arch;
+}
+
 /** 서버가 알린 판이 설치된 판보다 높은지(설치된 판을 모르면 알린 판이 있으면 높다고 봐요) */
 function isNewer(s: Mk42UpdateStatus): boolean {
   if (s.latest === undefined) return false;
@@ -84,10 +90,17 @@ export function updateView(s: Mk42UpdateStatus, busy?: UpdateBusy, now: number =
   const lines: string[] = [];
   if (required) lines.push(t('update.title.required'));
   if (s.state === 'disabled') lines.push(t('update.title.noChannel'));
+  // 시험판 설치본(ARM64)은 늘 그렇게 보여요 — 새 판이 있을 때만이 아니라(검토 2026-12-13)
+  const previewBuild = isPreviewArch(s.arch) ? buildTargetLabel(s.arch!) : undefined;
+  if (previewBuild !== undefined) lines.push(t('update.title.arch', previewBuild));
+  // 이 PC 아키텍처의 판이 서버에 없어요(데몬이 다른 아키텍처 판을 대신 깔지 않아요)
+  const noBuild = s.noBuildFor !== undefined && s.state === 'idle' ? buildTargetLabel(s.noBuildFor) : undefined;
+  if (noBuild !== undefined) lines.push(t('update.title.noBuild', noBuild));
   lines.push(t('update.title.current', s.current));
   if (s.channel) lines.push(t('update.title.channel', s.channel));
   if (newer && latest !== undefined) lines.push(t('update.title.latest', latest));
   if (newer && s.size !== undefined) lines.push(t('update.title.size', formatBytes(s.size)));
+  if (newer && s.preview === true) lines.push(t('update.title.preview'));
   if (s.state === 'downloading' && s.progress) lines.push(t('update.title.progress', formatBytes(s.progress.received), formatBytes(s.progress.total)));
   if (s.checkedAt) {
     const rel = formatRelativeTime(s.checkedAt, now);
@@ -132,9 +145,11 @@ export function updateView(s: Mk42UpdateStatus, busy?: UpdateBusy, now: number =
       break;
     default:
       tone = 'ok';
-      // 한 번이라도 확인했으면 «최신», 아니면 설치된 판만
-      label = s.checkedAt ? t('update.label.upToDate', s.current) : t('update.label.current', s.current);
+      // 한 번이라도 확인했으면 «최신», 아니면 설치된 판만. 이 PC용 판이 없으면 «최신»이라 하지 않아요
+      label = noBuild !== undefined ? t('update.label.noBuild', s.current) : s.checkedAt ? t('update.label.upToDate', s.current) : t('update.label.current', s.current);
   }
+  // 설치된 판을 보여 주는 줄(최신·판 없음·채널 없음)에는 시험판 표시를 붙여요
+  if (previewBuild !== undefined && (s.state === 'idle' || s.state === 'disabled')) label = t('update.label.withArch', label, previewBuild);
 
   const idle = busy === undefined;
   return {
