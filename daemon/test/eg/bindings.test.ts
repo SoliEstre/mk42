@@ -1,5 +1,6 @@
 // Claude 설정 좁은 추출(U1)과 probe 바인딩 — 7개 이름만, 명령 안 대입이 env 블록을 이기고, 레지스트리 라우팅은 stop-hook 사본만.
 import assert from 'node:assert/strict';
+import { realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { bindingFromHook, channelFiles, commandAssignments, expandPath, probeBindings } from '../../src/eg/bindings.ts';
@@ -111,10 +112,16 @@ test('probeBindings — 설정 세 겹(사용자 < 프로젝트 < 로컬), 플�
     assert.equal(plugin.routing, 'none');
     assert.ok(!JSON.stringify(bs).includes(FAKE_SECRET));
     assert.ok(!logs.join('\n').includes(FAKE_SECRET));
-    const opened = spy.attempts.map((a) => a.path);
+    // 가드는 부른 경로와 진짜 경로(realpath)가 다르면 진짜 경로도 한 번 더 기록해요 — %TEMP%가 8.3 짧은 이름(C:\Users\RUNNER~1)인
+    // 환경(GitHub Actions)에서는 같은 파일이 두 이름으로 남아요. 진짜 경로로 맞추고(Windows는 대소문자 무시) 같은 파일은 한 번만 세요
+    const realKey = (p: string) => {
+      const r = realpathSync.native(p);
+      return process.platform === 'win32' ? r.toLowerCase() : r;
+    };
+    const opened = [...new Set(spy.attempts.map((a) => a.path).filter((p) => /settings/.test(p)).map(realKey))].sort();
     assert.deepEqual(
-      opened.filter((p) => /settings/.test(p)).sort(),
-      [join(home, 'settings.json'), join(proj, '.claude', 'settings.json'), join(proj, '.claude', 'settings.local.json')].sort(),
+      opened,
+      [join(home, 'settings.json'), join(proj, '.claude', 'settings.json'), join(proj, '.claude', 'settings.local.json')].map(realKey).sort(),
     );
     assert.ok(spy.attempts.every((a) => a.purpose === 'settings' || a.allowed));
   } finally {

@@ -188,6 +188,25 @@ test('checkPrivateAcl: only current user, SYSTEM, Administrators (owner and allo
   assert.equal(checkPrivateAcl('not sddl', USER).ok, false, 'unparseable fails closed');
   assert.equal(checkPrivateAcl(`D:PAI(A;;FA;;;${USER})`, USER).badOwner, true, 'missing owner');
   assert.equal(checkPrivateAcl(`O:${USER}D:PAI(A;;FR;;;WD)`, USER).ok, false, 'Everyone read');
+  assert.equal(checkPrivateAcl(`O:${USER}D:PAI(A;;FA;;;${USER})(A;;FR;;;toString)`, USER).ok, false, 'an alias-looking name is never resolved from Object.prototype');
+});
+
+test('checkPrivateAcl: machine-relative aliases (LA = built-in Administrator) resolve through the inspected map, never by guessing', () => {
+  // 내장 Administrator(RID 500)로 실행하면 SDDL이 본인을 "LA"로 줄여 써요(GitHub Actions runneradmin) — 소유자·ACE 모두
+  const ADMIN = 'S-1-5-21-111-222-333-500';
+  const asAdmin = 'O:LAG:LAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;LA)';
+  assert.equal(checkPrivateAcl(asAdmin, ADMIN, { LA: ADMIN }).ok, true, 'LA = the current user');
+  const unresolved = checkPrivateAcl(asAdmin, ADMIN);
+  assert.equal(unresolved.ok, false, 'an alias nobody resolved stays foreign (fail closed)');
+  assert.equal(unresolved.badOwner, true);
+  // 다른 사용자에게 LA(내장 Administrator 계정)는 남이에요 — 실제 SID로 풀려야 icacls로 지울 수 있어요
+  const foreignAdmin = checkPrivateAcl(`O:${USER}D:PAI(A;;FA;;;${USER})(A;;FR;;;LA)(A;;FR;;;LG)`, USER, { LA: ADMIN, LG: 'S-1-5-21-111-222-333-501' });
+  assert.equal(foreignAdmin.ok, false);
+  assert.deepEqual(foreignAdmin.explicitForeignSids.sort(), [ADMIN, 'S-1-5-21-111-222-333-501'].sort());
+  assert.doesNotThrow(() => icaclsArgs('C:\\h', true, USER, foreignAdmin.explicitForeignSids));
+  // 고정 별칭(BA·SY…)은 기계 맵이 없어도 그대로 풀려요
+  assert.equal(parseSddl('O:BAD:(A;;FA;;;SY)', { LA: ADMIN }).owner, 'S-1-5-32-544');
+  assert.equal(parseSddl('O:LAD:(A;;FA;;;LA)', { LA: ADMIN }).dacl![0]!.sid, ADMIN);
 });
 
 // ───────── 명령 인자 ─────────
@@ -233,11 +252,17 @@ test('ACL inspection: PowerShell without shell, paths via env, SID-only output p
   const script = Buffer.from(a.args[a.args.length - 1]!, 'base64').toString('utf16le');
   assert.match(script, /GetAccessControl/);
   assert.match(script, /WindowsIdentity\]::GetCurrent\(\)\.User\.Value/);
+  assert.match(script, /RawSecurityDescriptor \('O:' \+ \$a\)/, 'machine-relative aliases are resolved by the same Windows API');
+  assert.match(script, /'LA','LG'/);
   assert.throws(() => inspectArgs(['C:\\a\nb']), /line break/);
 
   assert.deepEqual(parseInspectOutput(`${USER}\r\n${PRIVATE_DIR}\r\n${PRIVATE_FILE}\r\n`, 2), { userSid: USER, sddl: [PRIVATE_DIR, PRIVATE_FILE] });
   assert.throws(() => parseInspectOutput(`${USER}\n${PRIVATE_DIR}`, 2), /1 descriptors for 2/);
   assert.throws(() => parseInspectOutput('PC\\alice\nO:SY', 1), /no user SID/);
+  const ADMIN = 'S-1-5-21-111-222-333-500';
+  assert.deepEqual(parseInspectOutput(`${ADMIN} LA=${ADMIN}\r\nO:LAD:PAI(A;;FA;;;LA)\r\n`, 1), { userSid: ADMIN, sddl: ['O:LAD:PAI(A;;FA;;;LA)'], aliases: { LA: ADMIN } });
+  assert.throws(() => parseInspectOutput(`${USER} LA=alice\nO:SY`, 1), /bad alias/);
+  assert.throws(() => parseInspectOutput(`${USER} la=${ADMIN}\nO:SY`, 1), /bad alias/);
 
   let seen: { shell: boolean; env?: NodeJS.ProcessEnv } | undefined;
   const run: ExecFileLike = (_f, _a, o, cb) => {
@@ -496,8 +521,8 @@ if (process.platform === 'win32') {
       const r = await loadOrCreateAuthSecret(t.home);
       assert.equal(r.created, true);
       const snap = await windowsAcl.inspect([t.home, authSecretPath(t.home)]);
-      assert.equal(checkPrivateAcl(snap.sddl[0]!, snap.userSid).ok, true, snap.sddl[0]);
-      assert.equal(checkPrivateAcl(snap.sddl[1]!, snap.userSid).ok, true, snap.sddl[1]);
+      assert.equal(checkPrivateAcl(snap.sddl[0]!, snap.userSid, snap.aliases).ok, true, snap.sddl[0]);
+      assert.equal(checkPrivateAcl(snap.sddl[1]!, snap.userSid, snap.aliases).ok, true, snap.sddl[1]);
       assert.match(snap.sddl[0]!, /D:P/, 'inheritance removed from the home');
       assert.deepEqual(await readAuthSecret(t.home), r.secret);
 
@@ -516,8 +541,38 @@ if (process.platform === 'win32') {
       assert.equal(r3.created, true);
       assert.notDeepEqual(r3.secret, r2.secret);
       const snap3 = await windowsAcl.inspect([t.home]);
-      assert.equal(checkPrivateAcl(snap3.sddl[0]!, snap3.userSid).ok, true, snap3.sddl[0]);
+      assert.equal(checkPrivateAcl(snap3.sddl[0]!, snap3.userSid, snap3.aliases).ok, true, snap3.sddl[0]);
       assert.deepEqual(await readAuthSecret(t.home), r3.secret);
+    } finally {
+      t.cleanup();
+    }
+  });
+
+  test('real Windows: the built-in Administrator (SDDL «LA») is the user when we run as it, otherwise a foreign grant that gets removed', { timeout: 120_000 }, async () => {
+    const t = tmpHome();
+    try {
+      await loadOrCreateAuthSecret(t.home);
+      // 이 기계의 내장 Administrator SID(기계 계정 도메인 + RID 500) — 도메인 계정으로 실행해도 LA는 기계 쪽이에요
+      const ps = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+      const builtinAdmin = execFileSync(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', "(New-Object System.Security.AccessControl.RawSecurityDescriptor('O:LA')).Owner.Value"], { windowsHide: true }).toString().trim();
+      assert.match(builtinAdmin, /^S-1-5-21-\d+-\d+-\d+-500$/);
+      icacls(t.home, '/grant', `*${builtinAdmin}:(OI)(CI)R`);
+      const snap = await windowsAcl.inspect([t.home]);
+      assert.match(snap.sddl[0]!, /;;;LA\)/, 'Windows writes the built-in Administrator as LA');
+      assert.equal(snap.aliases?.LA, builtinAdmin, 'the inspection resolves LA to the real SID');
+      const v = checkPrivateAcl(snap.sddl[0]!, snap.userSid, snap.aliases);
+      if (snap.userSid === builtinAdmin) {
+        assert.equal(v.ok, true, `running as the built-in Administrator: LA is the current user — ${snap.sddl[0]}`);
+      } else {
+        assert.equal(v.ok, false);
+        assert.deepEqual(v.explicitForeignSids, [builtinAdmin]);
+        // 데몬은 실제 SID로 icacls /remove:g를 넘겨 지우고 비밀을 바꿔요(전에는 "LA"를 icacls에 못 넘겨 시작하지 못했어요)
+        const r = await loadOrCreateAuthSecret(t.home);
+        assert.equal(r.created, true);
+        const after = await windowsAcl.inspect([t.home]);
+        assert.equal(checkPrivateAcl(after.sddl[0]!, after.userSid, after.aliases).ok, true, after.sddl[0]);
+        assert.doesNotMatch(after.sddl[0]!, /;;;LA\)/);
+      }
     } finally {
       t.cleanup();
     }

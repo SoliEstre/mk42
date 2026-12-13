@@ -9,6 +9,9 @@
 //   - 창(클라이언트)·두 번째 실행: home과 auth.secret 둘 다 소유자 = 현재 사용자(또는 SYSTEM·Administrators),
 //     DACL에 다른 주체의 허용 ACE가 없어야 읽어요. 아니면 거부해요.
 //   ACL은 언어와 상관없이 SID로 봐요(PowerShell로 SDDL을 읽고, icacls에는 *SID로 넘겨요).
+//   SDDL은 기계·도메인에 따라 SID가 달라지는 계정도 두 글자로 줄여 써요(내장 Administrator 계정 = LA, Guest = LG, Domain Admins = DA…).
+//   그런 별칭은 검사 스크립트가 같은 Windows API로 실제 SID를 풀어 함께 넘겨요 — 내장 Administrator(RID 500)로 실행할 때
+//   본인 ACE가 "LA"로 보여 "남"으로 오판하던 문제(GitHub Actions runneradmin에서 재현)를 막아요. 못 푼 별칭은 그대로 남(fail closed)이에요.
 import { execFile } from 'node:child_process';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { promises as fsp, type BigIntStats } from 'node:fs';
@@ -115,8 +118,13 @@ const SDDL_ALIASES: Readonly<Record<string, string>> = {
   AC: 'S-1-15-2-1',
 };
 
-function resolveSid(s: string): string {
-  return SDDL_ALIASES[s] ?? s;
+/** 기계·도메인마다 SID가 다른 SDDL 별칭 — 검사 스크립트가 이 기계에서 실제 SID로 풀어 줘요(SDDL에 나온 것만). */
+export const MACHINE_RELATIVE_SDDL_ALIASES: readonly string[] = ['LA', 'LG', 'DA', 'DU', 'DG', 'DC', 'DD', 'CA', 'SA', 'EA', 'PA', 'RS', 'RO', 'CN', 'AP', 'KA', 'EK'];
+
+/** 별칭 → SID. machine(검사 스크립트가 이 기계에서 푼 값)이 먼저, 그다음 고정 별칭. 모르는 건 그대로(= 남으로 봐요) */
+function resolveSid(s: string, machine?: Readonly<Record<string, string>>): string {
+  if (machine && Object.hasOwn(machine, s)) return machine[s]!;
+  return Object.hasOwn(SDDL_ALIASES, s) ? SDDL_ALIASES[s]! : s;
 }
 
 export interface SddlAce {
@@ -135,8 +143,11 @@ export interface ParsedSddl {
   daclFlags: string;
 }
 
-/** 최상위(괄호 밖) 섹션 O: G: D: S: 로 나눠요. 조건부 ACE의 중첩 괄호도 견뎌요. 모양이 틀리면 throw */
-export function parseSddl(sddl: string): ParsedSddl {
+/**
+ * 최상위(괄호 밖) 섹션 O: G: D: S: 로 나눠요. 조건부 ACE의 중첩 괄호도 견뎌요. 모양이 틀리면 throw.
+ * aliases = 이 기계에서 푼 기계·도메인 상대 별칭(LA 등 — AclSnapshot.aliases)
+ */
+export function parseSddl(sddl: string, aliases?: Readonly<Record<string, string>>): ParsedSddl {
   const sections = new Map<string, string>();
   let cur: string | undefined;
   let start = 0;
@@ -159,7 +170,7 @@ export function parseSddl(sddl: string): ParsedSddl {
   else if (sddl.trim() !== '') throw new Error(`malformed SDDL: ${sddl}`);
 
   const ownerRaw = sections.get('O');
-  const owner = ownerRaw ? resolveSid(ownerRaw.trim()) : undefined;
+  const owner = ownerRaw ? resolveSid(ownerRaw.trim(), aliases) : undefined;
   const d = sections.get('D');
   if (d === undefined || d.includes('NO_ACCESS_CONTROL')) return { owner, dacl: null, daclFlags: '' };
   const firstParen = d.indexOf('(');
@@ -186,7 +197,7 @@ export function parseSddl(sddl: string): ParsedSddl {
     if (dep !== 0) throw new Error(`malformed SDDL ACE: ${d}`);
     fields.push(d.slice(fieldStart, j));
     if (fields.length < 6) throw new Error(`malformed SDDL ACE: ${d.slice(i, j + 1)}`);
-    dacl.push({ type: fields[0]!, flags: fields[1]!, rights: fields[2]!, sid: resolveSid(fields[5]!.trim()) });
+    dacl.push({ type: fields[0]!, flags: fields[1]!, rights: fields[2]!, sid: resolveSid(fields[5]!.trim(), aliases) });
     i = j + 1;
   }
   return { owner, dacl, daclFlags };
@@ -206,14 +217,15 @@ export interface AclVerdict {
 /**
  * "본인 전용"인지: 소유자 ∈ {현재 사용자, SYSTEM, Administrators}, DACL이 있고, 허용 ACE는
  * {현재 사용자, SYSTEM, Administrators, CREATOR OWNER, OWNER RIGHTS}에만. 읽기 권한 하나라도 다른 주체에 있으면 실패예요.
+ * aliases = 검사 결과(AclSnapshot.aliases)의 기계 상대 별칭 — 내장 Administrator 계정으로 실행하면 본인이 "LA"로 보여요.
  */
-export function checkPrivateAcl(sddl: string, userSid: string): AclVerdict {
+export function checkPrivateAcl(sddl: string, userSid: string, aliases?: Readonly<Record<string, string>>): AclVerdict {
   const problems: string[] = [];
   const explicitForeign = new Set<string>();
   let badOwner = false;
   let parsed: ParsedSddl;
   try {
-    parsed = parseSddl(sddl);
+    parsed = parseSddl(sddl, aliases);
   } catch (e) {
     return { ok: false, badOwner: false, problems: [errMsg(e)], explicitForeignSids: [] };
   }
@@ -242,6 +254,8 @@ export interface AclSnapshot {
   userSid: string;
   /** paths와 같은 순서의 SDDL(Owner + DACL) */
   sddl: string[];
+  /** SDDL에 나온 기계·도메인 상대 별칭(LA·LG·DA…) → 이 기계의 실제 SID. 없으면 생략 */
+  aliases?: Record<string, string>;
 }
 
 /** Windows ACL 조작 — 테스트에서 바꿔 끼워요. */
@@ -271,13 +285,21 @@ const INSPECT_SCRIPT = [
   'try {',
   '  [Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
   '  $out = New-Object System.Collections.Generic.List[string]',
-  '  $out.Add([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value)',
+  '  $head = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value',
   '  foreach ($p in $env:M42_ACL_PATHS.Split([char]10)) {',
   "    $sec = [System.Security.AccessControl.AccessControlSections]'Owner,Access'",
   '    if ([System.IO.Directory]::Exists($p)) { $s = [System.IO.Directory]::GetAccessControl($p, $sec) }',
   '    else { $s = [System.IO.File]::GetAccessControl($p, $sec) }',
   '    $out.Add($s.GetSecurityDescriptorSddlForm($sec))',
   '  }',
+  // 기계·도메인 상대 별칭(LA = 내장 Administrator 등)을 같은 API(SDDL → SID)로 풀어 첫 줄에 "별칭=SID"로 붙여요. 이 기계에서 못 푸는 건 건너뛰어요
+  '  $all = $out -join [string][char]10',
+  `  foreach ($a in @(${MACHINE_RELATIVE_SDDL_ALIASES.map((a) => `'${a}'`).join(',')})) {`,
+  // 주체 자리(소유자 O:·그룹 G:·ACE 끝 ;XX))에 나온 것만 — 부분 문자열로 보면 D:PAI의 "PA" 같은 플래그도 걸려요
+  "    if ($all -cnotmatch ('(?:O:|G:|;)' + $a + '(?:\\)|[DSG]:|$)')) { continue }",
+  "    try { $head += ' ' + $a + '=' + (New-Object System.Security.AccessControl.RawSecurityDescriptor ('O:' + $a)).Owner.Value } catch { }",
+  '  }',
+  '  $out.Insert(0, $head)',
   '  [Console]::Out.Write(($out -join [string][char]10))',
   '} catch {',
   '  [Console]::Error.Write($_.Exception.Message)',
@@ -296,13 +318,21 @@ export function inspectArgs(paths: readonly string[], env: NodeJS.ProcessEnv = p
   };
 }
 
+/** 첫 줄 = "<사용자 SID>[ 별칭=SID…]", 그다음 경로마다 SDDL 한 줄 */
 export function parseInspectOutput(stdout: string, count: number): AclSnapshot {
   const lines = stdout.split(/\r?\n/).map((l) => l.trim()).filter((l) => l !== '');
-  const userSid = lines[0];
+  const head = (lines[0] ?? '').split(/\s+/);
+  const userSid = head[0];
   if (!userSid || !/^S-1-\d+(-\d+)+$/.test(userSid)) throw new Error(`unexpected ACL inspection output (no user SID): ${stdout.slice(0, 200)}`);
+  const aliases: Record<string, string> = {};
+  for (const tok of head.slice(1)) {
+    const m = /^([A-Z]{2})=(S-1-\d+(?:-\d+)+)$/.exec(tok);
+    if (!m) throw new Error(`unexpected ACL inspection output (bad alias ${JSON.stringify(tok.slice(0, 80))})`);
+    aliases[m[1]!] = m[2]!;
+  }
   const sddl = lines.slice(1);
   if (sddl.length !== count) throw new Error(`unexpected ACL inspection output (${sddl.length} descriptors for ${count} paths)`);
-  return { userSid, sddl };
+  return Object.keys(aliases).length > 0 ? { userSid, sddl, aliases } : { userSid, sddl };
 }
 
 export function inspectAclWindows(paths: readonly string[], run: ExecFileLike = defaultRun): Promise<AclSnapshot> {
@@ -409,7 +439,7 @@ export async function ensurePrivateDir(
   if ((opts.platform ?? process.platform) !== 'win32') return { tightened: false, checkedAt };
   const ops = opts.winAcl ?? windowsAcl;
   const snap = await inspectOrThrow(ops, [dir]);
-  const v = checkPrivateAcl(snap.sddl[0]!, snap.userSid);
+  const v = checkPrivateAcl(snap.sddl[0]!, snap.userSid, snap.aliases);
   if (v.ok) return { tightened: false, checkedAt };
   if (v.badOwner) throw aclError('Mark42 home folder', dir, v);
   opts.log?.(created ? 'info' : 'warn', `Mark42 home folder ACL is too broad (${v.problems.join('; ')}) — restricting to the current user, SYSTEM and Administrators: ${dir}`);
@@ -419,7 +449,7 @@ export async function ensurePrivateDir(
     throw new AuthSecretError('EACL', `cannot restrict ACL of Mark42 home folder ${dir}: ${errMsg(e)}`);
   }
   const again = await inspectOrThrow(ops, [dir]);
-  const v2 = checkPrivateAcl(again.sddl[0]!, again.userSid);
+  const v2 = checkPrivateAcl(again.sddl[0]!, again.userSid, again.aliases);
   if (!v2.ok) throw aclError('Mark42 home folder (after restricting)', dir, v2);
   return { tightened: true, checkedAt };
 }
@@ -468,7 +498,7 @@ async function readSecretFile(file: string, o: ReadOptions): Promise<Buffer> {
     if (!(cache && key !== undefined && cache.get(paths.join('\n')) === key)) {
       const snap = await inspectOrThrow(ops, paths);
       for (let i = 0; i < paths.length; i++) {
-        const v = checkPrivateAcl(snap.sddl[i]!, snap.userSid);
+        const v = checkPrivateAcl(snap.sddl[i]!, snap.userSid, snap.aliases);
         if (!v.ok) throw aclError(paths[i] === file ? 'auth secret' : 'Mark42 home folder', paths[i]!, v);
       }
       if (cache && key !== undefined) cache.set(paths.join('\n'), key);
@@ -589,7 +619,7 @@ export async function loadOrCreateAuthSecret(home: string, opts: LoadOrCreateOpt
         await fsp.unlink(file).catch(() => {});
         throw e;
       });
-      const v = checkPrivateAcl(snap.sddl[0]!, snap.userSid);
+      const v = checkPrivateAcl(snap.sddl[0]!, snap.userSid, snap.aliases);
       if (!v.ok) {
         await fsp.unlink(file).catch(() => {});
         throw aclError('newly created auth secret', file, v);
