@@ -66,6 +66,8 @@ try {
 }
 finally { $env:MK42_UPSTREAM_DIR = $savedUpstreamDir }
 
+# product.json commit: upstream reads .git, which is a file (not a folder) in the arm64 worktree, so the value went missing. Pass the pinned commit explicitly
+$env:BUILD_SOURCEVERSION = $upstream.commit
 $env:ELECTRON_SKIP_BINARY_DOWNLOAD = '1'
 $env:PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = '1'
 $env:FOUNDRY_LOCAL_SKIP_INSTALL = '1'
