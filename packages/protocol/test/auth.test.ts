@@ -523,7 +523,9 @@ if (process.platform === 'win32') {
       const snap = await windowsAcl.inspect([t.home, authSecretPath(t.home)]);
       assert.equal(checkPrivateAcl(snap.sddl[0]!, snap.userSid, snap.aliases).ok, true, snap.sddl[0]);
       assert.equal(checkPrivateAcl(snap.sddl[1]!, snap.userSid, snap.aliases).ok, true, snap.sddl[1]);
-      assert.match(snap.sddl[0]!, /D:P/, 'inheritance removed from the home');
+      // 상속이 이미 본인·SYSTEM·Administrators뿐이면(관리자 CI 러너의 임시 폴더) 조일 게 없어 상속을 그대로 둬요 — 그 밖엔 상속을 끊어요
+      const parent = await windowsAcl.inspect([dirname(t.home)]);
+      if (!checkPrivateAcl(parent.sddl[0]!, parent.userSid, parent.aliases).ok) assert.match(snap.sddl[0]!, /D:P/, 'inheritance removed from the home');
       assert.deepEqual(await readAuthSecret(t.home), r.secret);
 
       // 누가 비밀 파일에 Authenticated Users 읽기를 붙이면: 창은 거부, 데몬은 새로 만들어요
