@@ -2,6 +2,7 @@
 //   node build/scripts/package.mjs [--app <Mk42 앱 폴더>] [--app-version <태그-커밋>] [--out <폴더>] [--exe] [--zip] [--skip-build]
 //   --exe: 설치 마법사 Mk42-Setup-<버전>.exe도 만들어요(Inno Setup 6 필요, build/installer/mk42.iss)
 //   --update-channel internal|stable [--update-url <주소>] [--update-auth-file <파일>]: 자체 업데이트 채널을 담아요(update-channel.mjs, 계약 C4)
+//     채널마다 build/의 공개 키 파일(stable은 주·예비 두 개)을 update.json publicKeys로 담아요
 // 기본 앱 폴더: 이 PC 데몬 설정(registry.json)의 Mark42 앱(지금 쓰는 검증된 빌드). 새 빌드를 넣으려면 build.ps1 → install.ps1 뒤 그 폴더를 --app으로.
 // 구성 요소(manifest.json): runtime(node.exe — 이 스크립트를 돌리는 Node) · daemon(mk42d + 통합 창 UI) · app · hub(mk42-hub.exe) · extension(.vsix)
 import { execFileSync } from 'node:child_process';
@@ -34,7 +35,7 @@ if (nodeMajor < 24) throw new Error(`Node 24+ needed (this is ${process.version}
 // 빌드 전에 확인해요(잘못된 조합으로 몇 분 빌드하지 않게). 자격 증명 내용은 출력하지 않아요
 const updateChannel = await resolveUpdateChannel(
   { channel: arg('--update-channel'), url: arg('--update-url'), authFile: arg('--update-auth-file') },
-  { publicKeyFile: join(repo, 'build', 'update-signing.pub.pem') },
+  { buildDir: join(repo, 'build') },
 );
 
 // ---- 입력 ----
@@ -125,7 +126,7 @@ const manifest = {
   ...(updateChannel ? { update: await writePackageUpdate(partial, updateChannel) } : {}),
 };
 if (updateChannel) {
-  console.log(`  update: channel ${updateChannel.config.channel} ${updateChannel.config.url}${updateChannel.secret !== undefined ? ' + channel credential (update.secret — internal build, do not share this package)' : ''}`);
+  console.log(`  update: channel ${updateChannel.config.channel} ${updateChannel.config.url}, keys ${updateChannel.fingerprints.join(' ')}${updateChannel.secret !== undefined ? ' + channel credential (update.secret — internal build, do not share this package)' : ''}`);
 }
 await fsp.writeFile(join(partial, MANIFEST_FILE), `${JSON.stringify(manifest, null, 2)}\n`);
 

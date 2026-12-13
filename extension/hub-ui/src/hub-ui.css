@@ -346,6 +346,14 @@ body.m42-ws .topbar .btn:hover:not(:disabled) {
 .update[data-tone='error'] .update-text {
   color: var(--m42-error);
 }
+/* 꼭 올려야 하는 새 판(보안 수정) — 점과 글을 경고색으로 */
+.update[data-required='true'] .update-pill .dot {
+  background: var(--m42-error);
+}
+.update[data-required='true'] .update-text {
+  color: var(--m42-error);
+  font-weight: 600;
+}
 .update-text {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -394,7 +402,8 @@ body.m42-ws .topbar .update-pill {
 body.m42-ws .topbar .update[data-tone='new'] .update-pill .dot {
   background: #f7cd5c;
 }
-body.m42-ws .topbar .update[data-tone='error'] .update-text {
+body.m42-ws .topbar .update[data-tone='error'] .update-text,
+body.m42-ws .topbar .update[data-required='true'] .update-text {
   color: #ffb4a8;
 }
 body.m42-ws .topbar .btn.primary {

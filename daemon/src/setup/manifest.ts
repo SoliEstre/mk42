@@ -41,7 +41,7 @@ export interface PackageManifest {
   appExe: string;
   components: ComponentManifest[];
   /**
-   * 업데이트 채널(계약 C4, `package.mjs --update-channel`) — 패키지 루트의 update.json `{channel,url,publicKey}`와
+   * 업데이트 채널(계약 C4, `package.mjs --update-channel`) — 패키지 루트의 update.json `{channel,url,publicKey,publicKeys}`와
    * (내부 채널만) update.secret의 크기·sha256. 엔진은 해시를 맞춘 뒤에만 설치 기록·home에 옮겨요. 없으면 지난 설치의 채널을 그대로 둬요.
    */
   update?: PackageUpdate;

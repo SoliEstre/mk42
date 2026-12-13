@@ -99,9 +99,19 @@ export async function latestOpenVsxVersion(
   fetchFn: FetchFn = fetch as unknown as FetchFn,
   engineVersion?: string,
 ): Promise<string | undefined> {
+  return (await latestOpenVsxRelease(id, targetPlatform, fetchFn, engineVersion))?.version;
+}
+
+/** latestOpenVsxVersion과 같되 실제로 찾은 판의 플랫폼도(범용 판으로 물러섰으면 universal) */
+export async function latestOpenVsxRelease(
+  id: string,
+  targetPlatform: string,
+  fetchFn: FetchFn = fetch as unknown as FetchFn,
+  engineVersion?: string,
+): Promise<{ version: string; platform: string } | undefined> {
   if (!ID.test(id) || !PLATFORM.test(targetPlatform)) throw new Error(`bad extension id or platform: ${id} ${targetPlatform}`);
   const [ns, name] = id.split('.') as [string, string];
-  const { r } = await openVsxMeta(ns, name, targetPlatform, undefined, fetchFn);
+  const { r, platform } = await openVsxMeta(ns, name, targetPlatform, undefined, fetchFn);
   if (!r.ok) throw new Error(`open vsx ${id}: HTTP ${r.status}`);
   const j = (await r.json()) as { version?: unknown; preRelease?: unknown; engines?: { vscode?: unknown } };
   if (typeof j.version !== 'string' || !VERSION.test(j.version)) throw new Error(`open vsx ${id}: no version`);
@@ -109,7 +119,7 @@ export async function latestOpenVsxVersion(
   // 앱보다 새 엔진을 요구하는 판은 깔 수 없어요 — 받지 않아요(수백 MB를 받아 시험 설치에서 실패하지 않게)
   const engine = j.engines?.vscode;
   if (engineVersion && typeof engine === 'string' && !engineAccepts(engine, engineVersion)) return undefined;
-  return j.version;
+  return { version: j.version, platform };
 }
 
 /**

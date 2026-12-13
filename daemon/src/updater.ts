@@ -1,6 +1,7 @@
-// Mk42 자체 업데이트 (계약 C4, 2026-11-05). 설치 기록(<home>\install.json)의 update{channel,url,publicKey}가 다 있을 때만 켜져요.
+// Mk42 자체 업데이트 (계약 C4, 2026-11-05). 설치 기록(<home>\install.json)의 update{channel,url,publicKey(,publicKeys)}가 다 있을 때만 켜져요.
 // 시작 2분 뒤 한 번, 그 뒤 6시간마다, 그리고 창·통합 창의 «업데이트 확인»(update.check) 때:
-//   <url>/<channel>/latest.json + latest.json.sig 받기 → **설치된 패키지의 공개 키**(서버 것 아님)로 Ed25519 서명 확인 → 필드 엄격 확인
+//   <url>/<channel>/latest.json + latest.json.sig 받기 → **설치된 패키지의 공개 키 집합**(서버 것 아님) 중 하나로 Ed25519 서명 확인 → 필드 엄격 확인
+//   (expires가 지났으면 거절, halted면 받지 않고 받아 둔 것도 지워요, minVersion보다 낮으면 status.required)
 //   → 설치된 판보다 높으면 <home>\updates\<file>.partial로 받기(진행 알림) → 크기·sha256 확인 → 이름 바꾸기, updates\의 다른 파일은 지워요.
 //   → settings.update.autoDownload가 false면 받지 않고 available로 기다려요(update.download = 서명을 다시 확인하고 받기). 기본 켬(D55).
 //   → ready(창 하나가 «지금 설치할까요?»를 물어요). settings.update.autoInstall이면 묻지 않고 바로 설치해요.
@@ -18,6 +19,7 @@ import { compareVersions } from './extensions.ts';
 import { atomicWriteFile, errCode, renameWithRetry } from './fsutil.ts';
 import { osUiLanguage, osUiLanguageSync, type UiLanguage } from './i18n.ts';
 import { errMsg, type Logger } from './log.ts';
+import { HASHLIST_PUBLIC_KEYS } from './trustKeys.ts';
 
 export const INSTALL_RECORD_FILE = 'install.json';
 export const UPDATE_SECRET_FILE = 'update.secret';
@@ -45,14 +47,20 @@ const MAX_SIG_BYTES = 1024;
 const MAX_NOTES_CHARS = 4000;
 const PROGRESS_EVERY_MS = 500;
 const DEFAULT_SIZE_LIMITS = { min: 1024 * 1024, max: 2 * 1024 * 1024 * 1024 };
+/** 설치 기록 publicKeys 최대 개수(주 키 + 예비 키) */
+const MAX_PUBLIC_KEYS = 4;
+const MAX_PEM_CHARS = 4096;
+const EXPIRES_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
 
 /** 설치 기록의 업데이트 자리(검사를 마친 것) */
 export interface UpdateConfig {
   channel: string;
   /** 채널 폴더들의 바탕 주소 — 늘 `/`로 끝나요 */
   url: string;
-  /** SPKI PEM(Ed25519) */
+  /** 주 키 SPKI PEM(Ed25519) — publicKeys를 모르는 옛 데몬이 읽는 자리 */
   publicKey: string;
+  /** 믿는 키 전부(주 키가 맨 앞, 중복 없음, publicKey를 늘 담아요). 옛 기록처럼 없으면 [publicKey] */
+  publicKeys: string[];
 }
 
 export interface LatestManifest {
@@ -66,6 +74,12 @@ export interface LatestManifest {
   size: number;
   sha256: string;
   notes?: { ko?: string; en?: string };
+  /** 이 시각(ISO UTC)이 지나면 받지 않아요 — 서버가 옛 목록을 계속 내주는 것을 막아요 */
+  expires?: string;
+  /** 이보다 낮은 판은 꼭 올려야 해요(status.required — 받기·설치 동의는 그대로) */
+  minVersion?: string;
+  /** 배포를 멈췄어요 — 받지 않고, 받아 둔 것도 지워요 */
+  halted?: boolean;
 }
 
 const CHANNEL_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
@@ -75,14 +89,37 @@ function isLoopbackHost(host: string): boolean {
   return host === '127.0.0.1' || host === 'localhost' || host === '[::1]';
 }
 
+/** 해시 목록 키의 SPKI DER(처음 쓸 때 한 번 만들어요 — 읽을 수 없는 키는 빼요) */
+let hashListDers: Buffer[] | undefined;
+function defaultHashListDers(): Buffer[] {
+  hashListDers ??= dersOf(HASHLIST_PUBLIC_KEYS);
+  return hashListDers;
+}
+function dersOf(pems: readonly string[]): Buffer[] {
+  const out: Buffer[] = [];
+  for (const p of pems) {
+    try {
+      out.push(publicKeyOf(p).export({ type: 'spki', format: 'der' }));
+    } catch {
+      // 읽을 수 없는 키는 겹칠 일도 없어요
+    }
+  }
+  return out;
+}
+
 /**
  * install.json `update`(또는 패키지 update.json) 검사 — 채널 이름, https 주소(사용자 정보·쿼리·조각 없음), Ed25519 공개 키.
  * 설치 엔진(setup/main.ts)도 같은 검사를 써요. 실패하면 이유 문자열.
+ * 공식 해시 목록 키(trustKeys.ts)는 업데이트 키로 받지 않아요 — 빌드 때도 막지만, 손으로 고친·잘못 만든 기록이 해시 목록 키로 앱 업데이트를
+ * 믿게 되지 않게 여기서 한 번 더(hashListKeys는 시험에서 바꿔요).
  */
-export function parseUpdateConfig(raw: unknown, opts: { allowLoopbackHttp?: boolean } = {}): UpdateConfig | { error: string } {
+export function parseUpdateConfig(
+  raw: unknown,
+  opts: { allowLoopbackHttp?: boolean; hashListKeys?: readonly string[] } = {},
+): UpdateConfig | { error: string } {
   if (typeof raw !== 'object' || raw === null) return { error: 'no update settings' };
   const r = raw as Record<string, unknown>;
-  if (r.channel == null && r.url == null && r.publicKey == null) return { error: 'no update channel' };
+  if (r.channel == null && r.url == null && r.publicKey == null && r.publicKeys == null) return { error: 'no update channel' };
   if (typeof r.channel !== 'string' || !CHANNEL_PATTERN.test(r.channel)) return { error: 'bad update channel' };
   if (typeof r.url !== 'string' || r.url.length > 512) return { error: 'bad update url' };
   let u: URL;
@@ -95,37 +132,83 @@ export function parseUpdateConfig(raw: unknown, opts: { allowLoopbackHttp?: bool
   if (u.protocol !== 'https:' && !httpOk) return { error: 'update url must be https' };
   if (u.username || u.password || u.search || u.hash) return { error: 'update url must not carry credentials, a query or a fragment' };
   if (!u.pathname.endsWith('/')) u.pathname += '/';
-  if (typeof r.publicKey !== 'string' || r.publicKey.length > 4096) return { error: 'bad update public key' };
+  if (typeof r.publicKey !== 'string' || r.publicKey.length > MAX_PEM_CHARS) return { error: 'bad update public key' };
+  let primaryDer: Buffer;
   try {
-    if (publicKeyOf(r.publicKey).asymmetricKeyType !== 'ed25519') return { error: 'update public key is not Ed25519' };
+    const k = publicKeyOf(r.publicKey);
+    if (k.asymmetricKeyType !== 'ed25519') return { error: 'update public key is not Ed25519' };
+    primaryDer = k.export({ type: 'spki', format: 'der' });
   } catch {
     return { error: 'bad update public key' };
   }
-  return { channel: r.channel, url: u.href, publicKey: r.publicKey };
+  const forbidden = opts.hashListKeys ? dersOf(opts.hashListKeys) : defaultHashListDers();
+  const isHashListKey = (der: Buffer) => forbidden.some((d) => d.equals(der));
+  if (isHashListKey(primaryDer)) return { error: 'the hash-list key is not an update key' };
+  // 믿는 키 집합 — 주 키를 맨 앞에, DER로 중복을 빼요. 없으면(옛 기록) 주 키 하나
+  const publicKeys = [r.publicKey];
+  if (r.publicKeys != null) {
+    if (!Array.isArray(r.publicKeys) || r.publicKeys.length < 1 || r.publicKeys.length > MAX_PUBLIC_KEYS) return { error: 'bad update public keys' };
+    const ders = [primaryDer];
+    let hasPrimary = false;
+    for (const p of r.publicKeys as unknown[]) {
+      if (typeof p !== 'string' || p.length > MAX_PEM_CHARS) return { error: 'bad update public keys' };
+      let der: Buffer;
+      try {
+        const k = publicKeyOf(p);
+        if (k.asymmetricKeyType !== 'ed25519') return { error: 'bad update public keys' };
+        der = k.export({ type: 'spki', format: 'der' });
+      } catch {
+        return { error: 'bad update public keys' };
+      }
+      if (isHashListKey(der)) return { error: 'the hash-list key is not an update key' };
+      if (der.equals(primaryDer)) {
+        hasPrimary = true;
+        continue;
+      }
+      if (ders.some((d) => d.equals(der))) continue;
+      ders.push(der);
+      publicKeys.push(p);
+    }
+    if (!hasPrimary) return { error: 'update publicKey is not in publicKeys' };
+  }
+  return { channel: r.channel, url: u.href, publicKey: r.publicKey, publicKeys };
 }
 
 function publicKeyOf(pem: string): KeyObject {
   return createPublicKey({ key: pem, format: 'pem' });
 }
 
-/** base64 서명(공백·줄바꿈 허용)이 이 바이트의 Ed25519 서명인지 */
-export function verifyManifestSignature(bytes: Uint8Array, sigText: string, publicKeyPem: string): boolean {
+/** base64 서명(공백·줄바꿈 허용)을 맞추는 첫 키의 번호(0 = 주 키). 어느 키로도 안 맞으면 -1 */
+export function manifestSignatureKeyIndex(bytes: Uint8Array, sigText: string, keys: readonly string[]): number {
   const t = sigText.trim();
-  if (!/^[A-Za-z0-9+/=\s]+$/.test(t)) return false;
+  if (!/^[A-Za-z0-9+/=\s]+$/.test(t)) return -1;
   const sig = Buffer.from(t.replace(/\s+/g, ''), 'base64');
-  if (sig.length !== 64) return false;
-  try {
-    return verify(null, bytes, publicKeyOf(publicKeyPem), sig);
-  } catch {
-    return false;
+  if (sig.length !== 64) return -1;
+  for (let i = 0; i < keys.length; i++) {
+    try {
+      if (verify(null, bytes, publicKeyOf(keys[i]!), sig)) return i;
+    } catch {
+      // 읽을 수 없는 키는 건너뛰어요
+    }
   }
+  return -1;
 }
 
-/** 서명을 맞춘 latest.json 바이트 → 필드 엄격 확인(모르는 필드는 무시) */
+/** base64 서명이 이 바이트의 Ed25519 서명인지(키 하나 또는 키 집합 중 하나) */
+export function verifyManifestSignature(bytes: Uint8Array, sigText: string, key: string | readonly string[]): boolean {
+  return manifestSignatureKeyIndex(bytes, sigText, typeof key === 'string' ? [key] : key) >= 0;
+}
+
+/**
+ * 서명을 맞춘 latest.json 바이트 → 필드 엄격 확인(모르는 필드는 무시). expires가 now 이전이면 throw.
+ * 맨 위 file·size·sha256은 늘 win32-x64 설치 파일이에요 — `files`(플랫폼별)는 계약에만 잡아 둔 자리라 읽지 않아요.
+ * publicKeys는 이 목록에서 절대 읽지 않아요(서버가 내준 키를 신뢰 기준으로 삼지 않게 — 키 교체는 설치 파일의 update.json으로만).
+ */
 export function parseLatestManifest(
   bytes: Uint8Array,
   channel: string,
   limits: { min: number; max: number } = DEFAULT_SIZE_LIMITS,
+  now: number = Date.now(),
 ): LatestManifest {
   const fail = (m: string): never => {
     throw new Error(`invalid ${LATEST_FILE}: ${m}`);
@@ -147,6 +230,12 @@ export function parseLatestManifest(
   if (typeof m.sha256 !== 'string' || !/^[0-9a-fA-F]{64}$/.test(m.sha256)) fail('bad sha256');
   if (m.appVersion !== undefined && (typeof m.appVersion !== 'string' || m.appVersion.length > 100)) fail('bad appVersion');
   if (m.publishedAt !== undefined && (typeof m.publishedAt !== 'string' || m.publishedAt.length > 40)) fail('bad publishedAt');
+  if (m.expires !== undefined) {
+    if (typeof m.expires !== 'string' || m.expires.length > 40 || !EXPIRES_PATTERN.test(m.expires) || !Number.isFinite(Date.parse(m.expires))) fail('bad expires');
+    if (Date.parse(m.expires as string) <= now) throw new Error(`${LATEST_FILE} expired at ${m.expires as string} — the server may be serving an old list`);
+  }
+  if (m.minVersion !== undefined && (typeof m.minVersion !== 'string' || !PACKAGE_VERSION_PATTERN.test(m.minVersion))) fail('bad minVersion');
+  if (m.halted !== undefined && typeof m.halted !== 'boolean') fail('bad halted');
   let notes: LatestManifest['notes'];
   if (m.notes !== undefined) {
     if (typeof m.notes !== 'object' || m.notes === null || Array.isArray(m.notes)) fail('bad notes');
@@ -169,6 +258,9 @@ export function parseLatestManifest(
     size: m.size as number,
     sha256: (m.sha256 as string).toLowerCase(),
     ...(notes ? { notes } : {}),
+    ...(m.expires !== undefined ? { expires: m.expires as string } : {}),
+    ...(m.minVersion !== undefined ? { minVersion: m.minVersion as string } : {}),
+    ...(m.halted !== undefined ? { halted: m.halted as boolean } : {}),
   };
 }
 
@@ -224,6 +316,11 @@ export interface Mk42UpdaterOptions {
   /** 시험 전용: http://127.0.0.1·localhost 주소 허용 */
   allowLoopbackHttp?: boolean;
   sizeLimits?: { min: number; max: number };
+  /**
+   * 서명이 맞지 않을 때 짝을 한 번 더 받기 전 기다림(기본 2초) — 서버가 .sig와 latest.json을 차례로 바꿔 끼우는 사이에 받으면
+   * 새 서명과 옛 목록이 짝이 될 수 있어요(다시 서명이 잦아져서). 두 번째도 맞지 않으면 그때 거절해요
+   */
+  sigRetryMs?: number;
   firstDelayMs?: number;
   intervalMs?: number;
   downloadIdleMs?: number;
@@ -260,6 +357,10 @@ export class Mk42Updater {
   #checkFromReady = false;
   /** 지난 실행에서 자동 설치가 끝나지 않은 판(시작할 때 auto-install.json에서) */
   #failedAuto: { version: string; sha256?: string } | undefined;
+  /** 받기가 끝난 뒤 자동 설치를 미룬 판의 sha256(받는 동안 서버를 다시 확인하지 못했어요) — 다음 확인이 같은 판을 다시 확인하면 그때 설치해요 */
+  #autoDeferred: string | undefined;
+  /** 받기가 끝나면 곧 한 번 더 확인해요(받는 동안 배포가 멈췄거나 바뀌었어요) */
+  #recheckAfterDownload = false;
   #timer: unknown;
   #closed = false;
   #lastProgressAt = 0;
@@ -511,15 +612,24 @@ export class Mk42Updater {
   async #fetchLatest(cfg: UpdateConfig): Promise<LatestManifest> {
     const auth = await this.#authHeader();
     const base = new URL(`${cfg.channel}/`, cfg.url);
-    const signal = AbortSignal.timeout(MANIFEST_TIMEOUT_MS);
-    const [bytes, sig] = await Promise.all([
-      this.#get(cfg, new URL(LATEST_FILE, base), auth, signal).then((r) => this.#readCapped(r, MAX_MANIFEST_BYTES, LATEST_FILE)),
-      this.#get(cfg, new URL(LATEST_SIG_FILE, base), auth, signal).then((r) => this.#readCapped(r, MAX_SIG_BYTES, LATEST_SIG_FILE)),
-    ]);
-    if (!verifyManifestSignature(bytes, Buffer.from(sig).toString('latin1'), cfg.publicKey)) {
-      throw new Error(`${LATEST_FILE} signature does not verify with the installed public key — ignored`);
+    const fetchPair = async (): Promise<{ bytes: Uint8Array; i: number }> => {
+      const signal = AbortSignal.timeout(MANIFEST_TIMEOUT_MS);
+      const [bytes, sig] = await Promise.all([
+        this.#get(cfg, new URL(LATEST_FILE, base), auth, signal).then((r) => this.#readCapped(r, MAX_MANIFEST_BYTES, LATEST_FILE)),
+        this.#get(cfg, new URL(LATEST_SIG_FILE, base), auth, signal).then((r) => this.#readCapped(r, MAX_SIG_BYTES, LATEST_SIG_FILE)),
+      ]);
+      return { bytes, i: manifestSignatureKeyIndex(bytes, Buffer.from(sig).toString('latin1'), cfg.publicKeys) };
+    };
+    let { bytes, i } = await fetchPair();
+    if (i < 0) {
+      // 바꿔 끼우는 사이에 받았을 수 있어요 — 잠깐 뒤 짝을 한 번만 다시 받아요
+      const wait = this.#opts.sigRetryMs ?? 2_000;
+      if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+      ({ bytes, i } = await fetchPair());
     }
-    return parseLatestManifest(bytes, cfg.channel, this.#opts.sizeLimits ?? DEFAULT_SIZE_LIMITS);
+    if (i < 0) throw new Error(`${LATEST_FILE} signature does not verify with the installed public keys — ignored`);
+    if (i > 0) this.#log?.info(`self-update: ${LATEST_FILE} is signed with backup key #${i}`);
+    return parseLatestManifest(bytes, cfg.channel, this.#opts.sizeLimits ?? DEFAULT_SIZE_LIMITS, this.#now());
   }
 
   #notesFor(m: LatestManifest): string | undefined {
@@ -563,24 +673,41 @@ export class Mk42Updater {
     }
     if (this.#installStarted()) return this.status();
     const checkedAt = new Date(this.#now()).toISOString();
+    // 배포를 멈춘 판은 받지도 자동 설치하지도 않고, 받아 둔 것도 지워요(되돌리기는 더 높은 판을 내는 것뿐이에요)
+    if (m.halted === true) {
+      this.#log?.info(`self-update: rollout of ${m.version} is halted — not downloading`);
+      this.#ready = undefined;
+      await this.#prune(undefined);
+      if (this.#installStarted()) return this.status();
+      this.#set({ state: 'idle', latest: undefined, notes: undefined, checkedAt, size: undefined, required: undefined, progress: undefined }, false);
+      return this.status();
+    }
     const notes = this.#notesFor(m);
+    // 설치된 판이 서명된 minVersion보다 낮으면 표시만 해요(받기·설치 동의는 바꾸지 않아요)
+    const required = m.minVersion !== undefined && compareVersions(cfg.current, m.minVersion) < 0 ? true : undefined;
     if (compareVersions(m.version, cfg.current) <= 0) {
       this.#ready = undefined;
       await this.#prune(undefined);
       if (this.#installStarted()) return this.status();
-      this.#set({ state: 'idle', latest: m.version, notes, checkedAt, size: undefined }, false);
+      this.#set({ state: 'idle', latest: m.version, notes, checkedAt, size: undefined, required }, false);
       return this.status();
     }
     const file = join(this.updatesDir, m.file);
     if (this.#ready && this.#ready.manifest.version === m.version && this.#ready.manifest.sha256 === m.sha256) {
-      this.#set({ state: 'ready', latest: m.version, notes, checkedAt, size: m.size, error: this.#autoBlockedError(m) });
+      // 받기 뒤 다시 확인하지 못해 자동 설치를 미뤘던 판 — 방금 서명을 다시 확인했으니 이제 설치해요
+      if (this.#autoDeferred === m.sha256) {
+        this.#autoDeferred = undefined;
+        await this.#becomeReady(m, this.#ready.file, notes, checkedAt, required);
+        return this.status();
+      }
+      this.#set({ state: 'ready', latest: m.version, notes, checkedAt, size: m.size, required, error: this.#autoBlockedError(m) });
       return this.status();
     }
     // 지난 실행에서 다 받은 파일이 있으면 다시 받지 않아요(서명한 sha256과 맞을 때만)
     const have = await this.#fileMatches(file, m);
     if (this.#installStarted()) return this.status();
     if (have) {
-      await this.#becomeReady(m, file, notes, checkedAt);
+      await this.#becomeReady(m, file, notes, checkedAt, required);
       return this.status();
     }
     // 자동 받기가 꺼져 있으면 알리기만 해요(이 판을 받아 둔 게 있으면 위에서 그대로 ready). 지난 판을 받아 둔 게 있으면 새 판이 더 높아서 치워요
@@ -590,35 +717,65 @@ export class Mk42Updater {
       if (this.#installStarted()) return this.status();
       // 정리하는 사이에 자동 받기를 켰으면(update.setAuto — 그때 상태는 아직 checking이라 settingsChanged가 받지 않아요) 아래로 받아요
       if (!this.#autoDownload()) {
-        this.#set({ state: 'available', latest: m.version, notes, checkedAt, size: m.size, progress: undefined });
+        this.#set({ state: 'available', latest: m.version, notes, checkedAt, size: m.size, required, progress: undefined });
         return this.status();
       }
     }
-    this.#set({ state: 'downloading', latest: m.version, notes, checkedAt, size: m.size, progress: { received: 0, total: m.size } });
+    this.#set({ state: 'downloading', latest: m.version, notes, checkedAt, size: m.size, required, progress: { received: 0, total: m.size } });
     this.#downloading = this.#download(m, file, cfg.config)
-      .then(() => this.#becomeReady(m, file, notes, checkedAt))
+      .then(() => this.#becomeReady(m, file, notes, checkedAt, required, cfg.config))
       .catch((e) => {
         const error = `download failed (${errMsg(e)})`.slice(0, 300);
         this.#log?.warn(`self-update ${m.version}: ${error}`);
         if (this.#installStarted()) return;
         this.#set({ state: 'error', error, progress: undefined });
       })
-      .finally(() => (this.#downloading = undefined));
+      .finally(() => {
+        this.#downloading = undefined;
+        if (this.#recheckAfterDownload) {
+          this.#recheckAfterDownload = false;
+          if (!this.#closed) void this.check().catch(() => undefined);
+        }
+      });
     return this.status();
   }
 
-  async #becomeReady(m: LatestManifest, file: string, notes: string | undefined, checkedAt: string): Promise<void> {
+  /**
+   * 받아 둔 판을 ready로. recheck(받기가 끝난 뒤 — 받는 몇 분 사이에 배포를 멈췄을 수 있어요)면 자동 설치 전에 서명된 latest.json을 다시 받아
+   * 멈추지 않았고 같은 판·sha256일 때만 자동 설치해요. 다시 받기가 실패하면 미뤄 두고(다음 확인이 같은 판을 확인하면 그때),
+   * 멈췄거나 바뀌었으면 받기가 끝나는 대로 한 번 더 확인해요(멈춤이면 그 확인이 받아 둔 파일을 치워요).
+   */
+  async #becomeReady(m: LatestManifest, file: string, notes: string | undefined, checkedAt: string, required?: true, recheck?: UpdateConfig): Promise<void> {
     if (this.#installStarted()) return;
     this.#ready = { manifest: m, file };
+    this.#autoDeferred = undefined;
     await this.#prune(m.file);
     if (this.#installStarted()) return;
     this.#log?.info(`self-update ${m.version} ready (${m.file}, ${(m.size / 1048576).toFixed(0)} MB, sha256 verified)`);
     const blocked = this.#autoBlockedError(m);
-    this.#set({ state: 'ready', latest: m.version, notes, checkedAt, size: m.size, progress: undefined, error: blocked });
+    this.#set({ state: 'ready', latest: m.version, notes, checkedAt, size: m.size, required, progress: undefined, error: blocked });
     if (this.#opts.autoInstall?.() === true) {
       if (blocked) {
         this.#log?.warn(`self-update: automatic install of ${m.version} did not finish last time — waiting for a manual install`);
         return;
+      }
+      if (recheck) {
+        let again: LatestManifest;
+        try {
+          again = await this.#fetchLatest(recheck);
+        } catch (e) {
+          this.#autoDeferred = m.sha256;
+          this.#log?.warn(`self-update: could not re-check ${LATEST_FILE} after downloading ${m.version} (${errMsg(e).slice(0, 200)}) — automatic install waits for the next check`);
+          return;
+        }
+        if (this.#installStarted()) return;
+        if (again.halted === true || again.version !== m.version || again.sha256 !== m.sha256) {
+          this.#log?.info(
+            `self-update: ${again.halted === true ? `rollout of ${again.version} was halted` : `the release changed to ${again.version}`} while ${m.version} was downloading — not installing it automatically`,
+          );
+          this.#recheckAfterDownload = true;
+          return;
+        }
       }
       this.#log?.info('self-update: settings.update.autoInstall is on — installing now');
       const r = await this.#install(true);

@@ -12,7 +12,10 @@ usage-index.db*
 # 자격증명
 *.key
 *.pem
-# 업데이트 서명 공개 키(개인 키는 빌드 PC ~/.secrets에만)
+# 서명 공개 키 — 채널별 업데이트 키(internal, stable 주·예비)와 해시 목록 키. 개인 키는 빌드 PC ~/.secrets(예비 키는 오프라인 매체)에만
 !build/update-signing.pub.pem
+!build/update-signing.stable.pub.pem
+!build/update-signing.stable-spare.pub.pem
+!build/hashlist-signing.pub.pem
 .env
 .env.*

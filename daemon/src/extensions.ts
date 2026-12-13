@@ -312,10 +312,18 @@ export class ExtensionInstaller {
    * 에이전트 확장을 `latest`로 올려요 — 확장 폴더의 가장 높은 버전이 그보다 낮을 때만 설치 인자(VSIX 경로 또는 갤러리 ID)를 마련해
    * `--install-extension <인자> --force`(떠 있는 창은 그대로, 새 버전은 창의 «업데이트 적용» 때). 받기(Codex 약 600MB)는 차례 밖에서,
    * CLI 설치만 같은 폴더의 다른 설치와 겹치지 않게 차례를 지켜요.
+   * reinstall이면 같은 버전도 다시 깔아요(사용자가 고른 VSIX로 깔린 판을 바꿀 때) — 더 높은 버전이 깔려 있으면 그대로(내리지 않아요).
    */
-  async updateExtension(req: EnsureRequest, id: string, latest: string, installArg: () => Promise<string>): Promise<ExtensionUpdateResult> {
+  async updateExtension(
+    req: EnsureRequest,
+    id: string,
+    latest: string,
+    installArg: () => Promise<string>,
+    opts: { reinstall?: boolean } = {},
+  ): Promise<ExtensionUpdateResult> {
+    const reinstall = opts.reinstall === true;
     const before = await newestInstalledVersion(req.extensionsDir, id);
-    if (before && compareVersions(before, latest) >= 0) return { status: 'current', installed: before };
+    if (before && isCurrent(before, latest, reinstall)) return { status: 'current', installed: before };
     const cli = await resolveCliScript(req.exe);
     if (!cli) return { status: 'failed', installed: before, error: `no cli.js next to ${req.exe}` };
     let arg: string;
@@ -324,7 +332,7 @@ export class ExtensionInstaller {
     } catch (e) {
       return { status: 'failed', installed: before, error: `install source not prepared (${errMsg(e)})` };
     }
-    return this.#serial(req.extensionsDir.toLowerCase(), () => this.#updateExtension(req, cli, id, latest, arg));
+    return this.#serial(req.extensionsDir.toLowerCase(), () => this.#updateExtension(req, cli, id, latest, arg, reinstall));
   }
 
   /**
@@ -360,12 +368,13 @@ export class ExtensionInstaller {
     });
   }
 
-  async #updateExtension(req: EnsureRequest, cli: string, id: string, latest: string, arg: string): Promise<ExtensionUpdateResult> {
+  async #updateExtension(req: EnsureRequest, cli: string, id: string, latest: string, arg: string, reinstall: boolean): Promise<ExtensionUpdateResult> {
     const log = this.#opts.log;
     // 차례를 기다리는 동안 다른 설치(Mk42 자체 자동 업데이트 포함)가 먼저 올렸을 수 있어요
     const before = await newestInstalledVersion(req.extensionsDir, id);
-    if (before && compareVersions(before, latest) >= 0) return { status: 'current', installed: before };
-    log?.info(`updating ${id} ${before ?? '(none)'} -> ${latest} in ${req.extensionsDir}`);
+    if (before && isCurrent(before, latest, reinstall)) return { status: 'current', installed: before };
+    const same = reinstall && before === latest;
+    log?.info(`${same ? 'reinstalling' : 'updating'} ${id} ${before ?? '(none)'} -> ${latest} in ${req.extensionsDir}`);
     try {
       const r = await this.#run(
         req.exe,
@@ -374,6 +383,11 @@ export class ExtensionInstaller {
         INSTALL_TIMEOUT_MS,
       );
       const after = await newestInstalledVersion(req.extensionsDir, id);
+      // 같은 버전 다시 깔기는 버전이 그대로라 CLI 결과와 폴더로 봐요
+      if (same && r.code === 0 && after === latest) {
+        log?.info(`reinstalled ${id} ${latest}`);
+        return { status: 'updated', installed: latest, previous: before };
+      }
       // 갤러리 ID로 깔면 이 앱에서 돌 수 있는 가장 높은 판이 들어와요 — latest보다 낮아도 올라갔으면 업데이트
       if (after && (!before || compareVersions(after, before) > 0)) {
         log?.info(`updated ${id} to ${after}`);
@@ -386,6 +400,12 @@ export class ExtensionInstaller {
       return { status: 'failed', installed: before, error: `install failed to start (${errMsg(e)})` };
     }
   }
+}
+
+/** 깔린 버전이 이미 충분한지 — 다시 깔기면 같은 버전은 아니에요(더 높으면 그대로) */
+function isCurrent(installed: string, latest: string, reinstall: boolean): boolean {
+  const c = compareVersions(installed, latest);
+  return reinstall ? c > 0 : c >= 0;
 }
 
 export interface ExtensionUpdateResult {

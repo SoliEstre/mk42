@@ -12,17 +12,20 @@ import { DaemonCore, PipeServer } from '../src/server.ts';
 import {
   basicAuthHeader,
   INSTALLER_ARGS,
+  manifestSignatureKeyIndex,
   Mk42Updater,
   parseLatestManifest,
   parseUpdateConfig,
   verifyManifestSignature,
   type Timers,
 } from '../src/updater.ts';
+import { HASHLIST_PUBLIC_KEYS } from '../src/trustKeys.ts';
 import { connectPipe, fakeLauncher, FakeIndexer, sequenceIds, tempDir, uniquePipeName, type SpawnCall } from './helpers.ts';
 
 const keys = generateKeyPairSync('ed25519');
 const PUB = keys.publicKey.export({ type: 'spki', format: 'pem' }).toString();
 const other = generateKeyPairSync('ed25519');
+const OTHER_PUB = other.publicKey.export({ type: 'spki', format: 'pem' }).toString();
 
 const CURRENT = '2026.1101.100000';
 const NEXT = '2026.1105.143012';
@@ -39,8 +42,12 @@ interface Fixture {
   manifestBytes?: Buffer;
   sigKey: typeof keys.privateKey;
   badSig?: boolean;
+  /** 이만큼의 .sig 요청까지 옛 서명(바꿔 끼우는 사이)을 줘요 */
+  staleSigRequests?: number;
   payload: Buffer;
   status?: number;
+  /** 요청마다 응답 전에(받는 도중에 서버 상태를 바꾸는 시험) */
+  onRequest?: (url: string) => void;
   close(): Promise<void>;
 }
 
@@ -67,6 +74,7 @@ async function startServer(): Promise<Fixture> {
   };
   f.server = createServer((req: IncomingMessage, res) => {
     f.requests.push({ url: req.url ?? '', ...(req.headers.authorization ? { auth: req.headers.authorization } : {}) });
+    f.onRequest?.(req.url ?? '');
     if (f.status) {
       res.writeHead(f.status).end();
       return;
@@ -74,7 +82,9 @@ async function startServer(): Promise<Fixture> {
     const bytes = f.manifestBytes ?? Buffer.from(JSON.stringify(f.manifest));
     if (req.url === '/updates/internal/latest.json') res.end(bytes);
     else if (req.url === '/updates/internal/latest.json.sig') {
-      const sig = sign(null, f.badSig ? Buffer.concat([bytes, Buffer.from(' ')]) : bytes, f.sigKey).toString('base64');
+      const stale = (f.staleSigRequests ?? 0) > 0;
+      if (stale) f.staleSigRequests! -= 1;
+      const sig = sign(null, f.badSig || stale ? Buffer.concat([bytes, Buffer.from(' ')]) : bytes, f.sigKey).toString('base64');
       res.end(`${sig}\n`);
     } else if (req.url === `/updates/internal/${EXE}`) {
       res.writeHead(200, { 'content-length': String(f.payload.length) });
@@ -109,6 +119,7 @@ function makeUpdater(home: string, extra: Partial<ConstructorParameters<typeof M
     timers: noTimers,
     allowLoopbackHttp: true,
     sizeLimits: { min: 1, max: 10_000_000 },
+    sigRetryMs: 0,
     lang: () => 'ko',
     onChange: (s) => events.push(s),
     spawnInstaller: async (exe, args) => {
@@ -209,6 +220,140 @@ test('updater: a bad signature or a manifest signed by another key is ignored �
   });
 });
 
+function memLog(lines: string[]): NonNullable<ConstructorParameters<typeof Mk42Updater>[0]['log']> {
+  const l = {
+    debug: (m: string) => void lines.push(m),
+    info: (m: string) => void lines.push(m),
+    warn: (m: string) => void lines.push(m),
+    error: (m: string) => void lines.push(m),
+    child: () => l,
+  };
+  return l;
+}
+
+test('updater: a signature that does not match on the first fetch (server swapping .sig and latest.json) is fetched once more; a second miss is refused', async () => {
+  await withFixture(async (f, home) => {
+    writeInstall(home, f.base);
+    const { u } = makeUpdater(home);
+    await u.start();
+    f.staleSigRequests = 1;
+    assert.equal((await u.check()).state, 'downloading', 'the second pair verifies');
+    await u.whenIdle();
+    assert.equal(f.requests.filter((r) => r.url.endsWith('/latest.json.sig')).length, 2);
+  });
+  await withFixture(async (f, home) => {
+    writeInstall(home, f.base);
+    const { u } = makeUpdater(home);
+    await u.start();
+    f.staleSigRequests = 2;
+    const s = await u.check();
+    assert.equal(s.state, 'error');
+    assert.match(s.error ?? '', /signature/);
+    assert.equal(f.requests.filter((r) => r.url.endsWith('/latest.json.sig')).length, 2, 'only one retry');
+    assert.ok(!f.requests.some((r) => r.url.endsWith('.exe')));
+  });
+});
+
+test('updater: a manifest signed by a backup key in publicKeys is accepted and logged; a key outside the installed set is refused', async () => {
+  await withFixture(async (f, home) => {
+    writeInstall(home, f.base, { publicKeys: [PUB, OTHER_PUB] });
+    f.sigKey = other.privateKey;
+    const lines: string[] = [];
+    const { u } = makeUpdater(home, { log: memLog(lines) });
+    await u.start();
+    assert.equal((await u.check()).state, 'downloading');
+    await u.whenIdle();
+    assert.equal(u.status().state, 'ready');
+    assert.ok(lines.some((l) => /backup key #1/.test(l)), lines.join('\n'));
+  });
+  await withFixture(async (f, home) => {
+    writeInstall(home, f.base, { publicKeys: [PUB] });
+    f.sigKey = other.privateKey;
+    const { u } = makeUpdater(home);
+    await u.start();
+    const s = await u.check();
+    assert.equal(s.state, 'error');
+    assert.match(s.error ?? '', /does not verify with the installed public keys/);
+    assert.ok(!f.requests.some((r) => r.url.endsWith('.exe')));
+  });
+});
+
+test('updater: halted → idle, nothing downloaded, an earlier download of that release is removed', async () => {
+  await withFixture(async (f, home) => {
+    writeInstall(home, f.base);
+    const { u, spawned } = makeUpdater(home, { autoInstall: () => false });
+    await u.start();
+    await u.check();
+    await u.whenIdle();
+    assert.equal(u.status().state, 'ready');
+    assert.ok(existsSync(join(home, 'updates', EXE)));
+    f.manifest.halted = true;
+    f.requests.length = 0;
+    const s = await u.check();
+    assert.equal(s.state, 'idle');
+    assert.equal(s.latest, undefined);
+    assert.ok(!f.requests.some((r) => r.url.endsWith('.exe')), 'no download');
+    assert.deepEqual(readdirSync(join(home, 'updates')), [], 'the earlier download is pruned');
+    assert.equal((await u.install()).started, false);
+    assert.equal(spawned.length, 0);
+  });
+  await withFixture(async (f, home) => {
+    // 자동 설치가 켜져 있어도 받지 않아요
+    writeInstall(home, f.base);
+    f.manifest.halted = true;
+    const { u, spawned } = makeUpdater(home, { autoInstall: () => true });
+    await u.start();
+    assert.equal((await u.check()).state, 'idle');
+    await u.whenIdle();
+    assert.ok(!f.requests.some((r) => r.url.endsWith('.exe')));
+    assert.equal(spawned.length, 0);
+  });
+});
+
+test('updater: an expired manifest is refused — a ready download stays installable, otherwise error', async () => {
+  const now = Date.parse('2026-12-13T00:00:00Z');
+  await withFixture(async (f, home) => {
+    writeInstall(home, f.base);
+    const { u } = makeUpdater(home, { now: () => now });
+    await u.start();
+    f.manifest.expires = '2026-12-20T00:00:00Z';
+    await u.check();
+    await u.whenIdle();
+    assert.equal(u.status().state, 'ready');
+    f.manifest.expires = '2026-12-01T00:00:00Z';
+    const s = await u.check();
+    assert.equal(s.state, 'ready');
+    assert.match(s.error ?? '', /expired/);
+  });
+  await withFixture(async (f, home) => {
+    writeInstall(home, f.base);
+    f.manifest.expires = '2026-12-01T00:00:00Z';
+    const { u } = makeUpdater(home, { now: () => now });
+    await u.start();
+    const s = await u.check();
+    assert.equal(s.state, 'error');
+    assert.match(s.error ?? '', /expired at/);
+    assert.ok(!f.requests.some((r) => r.url.endsWith('.exe')));
+  });
+});
+
+test('updater: minVersion above the installed version marks the status required (consent unchanged); at or below it does not', async () => {
+  await withFixture(async (f, home) => {
+    writeInstall(home, f.base);
+    f.manifest.minVersion = NEXT;
+    const { u } = makeUpdater(home, { autoDownload: () => false });
+    await u.start();
+    const s = await u.check();
+    assert.equal(s.state, 'available', 'auto download stays off');
+    assert.equal(s.required, true);
+    assert.ok(!f.requests.some((r) => r.url.endsWith('.exe')));
+    f.manifest.minVersion = CURRENT;
+    const s2 = await u.check();
+    assert.equal(s2.state, 'available');
+    assert.equal(s2.required, undefined);
+  });
+});
+
 test('updater: wrong sha256 or size → download fails, no file is kept, install refuses', async () => {
   await withFixture(async (f, home) => {
     writeInstall(home, f.base);
@@ -276,6 +421,42 @@ test('updater: auto install starts the installer as soon as the update is ready'
     await u.whenIdle();
     assert.equal(spawned.length, 1);
     assert.equal(u.status().state, 'installing');
+  });
+});
+
+test('updater: halted while downloading → not installed automatically, the download is removed by the follow-up check', async () => {
+  await withFixture(async (f, home) => {
+    writeInstall(home, f.base);
+    // 설치 파일을 받는 그 순간 운영자가 배포를 멈춰요(latest.json halted 로 다시 서명)
+    f.onRequest = (url) => {
+      if (url.endsWith('.exe')) f.manifest.halted = true;
+    };
+    const { u, spawned } = makeUpdater(home, { autoInstall: () => true });
+    await u.start();
+    await u.check();
+    await u.whenIdle();
+    await u.whenIdle(); // 받기가 끝난 뒤 바로 한 번 더 확인해요
+    assert.equal(spawned.length, 0, 'the halted release is not installed');
+    assert.equal(u.status().state, 'idle');
+    assert.deepEqual(readdirSync(join(home, 'updates')), [], 'the halted download is pruned');
+  });
+  await withFixture(async (f, home) => {
+    // 받는 동안 서버가 안 보이면(다시 확인 실패) 자동 설치를 미루고, 다음 확인에서 같은 판이 확인되면 그때 설치해요
+    writeInstall(home, f.base);
+    f.onRequest = (url) => {
+      if (url.endsWith('.exe')) setImmediate(() => (f.status = 503));
+    };
+    const { u, spawned } = makeUpdater(home, { autoInstall: () => true });
+    await u.start();
+    await u.check();
+    await u.whenIdle();
+    assert.equal(spawned.length, 0, 'not installed without a fresh signed check');
+    assert.equal(u.status().state, 'ready');
+    f.onRequest = undefined;
+    f.status = undefined;
+    await u.check();
+    await u.whenIdle();
+    assert.equal(spawned.length, 1, 'installed once the release is confirmed again');
   });
 });
 
@@ -387,7 +568,7 @@ test('updater: disabled without an install record, a channel, an https url or an
 
 test('parseUpdateConfig: https only, no credentials/query in the url, Ed25519 key, trailing slash added', () => {
   const ok = parseUpdateConfig({ channel: 'internal', url: 'https://mk42.estre.so/updates', publicKey: PUB });
-  assert.deepEqual(ok, { channel: 'internal', url: 'https://mk42.estre.so/updates/', publicKey: PUB });
+  assert.deepEqual(ok, { channel: 'internal', url: 'https://mk42.estre.so/updates/', publicKey: PUB, publicKeys: [PUB] });
   const bad: unknown[] = [
     undefined,
     { channel: null, url: null, publicKey: null },
@@ -401,6 +582,37 @@ test('parseUpdateConfig: https only, no credentials/query in the url, Ed25519 ke
   for (const b of bad) assert.ok('error' in parseUpdateConfig(b), JSON.stringify(b));
   assert.ok(!('error' in parseUpdateConfig({ channel: 'internal', url: 'http://localhost:8080/u/', publicKey: PUB }, { allowLoopbackHttp: true })));
   assert.ok('error' in parseUpdateConfig({ channel: 'internal', url: 'http://example.com/u/', publicKey: PUB }, { allowLoopbackHttp: true }));
+});
+
+test('parseUpdateConfig: publicKeys trust set — primary first, deduped by key, publicKey must be in it, 1..4 Ed25519 keys', () => {
+  const base = { channel: 'stable', url: 'https://mk42.estre.so/updates/', publicKey: PUB };
+  const keysOf = (r: ReturnType<typeof parseUpdateConfig>) => {
+    assert.ok(!('error' in r), JSON.stringify(r));
+    return r.publicKeys;
+  };
+  assert.deepEqual(keysOf(parseUpdateConfig({ ...base, publicKeys: [OTHER_PUB, PUB] })), [PUB, OTHER_PUB], 'normalized to primary first');
+  assert.deepEqual(keysOf(parseUpdateConfig({ ...base, publicKeys: null })), [PUB], 'null → [publicKey]');
+  // 같은 키(줄바꿈만 다름)는 하나로
+  assert.deepEqual(keysOf(parseUpdateConfig({ ...base, publicKeys: [PUB, OTHER_PUB, OTHER_PUB.replace(/\n/g, '\r\n'), PUB.replace(/\n/g, '\r\n')] })), [PUB, OTHER_PUB]);
+  const ec = generateKeyPairSync('ec', { namedCurve: 'P-256' }).publicKey.export({ type: 'spki', format: 'pem' }).toString();
+  const rsa = generateKeyPairSync('rsa', { modulusLength: 1024 }).publicKey.export({ type: 'spki', format: 'pem' }).toString();
+  const many = Array.from({ length: 4 }, () => generateKeyPairSync('ed25519').publicKey.export({ type: 'spki', format: 'pem' }).toString());
+  const r = parseUpdateConfig({ ...base, publicKeys: [OTHER_PUB] });
+  assert.deepEqual(r, { error: 'update publicKey is not in publicKeys' });
+  const bad: unknown[] = [[], [PUB, ...many], [PUB, 5], [PUB, ec], [PUB, rsa], [PUB, 'nope'], 'not-an-array', [PUB, 'x'.repeat(5000)]];
+  for (const b of bad) assert.deepEqual(parseUpdateConfig({ ...base, publicKeys: b }), { error: 'bad update public keys' }, JSON.stringify(b).slice(0, 80));
+  assert.deepEqual(parseUpdateConfig({ channel: null, url: null, publicKey: null, publicKeys: [PUB] }), { error: 'bad update channel' }, 'keys alone are not a channel');
+});
+
+test('parseUpdateConfig: the hash-list key is never an update key — as publicKey or inside publicKeys (built-in key and an injected one)', () => {
+  const base = { channel: 'stable', url: 'https://mk42.estre.so/updates/' };
+  const builtIn = HASHLIST_PUBLIC_KEYS[0]!;
+  assert.deepEqual(parseUpdateConfig({ ...base, publicKey: builtIn }), { error: 'the hash-list key is not an update key' });
+  assert.deepEqual(parseUpdateConfig({ ...base, publicKey: PUB, publicKeys: [PUB, builtIn] }), { error: 'the hash-list key is not an update key' });
+  // 줄바꿈만 다른 같은 키도(DER 비교)
+  assert.deepEqual(parseUpdateConfig({ ...base, publicKey: builtIn.replace(/\n/g, '\r\n') }), { error: 'the hash-list key is not an update key' });
+  assert.deepEqual(parseUpdateConfig({ ...base, publicKey: PUB, publicKeys: [PUB, OTHER_PUB] }, { hashListKeys: [OTHER_PUB] }), { error: 'the hash-list key is not an update key' });
+  assert.ok(!('error' in parseUpdateConfig({ ...base, publicKey: PUB, publicKeys: [PUB, OTHER_PUB] })), 'other keys still pass');
 });
 
 test('parseLatestManifest + signature: strict fields', () => {
@@ -432,6 +644,35 @@ test('parseLatestManifest + signature: strict fields', () => {
   assert.equal(verifyManifestSignature(b, sign(null, b, other.privateKey).toString('base64'), PUB), false);
   assert.equal(verifyManifestSignature(b, 'not base64!', PUB), false);
   assert.equal(verifyManifestSignature(b, Buffer.alloc(10).toString('base64'), PUB), false);
+  // 키 집합 — 어느 키로든
+  const otherSig = sign(null, b, other.privateKey).toString('base64');
+  assert.equal(verifyManifestSignature(b, otherSig, [PUB, OTHER_PUB]), true);
+  assert.equal(manifestSignatureKeyIndex(b, otherSig, [PUB, OTHER_PUB]), 1);
+  assert.equal(manifestSignatureKeyIndex(b, sig, [PUB, OTHER_PUB]), 0);
+  assert.equal(manifestSignatureKeyIndex(b, sig, [OTHER_PUB]), -1);
+  assert.equal(manifestSignatureKeyIndex(b, sig, ['junk', PUB]), 1, 'an unreadable key is skipped');
+});
+
+test('parseLatestManifest: expires (refused once past), halted, minVersion; files and other unknown fields are ignored', () => {
+  const good = { schema: 1, product: 'mk42', channel: 'internal', version: NEXT, file: EXE, size: 5_000_000, sha256: 'a'.repeat(64) };
+  const bytes = (o: unknown) => Buffer.from(JSON.stringify(o));
+  const now = Date.parse('2026-12-13T00:00:00Z');
+  const m = parseLatestManifest(bytes({ ...good, expires: '2026-12-20T00:00:00Z', halted: false, minVersion: CURRENT }), 'internal', undefined, now);
+  assert.equal(m.expires, '2026-12-20T00:00:00Z');
+  assert.equal(m.halted, false);
+  assert.equal(m.minVersion, CURRENT);
+  assert.equal(parseLatestManifest(bytes({ ...good, expires: '2026-12-13T00:00:00.500Z' }), 'internal', undefined, now).expires, '2026-12-13T00:00:00.500Z');
+  assert.throws(() => parseLatestManifest(bytes({ ...good, expires: '2026-12-12T23:59:59Z' }), 'internal', undefined, now), /expired at 2026-12-12T23:59:59Z/);
+  assert.throws(() => parseLatestManifest(bytes({ ...good, expires: '2026-12-13T00:00:00Z' }), 'internal', undefined, now), /expired at/, 'exactly at expires is expired');
+  for (const expires of ['2026-13-99T00:00:00Z', 1_800_000_000_000, '2026-12-20T00:00:00', '2026-12-20', '2026-12-20T00:00:00+09:00']) {
+    assert.throws(() => parseLatestManifest(bytes({ ...good, expires }), 'internal', undefined, now), /invalid latest\.json: bad expires/, String(expires));
+  }
+  assert.throws(() => parseLatestManifest(bytes({ ...good, halted: 'yes' }), 'internal', undefined, now), /invalid latest\.json: bad halted/);
+  assert.throws(() => parseLatestManifest(bytes({ ...good, minVersion: '1.2' }), 'internal', undefined, now), /invalid latest\.json: bad minVersion/);
+  for (const files of [{ 'win32-arm64': { file: 'x' } }, 'junk', [1, 2], null]) {
+    const r = parseLatestManifest(bytes({ ...good, files, publicKeys: [OTHER_PUB] }), 'internal', undefined, now);
+    assert.ok(!('files' in r) && !('publicKeys' in r), 'reserved/unknown fields are not carried');
+  }
 });
 
 test('basicAuthHeader: user:password only', () => {

@@ -159,6 +159,38 @@ test('mk42 update: available (auto download off) shows $(cloud), the button asks
   n.dispose();
 });
 
+test('mk42 update: a required release (minVersion above the installed version — security fix) gets a warning icon/background and a first line in the tooltip and the question; consent is unchanged', async () => {
+  vs.reset();
+  const REQ = { ...READY, required: true };
+  const d = fakeDaemon({ 'update.status': REQ, 'update.install': { started: true } });
+  const n = new Mk42UpdateNotifier(d.daemon as never, silent);
+  await tick();
+  const item = vs.state.statusItems.at(-1)!;
+  assert.equal(item.visible, true);
+  assert.equal(item.text, '$(warning) Mk42 2026.1105.143012');
+  assert.ok(item.backgroundColor instanceof vs.ThemeColor);
+  assert.match(String(item.tooltip), /^꼭 필요한 업데이트예요 — 설치된 판은 더 이상 지원하지 않아요/);
+  vs.state.answers.push('나중에');
+  await vs.commands.executeCommand(MK42_UPDATE_PROMPT_COMMAND);
+  const ask = vs.state.messages.at(-1)!;
+  assert.equal(ask.level, 'warn');
+  assert.match(ask.text, /^꼭 필요한 업데이트예요[^\n]*\n\nMk42 업데이트 2026\.1105\.143012를 받았어요/);
+  assert.ok(!d.requests.some(([m]) => m === 'update.install'), '«나중에» still does not install');
+  // 받는 중에도 보여요, 끝나면(같은 판 — 새 판 없음) 사라져요
+  d.push('update.changed', { ...REQ, state: 'downloading', progress: { received: 1, total: 2 } });
+  assert.equal(item.visible, true);
+  assert.equal(item.text, '$(warning) Mk42 2026.1105.143012');
+  d.push('update.changed', { ...READY, state: 'idle', latest: READY.current, required: true });
+  assert.equal(item.visible, false);
+  assert.equal(item.backgroundColor, undefined);
+  // 꼭 올릴 판이 아니면 예전 모양
+  d.push('update.changed', READY);
+  assert.equal(item.text, '$(cloud-download) Mk42 2026.1105.143012');
+  assert.equal(item.backgroundColor, undefined);
+  assert.equal(vs.state.l10nMissing.size, 0, [...vs.state.l10nMissing].join(' | '));
+  n.dispose();
+});
+
 test('isMk42UpdateStatus rejects junk from old daemons', () => {
   assert.equal(isMk42UpdateStatus({}), false);
   assert.equal(isMk42UpdateStatus(null), false);

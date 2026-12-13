@@ -378,7 +378,7 @@ export interface ExtensionSetup {
   ensure(req: EnsureRequest): Promise<void>;
   ensureVsix(req: EnsureRequest, vsix: VsixRef): Promise<boolean>;
   /** 에이전트 확장 올리기(agentUpdates.ts) — 같은 설치기라 빠진 확장 깔기와 차례를 지켜요 */
-  updateExtension?(req: EnsureRequest, id: string, latest: string, installArg: () => Promise<string>): Promise<ExtensionUpdateResult>;
+  updateExtension?(req: EnsureRequest, id: string, latest: string, installArg: () => Promise<string>, opts?: { reinstall?: boolean }): Promise<ExtensionUpdateResult>;
 }
 
 export interface AppLauncherOptions {
@@ -551,9 +551,9 @@ export class AppLauncher implements AppLauncherLike {
   }
 
   /** {@link ExtensionSetup.updateExtension} — 설치기가 지원하지 않으면 실패로 돌려줘요 */
-  updateExtension(req: EnsureRequest, id: string, latest: string, installArg: () => Promise<string>): Promise<ExtensionUpdateResult> {
+  updateExtension(req: EnsureRequest, id: string, latest: string, installArg: () => Promise<string>, opts?: { reinstall?: boolean }): Promise<ExtensionUpdateResult> {
     if (!this.#extensions.updateExtension) return Promise.resolve({ status: 'failed', error: 'installer cannot update extensions' });
-    return this.#extensions.updateExtension(req, id, latest, installArg);
+    return this.#extensions.updateExtension(req, id, latest, installArg, opts);
   }
 
   async launch(req: LaunchRequest): Promise<LaunchOutcome> {

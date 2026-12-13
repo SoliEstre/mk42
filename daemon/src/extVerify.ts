@@ -50,16 +50,37 @@ async function hashFile(p: string): Promise<string> {
 }
 
 async function hashManifest(p: string): Promise<string> {
-  const raw = await fsp.readFile(p, 'utf8');
-  let text = raw;
+  return createHash('sha256').update(normalizeManifestText(await fsp.readFile(p, 'utf8'))).digest('hex');
+}
+
+/**
+ * hashTree가 package.json을 해시하는 글자 — `__metadata`(설치기가 넣는 값)를 뺀 키 정렬 JSON. JSON이 아니면 그대로.
+ * 해시 목록 만들기(운영자 도구)가 같은 규칙으로 두 판의 package.json을 견줄 때도 써요.
+ */
+export function normalizeManifestText(raw: string): string {
   try {
     const j = JSON.parse(raw) as Record<string, unknown>;
     delete j.__metadata;
-    text = stableStringify(j);
+    return stableStringify(j);
   } catch {
-    // JSON이 아니면 그대로
+    return raw;
   }
-  return createHash('sha256').update(text).digest('hex');
+}
+
+/**
+ * 깔린 확장 폴더의 실제 대상 플랫폼 — `.vsixmanifest`의 `<Identity … TargetPlatform="…">`. 없으면(범용 판·파일 없음) 'universal'.
+ * package.json `__metadata.targetPlatform`은 VSIX로 깐 확장에서 "undefined"(글자)로 적혀 있고, 폴더 이름도 VSIX 설치에서는
+ * 플랫폼 꼬리가 빠져서(`openai.chatgpt-26.1209.41427`) 믿을 수 없어요.
+ */
+export async function vsixTargetPlatform(root: string): Promise<string> {
+  let text: string;
+  try {
+    text = await fsp.readFile(join(root, '.vsixmanifest'), 'utf8');
+  } catch {
+    return 'universal';
+  }
+  const identity = /<Identity\b[^>]*>/i.exec(text)?.[0];
+  return (identity && /\bTargetPlatform="([a-z0-9-]+)"/i.exec(identity)?.[1]?.toLowerCase()) || 'universal';
 }
 
 function stableStringify(v: unknown): string {
@@ -185,13 +206,23 @@ export interface StageInstallOptions {
   env: NodeJS.ProcessEnv;
   run?: RunFn;
   log?: Logger;
+  /** 해시한 뒤 시험 폴더를 지우기 전에 그 확장 폴더를 더 살펴볼 때(해시 목록 만들기가 package.json·.vsixmanifest를 꺼내요) */
+  inspect?: (root: string) => Promise<void>;
+}
+
+/** 시험 설치 결과 — platform은 깔린 폴더의 .vsixmanifest가 말하는 실제 대상 플랫폼(범용이면 universal) */
+export interface StagedExtension {
+  id?: string;
+  version: string;
+  platform: string;
+  files: TreeHashes;
 }
 
 /**
  * 시험 폴더(user-data·extensions 따로)에 깔고 그 확장 폴더의 해시를 돌려줘요. 평소 프로필·Mk42 확장 폴더는 건드리지 않아요.
  * 깔리지 않았으면 throw.
  */
-export async function stageInstallAndHash(o: StageInstallOptions): Promise<{ id?: string; version: string; files: TreeHashes }> {
+export async function stageInstallAndHash(o: StageInstallOptions): Promise<StagedExtension> {
   const cli = await resolveCliScript(o.exe);
   if (!cli) throw new Error(`no cli.js next to ${o.exe}`);
   const dir = join(o.workDir, `stage-${process.pid}-${Date.now().toString(36)}`);
@@ -221,7 +252,10 @@ export async function stageInstallAndHash(o: StageInstallOptions): Promise<{ id?
     } catch {
       // 없으면 폴더 이름으로
     }
-    return { id, version, files: await hashTree(root) };
+    const platform = await vsixTargetPlatform(root);
+    const files = await hashTree(root);
+    await o.inspect?.(root);
+    return { id, version, platform, files };
   } finally {
     await fsp.rm(dir, { recursive: true, force: true }).catch((e) => o.log?.warn(`verify: ${dir} not removed (${errMsg(e)})`));
   }

@@ -872,6 +872,7 @@ export class HubApp {
     // 보일지는 기다리는 요청과 상관없이(누르는 동안 단추가 사라지지 않게), 켤지는 기다리는 요청·연결까지
     const shown = updateView(s);
     this.#updateEl.dataset.tone = v.tone;
+    this.#updateEl.dataset.required = String(v.required);
     this.#updateText.textContent = v.label;
     this.#updatePill.title = v.title;
     this.#updateProgress.hidden = v.progress === undefined;

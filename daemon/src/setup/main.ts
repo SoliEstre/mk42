@@ -466,7 +466,12 @@ async function applyUpdateChannel(home: string, pkg: { config: UpdateConfig; sec
   } catch (e) {
     log.error(`${UPDATE_SECRET_FILE} not updated (${errCode(e) || 'error'}) — self-update may fail to authenticate`);
   }
-  log.info(plan.update.channel ? `self-update channel: ${plan.update.channel} ${plan.update.url}` : 'self-update: no channel (updates are off)');
+  // 키 내용은 쓰지 않고 개수만
+  log.info(
+    plan.update.channel
+      ? `self-update channel: ${plan.update.channel} ${plan.update.url} (${plan.update.publicKeys?.length ?? 1} signing key(s))`
+      : 'self-update: no channel (updates are off)',
+  );
   return plan.update;
 }
 

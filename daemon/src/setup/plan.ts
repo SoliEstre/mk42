@@ -196,6 +196,8 @@ export interface UpdateRecord {
   channel: string | null;
   url: string | null;
   publicKey: string | null;
+  /** 믿는 업데이트 키 집합(주 키가 맨 앞). 옛 기록·채널 없음은 null — 데몬은 그때 [publicKey]로 봐요 */
+  publicKeys: string[] | null;
 }
 
 export type SecretAction = 'write' | 'keep' | 'remove';
@@ -205,19 +207,22 @@ export type SecretAction = 'write' | 'keep' | 'remove';
  * - 패키지에 update.json이 없으면 지난 설치의 채널·자격 증명을 그대로(없으면 null)
  * - 있으면 그 채널로. 패키지에 update.secret이 있으면 덮어쓰고, 없으면 같은 채널·주소일 때만 지난 것을 두고 다르면 지워요
  *   (다른 채널·서버로 옛 자격 증명을 보내지 않게)
+ * - 새 패키지의 update.json이 신뢰 키 집합을 통째로 바꿔요 — 합치지 않아요(유출된 키를 빼는 유일한 길). 주 키를 잃거나 유출되면
+ *   예비 키로 서명한 판이 [예비, 새 예비]를 담아 바꿔요
  */
 export function planUpdateRecord(
   prev: Partial<UpdateRecord> | undefined,
-  pkg: { channel: string; url: string; publicKey: string } | undefined,
+  pkg: { channel: string; url: string; publicKey: string; publicKeys: string[] } | undefined,
   pkgHasSecret: boolean,
 ): { update: UpdateRecord; secret: SecretAction } {
   const previous: UpdateRecord = {
     channel: typeof prev?.channel === 'string' ? prev.channel : null,
     url: typeof prev?.url === 'string' ? prev.url : null,
     publicKey: typeof prev?.publicKey === 'string' ? prev.publicKey : null,
+    publicKeys: Array.isArray(prev?.publicKeys) && prev.publicKeys.every((k) => typeof k === 'string') ? [...prev.publicKeys] : null,
   };
   if (!pkg) return { update: previous, secret: 'keep' };
-  const update: UpdateRecord = { channel: pkg.channel, url: pkg.url, publicKey: pkg.publicKey };
+  const update: UpdateRecord = { channel: pkg.channel, url: pkg.url, publicKey: pkg.publicKey, publicKeys: [...pkg.publicKeys] };
   if (pkgHasSecret) return { update, secret: 'write' };
   return { update, secret: previous.channel === pkg.channel && previous.url === pkg.url ? 'keep' : 'remove' };
 }

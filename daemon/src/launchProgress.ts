@@ -129,10 +129,14 @@ export function formatBytesDetail(received: number, total?: number): string {
   return total && total > 0 ? `${mb(received)} / ${mb(total)} MB` : `${mb(received)} MB`;
 }
 
-/** 에이전트 확장 업데이트 결과(agentUpdates.ts status) → 단계 끝 — pending(사용자 확인 대기)은 건너뜀 */
-export function stepEndOfUpdate(status: string | undefined): LaunchStepEnd {
+/**
+ * 에이전트 확장 업데이트 결과(agentUpdates.ts status) → 단계 끝 — pending(사용자 확인 대기)은 건너뜀.
+ * 갤러리에 이 PC용 판이 없어 실패했고 공식 VSIX 길을 권하면(offer no-gallery-build) 사용자가 할 일이라 실패 대신 건너뜀
+ */
+export function stepEndOfUpdate(status: string | undefined, offer?: { reason: string }): LaunchStepEnd {
   if (status === 'updated' || status === 'current') return 'done';
   if (status === 'pending') return 'skipped';
+  if (status === 'failed' && offer?.reason === 'no-gallery-build') return 'skipped';
   return 'failed';
 }
 

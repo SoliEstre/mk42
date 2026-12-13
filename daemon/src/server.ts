@@ -226,6 +226,8 @@ export interface DaemonCoreOptions {
     check(req: { ids?: readonly string[]; manual?: boolean }): Promise<AgentExtensionUpdate[]>;
     status(ids?: readonly string[]): AgentExtensionUpdate[];
     installUnverified(id: string, version: string): Promise<AgentExtensionUpdate>;
+    /** extensions.installVsix — 사용자가 고른 VSIX 파일을 검증해 깔아요 */
+    installFromVsix(id: string, path: string): Promise<AgentExtensionUpdate>;
   };
   /** tasks.list — 백그라운드 작업(워크플로우·서브에이전트) 모니터(tasks/taskMonitor.ts). 없으면 빈 목록 */
   tasks?: { list(p: TasksListParams): Promise<SessionTasks[]> };
@@ -2150,6 +2152,20 @@ export class DaemonCore {
           return await this.#opts.agentUpdates.installUnverified(id, version);
         } catch (e) {
           throw new RpcError(ErrorCode.NotFound, errMsg(e));
+        }
+      },
+      'extensions.installVsix': async (p, c) => {
+        // 창(파이프)만 — 브라우저 쪽 통합 창 연결이 데몬에게 아무 경로나 읽히지 못하게
+        if (c.kind !== 'pipe') throw new RpcError(ErrorCode.InvalidRequest, 'only a Mark42 window can install a VSIX file');
+        const id = reqString(p.id, 'id');
+        const path = reqString(p.path, 'path');
+        if (id.length > 128 || !/^[a-z0-9][a-z0-9-]*\.[a-z0-9][a-z0-9-]*$/i.test(id)) throw invalid('id must be an extension id');
+        if (path.length > 4096) throw invalid('path is too long');
+        if (!this.#opts.agentUpdates) throw new RpcError(ErrorCode.NotFound, 'no agent extension updater');
+        try {
+          return await this.#opts.agentUpdates.installFromVsix(id, path);
+        } catch (e) {
+          throw new RpcError(ErrorCode.InvalidParams, errMsg(e));
         }
       },
       'update.status': async () => {

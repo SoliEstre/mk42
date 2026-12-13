@@ -53,6 +53,10 @@ test('progress: helpers — MB detail, update status to step end', () => {
   assert.equal(stepEndOfUpdate('pending'), 'skipped');
   assert.equal(stepEndOfUpdate('blocked'), 'failed');
   assert.equal(stepEndOfUpdate(undefined), 'failed');
+  // 갤러리에 이 PC용 판이 없고 공식 VSIX 길을 권하면 사용자가 할 일 — 빨간 실패가 아니라 건너뜀
+  assert.equal(stepEndOfUpdate('failed', { reason: 'no-gallery-build' }), 'skipped');
+  assert.equal(stepEndOfUpdate('failed', { reason: 'gallery-mismatch' }), 'failed');
+  assert.equal(stepEndOfUpdate('failed'), 'failed');
 });
 
 test('progress: an ordinary launch (nothing to prepare) writes no file and opens no window', async () => {

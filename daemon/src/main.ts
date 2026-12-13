@@ -32,6 +32,7 @@ import { askRunningDaemon, verifyRunningDaemon } from './secondInstance.ts';
 import { DaemonCore, PipeServer } from './server.ts';
 import { DAEMON_VERSION } from './version.ts';
 import { AgentExtensionUpdater, AGENT_EXTENSION_SOURCES } from './agentUpdates.ts';
+import { HashListReference } from './hashList.ts';
 import { editionDefaults, type LaunchOverlay, type OverlayContext, type OverlayServices } from './edition.ts';
 import { overlay } from './overlay/index.ts';
 import { LaunchProgress, stepEndOfUpdate, type LaunchStepEnd } from './launchProgress.ts';
@@ -247,14 +248,16 @@ async function main(): Promise<number> {
     return { url: `http://127.0.0.1:${hub.port}/` };
   };
 
-  // Mk42 에이전트 확장 업데이트 — 갤러리 판을 검증한 뒤 깔아요(공급원·검증 기준은 판 덧층이 바꿀 수 있어요)
+  // Mk42 에이전트 확장 업데이트 — 갤러리 판을 검증한 뒤 깔아요(공급원·검증 기준은 판 덧층이 바꿀 수 있어요).
+  // 기본 기준 = 서명된 공식 해시 목록(trustKeys.ts의 키로 확인) — 판 덧층은 그 위에 다른 기준을 더할 수 있어요
+  const hashList = new HashListReference({ home: args.home, log: log.child('hashlist'), userAgent: `Mk42-daemon/${DAEMON_VERSION}` });
   let notifyUpdated: (ids: string[]) => void = () => undefined;
   const agentUpdates = new AgentExtensionUpdater({
     home: args.home,
     target: () => launcher.mark42ExtensionTarget(),
     installer: launcher,
     sources: supply?.sources?.(AGENT_EXTENSION_SOURCES) ?? AGENT_EXTENSION_SOURCES,
-    reference: supply?.reference,
+    reference: supply?.reference?.(hashList) ?? hashList,
     env: sanitizeLaunchEnv(process.env),
     onUpdated: (ids) => notifyUpdated(ids),
     log: log.child('agent-updates'),
@@ -396,7 +399,10 @@ async function main(): Promise<number> {
   // 끝(깔림·실패·사용자 확인 대기)을 준비 진행의 claude-extension 단계로 돌려줘요
   onVerifiedExtensionMissing = (id) =>
     agentUpdates.check({ ids: [id] }).then(
-      (us) => stepEndOfUpdate(us.find((u) => u.id === id)?.status),
+      (us) => {
+        const u = us.find((x) => x.id === id);
+        return stepEndOfUpdate(u?.status, u?.userVsix);
+      },
       (e) => {
         log.warn(`agent extension ${id}: ${errMsg(e)}`);
         return 'failed' as const;

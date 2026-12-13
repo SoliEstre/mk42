@@ -147,15 +147,25 @@ export interface RequestMap {
   'window.foregroundTurn': { params: { requestId: string; focused: boolean }; result: { granted: boolean } };
   /** 가장 최근에 포커스된 Mark42 창의 테마(별도 통합 창이 화면 색을 맞춰요). 아직 없으면 theme 없음 */
   'theme.get': { params: Empty; result: { theme?: HubTheme } };
-  /** 데몬이 맡는 에이전트 확장(D10 Codex)의 새 버전을 지금 확인하고 있으면 Mk42 확장 폴더에 깔아요(떠 있는 창은 «확장 다시 로드» 때). 받기가 길어요 — 요청 시간을 넉넉히 */
+  /**
+   * 데몬이 맡는 에이전트 확장의 새 버전을 지금 확인하고 있으면 Mk42 확장 폴더에 깔아요(떠 있는 창은 «확장 다시 로드» 때). 공개판 = Open VSX 판을
+   * 공식 해시 목록과 대조한 뒤에만, 판 덧층은 공급원을 바꿀 수 있어요. 받기가 길어요 — 요청 시간을 넉넉히
+   */
   'extensions.checkUpdates': { params: { ids?: string[] }; result: { updates: AgentExtensionUpdate[] } };
   /** 마지막으로 확인한 상태(네트워크 없이) — 창이 단추 모양을 맞출 때 */
   'extensions.status': { params: { ids?: string[] }; result: { updates: AgentExtensionUpdate[] } };
   /**
-   * 검증되지 않은 새 버전(status pending)을 사용자가 위험을 감수하고 깔아요 — 그 버전이 지금 기다리는 버전일 때만.
-   * 공식 판과 달랐던(blocked) 버전은 깔지 않아요.
+   * 검증되지 않은 새 버전(status pending)을 사용자가 위험을 감수하고 깔아요 — 그 버전이 지금 기다리는 버전일 때만(갤러리 판이든
+   * 사용자가 고른 VSIX든). 공식 판과 달랐던(blocked) 버전은 깔지 않아요.
    */
   'extensions.installUnverified': { params: { id: string; version: string }; result: AgentExtensionUpdate };
+  /**
+   * 사용자가 고른 VSIX 파일로 에이전트 확장을 깔아요. 데몬이 파일을 제 캐시로 복사해 sha256을 고정하고, 시험 폴더에 깔아 ID·버전·대상
+   * 플랫폼을 확인한 뒤 같은 버전의 공식 기준과 대조해요: 같으면 깔고(verified), 다르면 깔지 않고 blocked(source user-vsix)를 돌려주고,
+   * 기준이 없으면 pending(source user-vsix) — 사용자가 extensions.installUnverified로 확인해야 깔아요. 낮은 버전은 거절, 같은 버전은 다시 깔기.
+   * 창(파이프 연결)만 부를 수 있어요. Codex는 약 600MB라 요청 시간을 넉넉히(20분).
+   */
+  'extensions.installVsix': { params: { id: string; path: string }; result: AgentExtensionUpdate };
   /**
    * 백그라운드 작업(워크플로우·서브에이전트) — 최근 세션별, 실행 중인 세션이 먼저. sessionId를 주면 그 세션만.
    * 바뀌면 state.changed {topics:['tasks']}.

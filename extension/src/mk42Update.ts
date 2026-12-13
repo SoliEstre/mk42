@@ -45,6 +45,16 @@ export function isMk42UpdateStatus(v: unknown): v is Mk42UpdateStatus {
   return typeof s === 'object' && s !== null && typeof s.state === 'string' && STATES.has(s.state) && typeof s.current === 'string';
 }
 
+/** 꼭 올려야 하는 판(서명된 목록의 minVersion보다 설치된 판이 낮음 — 더 이상 지원하지 않는 판)인지. 올릴 새 판이 있을 때만 */
+function isRequired(s: Mk42UpdateStatus): boolean {
+  return s.required === true && (s.state === 'ready' || s.state === 'available' || s.state === 'downloading');
+}
+
+/** 꼭 올리기 안내 한 줄 */
+function requiredText(): string {
+  return vscode.l10n.t('Required update: the installed version is no longer supported. Please install it soon.');
+}
+
 /** 옛 판 창이 모두 옛 Mark42 확장 — 여기서 다시 시작할 수 없어요(C11) */
 function needsReloadText(versions: readonly string[]): string {
   return vscode.l10n.t(
@@ -168,7 +178,9 @@ export class Mk42UpdateNotifier implements vscode.Disposable {
       const install = vscode.l10n.t('Install');
       const later = vscode.l10n.t('Later');
       const message = vscode.l10n.t('Mk42 update {0} has been downloaded. Install it now? (Open windows stay open.)', version);
-      const pick = await vscode.window.showInformationMessage(s.notes ? `${message}\n\n${s.notes}` : message, install, later);
+      const text = [isRequired(s) ? requiredText() : undefined, message, s.notes].filter(Boolean).join('\n\n');
+      // 꼭 올릴 판은 경고로(설치 동의는 그대로 — 자동으로 깔지 않아요)
+      const pick = await (isRequired(s) ? vscode.window.showWarningMessage(text, install, later) : vscode.window.showInformationMessage(text, install, later));
       if (pick !== install) return;
       await this.#install(version);
     } finally {
@@ -185,7 +197,8 @@ export class Mk42UpdateNotifier implements vscode.Disposable {
       const download = vscode.l10n.t('Download');
       const later = vscode.l10n.t('Later');
       const message = vscode.l10n.t('Mk42 update {0} is available. Download it now?', version);
-      const pick = await vscode.window.showInformationMessage(s.notes ? `${message}\n\n${s.notes}` : message, download, later);
+      const text = [isRequired(s) ? requiredText() : undefined, message, s.notes].filter(Boolean).join('\n\n');
+      const pick = await (isRequired(s) ? vscode.window.showWarningMessage(text, download, later) : vscode.window.showInformationMessage(text, download, later));
       if (pick !== download) return;
       const api = this.#daemon.api;
       let error: string | undefined;
@@ -298,14 +311,23 @@ export class Mk42UpdateNotifier implements vscode.Disposable {
 
   #apply(s: Mk42UpdateStatus): void {
     this.#status = s;
+    // 꼭 올릴 판은 경고 아이콘·경고 배경과 풍선 첫 줄로 눈에 띄게(받는 중에도 보여요)
+    const required = isRequired(s);
+    const withRequired = (tooltip: string) => (required ? `${requiredText()}\n\n${tooltip}` : tooltip);
+    this.#item.backgroundColor = required ? new vscode.ThemeColor('statusBarItem.warningBackground') : undefined;
     if (s.state === 'ready' && s.latest) {
-      this.#item.text = `$(cloud-download) Mk42 ${s.latest}`;
-      this.#item.tooltip = vscode.l10n.t('Mk42 update {0} is ready', s.latest);
+      this.#item.text = `${required ? '$(warning)' : '$(cloud-download)'} Mk42 ${s.latest}`;
+      this.#item.tooltip = withRequired(vscode.l10n.t('Mk42 update {0} is ready', s.latest));
       this.#item.name = vscode.l10n.t('Mk42 update');
       this.#item.show();
     } else if (s.state === 'available' && s.latest) {
-      this.#item.text = `$(cloud) Mk42 ${s.latest}`;
-      this.#item.tooltip = vscode.l10n.t('Mk42 update {0} is available', s.latest);
+      this.#item.text = `${required ? '$(warning)' : '$(cloud)'} Mk42 ${s.latest}`;
+      this.#item.tooltip = withRequired(vscode.l10n.t('Mk42 update {0} is available', s.latest));
+      this.#item.name = vscode.l10n.t('Mk42 update');
+      this.#item.show();
+    } else if (required && s.latest) {
+      this.#item.text = `$(warning) Mk42 ${s.latest}`;
+      this.#item.tooltip = withRequired(vscode.l10n.t('Downloading Mk42 update {0}…', s.latest));
       this.#item.name = vscode.l10n.t('Mk42 update');
       this.#item.show();
     } else {

@@ -69,6 +69,33 @@ test('updateView: 판마다 글·색·단추', () => {
   assert.match(v.title, /업데이트 채널이 없어요/);
 });
 
+test('updateView: 꼭 올려야 하는 판(required — 더 이상 지원하지 않는 판)은 머리 글·풍선 첫 줄로 눈에 띄게, 새 판이 없으면 표시하지 않아요', () => {
+  const now = Date.parse('2026-11-09T12:00:00Z');
+  let v = updateView({ ...base, state: 'available', latest: NEW, required: true }, undefined, now);
+  assert.equal(v.required, true);
+  assert.equal(v.label, `꼭 업데이트 ${NEW}`);
+  assert.match(v.title.split('\n')[0]!, /^꼭 필요한 업데이트예요 — 설치된 판은 더 이상 지원하지 않아요/);
+  v = updateView({ ...base, state: 'ready', latest: NEW, required: true }, undefined, now);
+  assert.equal(v.label, `꼭 설치할 판 ${NEW}`);
+  assert.equal(v.canInstall, true, '설치 동의는 그대로(자동으로 깔지 않아요)');
+  v = updateView({ ...base, state: 'downloading', latest: NEW, required: true, progress: { received: 1, total: 2 } }, undefined, now);
+  assert.equal(v.required, true);
+  assert.match(v.title, /꼭 필요한 업데이트/);
+  // 새 판이 아니면(같은 판·더 낮은 판) 표시 없음
+  v = updateView({ ...base, state: 'idle', latest: CUR, required: true }, undefined, now);
+  assert.equal(v.required, false);
+  assert.doesNotMatch(v.title, /꼭 필요한/);
+  v = updateView({ ...base, state: 'available', latest: NEW }, undefined, now);
+  assert.equal(v.required, false);
+  assert.equal(v.label, `새 판 ${NEW}`);
+  setLanguage('en');
+  try {
+    assert.equal(updateView({ ...base, state: 'available', latest: NEW, required: true }, undefined, now).label, `Required update ${NEW}`);
+  } finally {
+    setLanguage('ko');
+  }
+});
+
 test('updateView: 기다리는 요청이 있으면 단추를 다 꺼요; 서버 판이 더 낮으면 새 판이 아니에요', () => {
   const v = updateView({ ...base, state: 'ready', latest: NEW }, 'install');
   assert.deepEqual([v.canCheck, v.canDownload, v.canInstall], [false, false, false]);

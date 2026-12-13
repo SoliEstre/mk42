@@ -66,8 +66,11 @@ export interface LaunchOverlay {
 export interface AgentSupplyOverlay {
   /** 공개 기본(Open VSX + 검증) 대신 쓸 공급원 */
   sources?(defaults: readonly AgentExtensionSource[]): readonly AgentExtensionSource[];
-  /** 검증 기준(같은 버전의 기준 해시) */
-  reference?: ReferenceSource;
+  /**
+   * 검증 기준(같은 버전의 기준 해시). defaults = 공개 기본(서명된 공식 해시 목록). 없으면 기본을 그대로 써요.
+   * 다른 기준을 더할 때는 hashList.ts composeReferences로 묶어요(둘 다 있으면 서로 같아야 해요).
+   */
+  reference?(defaults: ReferenceSource): ReferenceSource;
 }
 
 /** 조립 지점이 덧층에 주는 것 */

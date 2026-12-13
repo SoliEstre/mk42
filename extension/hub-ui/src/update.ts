@@ -23,6 +23,8 @@ export interface UpdateView {
   canInstall: boolean;
   /** 설정 메뉴(자동 받기·자동 설치). 옛 데몬·채널 없는 설치본이면 undefined(메뉴를 숨겨요) */
   auto?: Mk42UpdateAuto;
+  /** 꼭 올려야 하는 새 판(서명된 목록의 minVersion보다 설치된 판이 낮음 — 더 이상 지원하지 않는 판). 눈에 띄게 보여요 */
+  required: boolean;
 }
 
 const STATES: ReadonlySet<Mk42UpdateState> = new Set<Mk42UpdateState>([
@@ -77,7 +79,10 @@ function progressOf(s: Mk42UpdateStatus): number | undefined {
 export function updateView(s: Mk42UpdateStatus, busy?: UpdateBusy, now: number = Date.now()): UpdateView {
   const latest = s.latest;
   const newer = isNewer(s);
+  // 꼭 올리기 표시는 올릴 새 판이 있을 때만(이미 받아 깐 판·같은 판이면 할 일이 없어요)
+  const required = s.required === true && newer && s.state !== 'disabled';
   const lines: string[] = [];
+  if (required) lines.push(t('update.title.required'));
   if (s.state === 'disabled') lines.push(t('update.title.noChannel'));
   lines.push(t('update.title.current', s.current));
   if (s.channel) lines.push(t('update.title.channel', s.channel));
@@ -106,7 +111,7 @@ export function updateView(s: Mk42UpdateStatus, busy?: UpdateBusy, now: number =
       break;
     case 'available':
       tone = 'new';
-      label = t('update.label.available', latest ?? '?');
+      label = required ? t('update.label.required', latest ?? '?') : t('update.label.available', latest ?? '?');
       break;
     case 'downloading':
       tone = 'busy';
@@ -115,7 +120,7 @@ export function updateView(s: Mk42UpdateStatus, busy?: UpdateBusy, now: number =
       break;
     case 'ready':
       tone = 'new';
-      label = t('update.label.ready', latest ?? '?');
+      label = required ? t('update.label.requiredReady', latest ?? '?') : t('update.label.ready', latest ?? '?');
       break;
     case 'installing':
       tone = 'busy';
@@ -142,5 +147,6 @@ export function updateView(s: Mk42UpdateStatus, busy?: UpdateBusy, now: number =
     canDownload: idle && (s.state === 'available' || (s.state === 'error' && newer && s.auto !== undefined)),
     canInstall: idle && s.state === 'ready',
     ...(s.auto && s.state !== 'disabled' ? { auto: { ...s.auto } } : {}),
+    required,
   };
 }

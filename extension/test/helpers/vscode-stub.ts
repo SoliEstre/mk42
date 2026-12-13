@@ -145,6 +145,10 @@ export const state = {
   commands: new Map<string, (...a: unknown[]) => unknown>(),
   executed: [] as { id: string; args: unknown[] }[],
   messages: [] as { level: string; text: string }[],
+  /** show*Message 의 options.detail(모달 본문) — messages 와 따로 모아요(기존 messages 비교를 바꾸지 않게) */
+  messageDetails: [] as { text: string; detail: string }[],
+  /** show*Message 의 단추들(문자열 단추만) */
+  messageItems: [] as { text: string; items: string[] }[],
   /** 다음 show*Message가 고를 단추(차례로) */
   answers: [] as (string | undefined)[],
   openedExternal: [] as string[],
@@ -187,6 +191,14 @@ export const state = {
   l10nMissing: new Set<string>(),
   /** env.language */
   language: 'ko',
+  /** env.clipboard.writeText로 쓴 글(차례로) */
+  clipboard: [] as string[],
+  /** window.showOpenDialog가 돌려줄 값 */
+  openDialogResult: undefined as Uri[] | undefined,
+  /** window.showOpenDialog에 넘어온 옵션 */
+  openDialogCalls: [] as unknown[],
+  /** window.showQuickPick이 고를 항목(항목들을 받아 하나를 골라요) */
+  quickPickChoice: undefined as ((items: readonly unknown[]) => unknown) | undefined,
 };
 
 export interface StubStatusItem {
@@ -259,6 +271,8 @@ export function reset(): void {
   state.commands.clear();
   state.executed = [];
   state.messages = [];
+  state.messageDetails = [];
+  state.messageItems = [];
   state.answers = [];
   state.openedExternal = [];
   state.closedTabs = [];
@@ -283,6 +297,10 @@ export function reset(): void {
   state.l10nBundle = KO_BUNDLE;
   state.l10nMissing.clear();
   state.language = 'ko';
+  state.clipboard = [];
+  state.openDialogResult = undefined;
+  state.openDialogCalls = [];
+  state.quickPickChoice = undefined;
 }
 
 /** vscode.l10n — t(원문, ...인자) / t(원문, {이름: 값}) / t({message, args}) */
@@ -308,8 +326,11 @@ export const l10n = {
 const noop = { dispose() {} };
 
 function msg(level: string) {
-  return async (text: string) => {
+  return async (text: string, ...rest: unknown[]) => {
     state.messages.push({ level, text });
+    const o = rest[0] as { detail?: unknown } | undefined;
+    if (o && typeof o === 'object' && typeof o.detail === 'string') state.messageDetails.push({ text, detail: o.detail });
+    state.messageItems.push({ text, items: rest.filter((x): x is string => typeof x === 'string') });
     return state.answers.shift();
   };
 }
@@ -400,8 +421,11 @@ export const window = {
   withProgress: async <T>(_o: unknown, task: (p: { report(v: unknown): void }) => Promise<T>) => task({ report() {} }),
   showWarningMessage: msg('warn'),
   showErrorMessage: msg('error'),
-  showQuickPick: async () => undefined,
-  showOpenDialog: async () => undefined,
+  showQuickPick: async (items: readonly unknown[] | Promise<readonly unknown[]>) => state.quickPickChoice?.(await items),
+  showOpenDialog: async (o?: unknown) => {
+    state.openDialogCalls.push(o);
+    return state.openDialogResult;
+  },
 };
 
 export const workspace = {
@@ -457,7 +481,10 @@ export const env = {
   },
   /** 실제 VS Code는 product-scheme URI에 windowId 쿼리를 붙여요(RelayURLService.create) */
   asExternalUri: async (u: Uri) => Uri.parse(`${u.toString()}${u.query ? '&' : '?'}windowId=1`),
-  clipboard: { readText: async () => '', writeText: async () => {} },
+  clipboard: {
+    readText: async () => state.clipboard.at(-1) ?? '',
+    writeText: async (t: string) => void state.clipboard.push(t),
+  },
 };
 
 export const ProgressLocation = { SourceControl: 1, Window: 10, Notification: 15 } as const;

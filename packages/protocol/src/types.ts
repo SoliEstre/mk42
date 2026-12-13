@@ -215,6 +215,36 @@ export type ResumeMode = 'console' | 'firstRemoteApp';
  */
 export type ExtensionVerification = 'verified' | 'unverified' | 'mismatch' | 'marketplace';
 
+/**
+ * verified 의 기준이 어디서 왔는지: local = 이 PC의 공식 판(판 덧층), hashList = 서명된 공식 해시 목록, both = 둘 다 있고 서로 같음.
+ * 값이 없으면 옛 데몬(기준 출처를 알리지 않음) — verified 표시는 그대로예요.
+ */
+export type ExtensionReferenceVia = 'local' | 'hashList' | 'both';
+
+/**
+ * blocked 의 까닭: mismatch = 갤러리 판이 같은 버전 공식 판과 파일이 다름(또는 받은 파일이 다른 확장·버전),
+ * revoked = 공식 해시 목록이 그 판을 회수함(파일은 공식 판과 같을 수도 있어요), conflict = 공식 기준끼리(이 PC의 공식 판 ↔ 해시 목록) 서로 다름.
+ * 값이 없으면 옛 데몬 — mismatch 로 봐요.
+ */
+export type ExtensionBlockKind = 'mismatch' | 'revoked' | 'conflict';
+
+/**
+ * 공식 VSIX 길(사용자의 에이전트가 게시자의 공식 페이지에서 받은 VSIX를 사용자가 고르면 데몬이 검증해 깔아요)을 권하는 까닭:
+ * no-gallery-build = 갤러리에 이 앱에서 도는 정식판이 없음(깔린 것이 없으면 깔지 못함, 깔려 있으면 올릴 길이 공식 VSIX뿐),
+ * gallery-behind = 공식 해시 목록에 갤러리보다 새 판이 있음, gallery-unverified = 갤러리 판이 검증되지 않아 사용자 확인을 기다림,
+ * gallery-mismatch = 갤러리 판이 공식 판과 달라 막힘(회수·기준 어긋남으로 막힌 판은 권하지 않아요), installed-mismatch = 깔린 판이 공식 판과 다름
+ */
+export type UserVsixOfferReason = 'no-gallery-build' | 'gallery-behind' | 'gallery-unverified' | 'gallery-mismatch' | 'installed-mismatch';
+
+/** 데몬이 권하는 공식 VSIX 길 */
+export interface UserVsixOffer {
+  reason: UserVsixOfferReason;
+  /** 받아야 하는 대상 플랫폼(예: win32-x64) */
+  targetPlatform: string;
+  /** 권하는 버전 — 공식 해시 목록의 가장 새 판, 모르면 갤러리 최신판. 없으면 최신 정식판 */
+  version?: string;
+}
+
 /** 데몬이 올리는 에이전트 확장(Claude Code·Codex: 갤러리 판 + 검증, 판 덧층이 공급원을 바꿀 수 있어요)의 업데이트 상태 */
 export interface AgentExtensionUpdate {
   id: string;
@@ -222,6 +252,8 @@ export interface AgentExtensionUpdate {
   installed?: string;
   /** 깔린 버전의 검증 결과(아직 안 했으면 없음) */
   installedVerification?: ExtensionVerification;
+  /** installedVerification 이 verified 일 때 그 기준의 출처 */
+  installedVerifiedBy?: ExtensionReferenceVia;
   /** 확인한 최신 정식판 */
   latest?: string;
   /**
@@ -231,10 +263,18 @@ export interface AgentExtensionUpdate {
   status: 'current' | 'updated' | 'failed' | 'pending' | 'blocked';
   /** 새 버전(latest)의 검증 결과 */
   verification?: ExtensionVerification;
+  /** verification 이 verified 일 때 그 기준의 출처 */
+  verifiedBy?: ExtensionReferenceVia;
   /** 사용자 확인을 기다리는 버전(status pending) */
   pending?: string;
   /** 검증되지 않은·막힌 이유 */
   reason?: string;
+  /** status blocked 일 때 그 까닭(없으면 옛 데몬 — mismatch) */
+  blockKind?: ExtensionBlockKind;
+  /** 기다리는·막힌·깔린 후보가 어디서 왔는지: gallery = 데몬이 갤러리에서 받음, user-vsix = 사용자가 고른 VSIX 파일 */
+  source?: 'gallery' | 'user-vsix';
+  /** 데몬이 공식 VSIX 길을 권해요(그 공급원이 권하게 돼 있을 때만). 없으면 권하지 않음·옛 데몬 */
+  userVsix?: UserVsixOffer;
   error?: string;
 }
 
@@ -273,6 +313,11 @@ export interface Mk42UpdateStatus {
   checkedAt?: string;
   /** 자동 받기·자동 설치 설정(옛 데몬은 없어요) */
   auto?: Mk42UpdateAuto;
+  /**
+   * 설치된 판이 서명된 latest.json의 minVersion보다 낮아요(꼭 올려야 하는 수정). 표시만 해요 — 받기·설치 동의는 그대로. 옛 데몬은 없어요.
+   * 창·통합 창은 올릴 새 판이 있을 때 «꼭 업데이트» 로 눈에 띄게 보여요
+   */
+  required?: boolean;
   /**
    * «다시 시작해서 적용»(교훈 012) — 더 새 Mk42 앱 판이 깔렸는데 같은 프로필의 열린 Mk42 창은 아직 옛 판 main에서 돌아요. 새 창도 옛 판으로
    * 열려요(다른 판이면 두 번째 main이 돼 웹뷰가 모두 깨져요). 창이 확인을 받은 뒤 app.restartToUpdate를 불러요. 해당 없음·옛 데몬이면 없어요.
